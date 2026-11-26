@@ -691,7 +691,12 @@ template <GPU_TEXCOLOR F, bool RAW = false> inline void put_quad(u8 *o, u32 t0, 
 {
     if (F == GPU_RGBA8) {
         u32 *d = reinterpret_cast<u32 *>(o);
-        d[0] = t0; d[1] = t1; d[2] = t2; d[3] = t3;
+        if (RAW) {
+            d[0] = __builtin_bswap32(t0); d[1] = __builtin_bswap32(t1);
+            d[2] = __builtin_bswap32(t2); d[3] = __builtin_bswap32(t3);
+        } else {
+            d[0] = t0; d[1] = t1; d[2] = t2; d[3] = t3;
+        }
     } else if (F == GPU_RGB8) {
         const u32 t[4] = {t0, t1, t2, t3};
         for (int k = 0; k < 4; k++) {
@@ -1285,7 +1290,7 @@ private:
     void storageChanged(u32 id);
     void ensureStorage(u32 id);
     void writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h);
-    bool stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h);
+    bool stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h, const u16 *raw5551 = nullptr, bool rawRgba8 = false);
     void rebuildFbo(Fbo &f);
     bool applyState(bool depth_allowed);
     /* drawTriangles: the render mode (othermode low word) of triangles drawn into the N64 Z
@@ -2325,7 +2330,7 @@ void ContextImplPica::writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, 
  * the CPU never waits for the GPU (with anti-aliasing each wait was ~7 ms, 50 per second in the
  * OoT pause menu). Partly covered edge tiles are first read from the texture (the GPU only reads
  * it). false: not possible here (padded update, no memory) - the caller waits instead. */
-bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h)
+bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h, const u16 *raw5551, bool rawRgba8)
 {
     if (t.vram || t.depth || !h || !w || y0 >= t.th || x0 >= t.tw)
         return false;
@@ -2345,13 +2350,15 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     const u32 row_bytes = (u32)(t.tw >> 3) * tile_bytes;
     if (run % 16 || (row_bytes - run) % 16)
         return false;
+    const bool partial = (x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7);
+    if ((raw5551 || rawRgba8) && (partial || g_slowtex))
+        return false;
     const u32 bytes = ntr * run;
     bool v = false;
     u8 *stage = static_cast<u8 *>(gpuAlloc(bytes, false, v));
     if (!stage)
         return false;
     u8 *dst = static_cast<u8 *>(t.data) + tr0 * row_bytes + tx0 * tile_bytes;
-    const bool partial = (x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7);
     if (partial) {
         /* the edge tiles are read from the texture: an earlier staged copy must have landed.
          * (Aligned updates never wait: copies run in queue order. On hardware that copy sits
@@ -2365,11 +2372,19 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     pica_cache_invalidate(dst, (ntr - 1) * row_bytes + run);
     Tex s = t;
     s.tw = (u16)(ntx * 8);
-    s.data = stage - tr0 * run; /* storage tile row tr lands at stage + (tr - tr0) * run */
-    if (x0 == 0 && y0 == 0 && w == t.tw && h == t.th && !g_slowtex)
-        write_full_any(s, px, w, h, w); /* the whole texture (frame buffer copies, AA): tiled writer */
-    else
+    if (!partial && !g_slowtex) {
+        s.th = (u16)(ntr * 8);
+        s.data = stage;
+        if (raw5551)
+            write_full<GPU_RGBA5551, true, u16>(s, raw5551, w, h, w);
+        else if (rawRgba8)
+            write_full<GPU_RGBA8, true, u32>(s, px, w, h, w);
+        else
+            write_full_any(s, px, w, h, w);
+    } else {
+        s.data = stage - tr0 * run; /* storage tile row tr lands at stage + (tr - tr0) * run */
         writeTexels(s, px, x0 - tx0 * 8, y0, w, h); /* flushes the stage */
+    }
     pica_cache_flush(stage, bytes);
     pica_copy_gap(dst, stage, bytes, run / 16, (row_bytes - run) / 16);
     t.copy_fence = pica_fence();
@@ -2404,13 +2419,72 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
     ensureStorage(id);
     if (!t->data)
         return;
+    const bool full = p.x == 0 && p.y == 0 && p.width >= t->w && p.height >= t->h;
+    if (!g_slowtex && p.width && p.height && !t->vram) {
+        if (u32(p.dataType) == DT_US_5551 && t->fmt == GPU_RGBA5551) {
+            const u16 *src5551 = static_cast<const u16 *>(p.data);
+            if (inFlight(*t)) {
+                if (storageBytes(*t) >= k_orphan_max_bytes) {
+                    CTR64_PROF(37);
+                    if (stagedUpdate(*t, nullptr, p.x, p.y, p.width, p.height, src5551))
+                        return;
+                }
+            } else if (full) {
+                Ctr64ProfScope write_scope(39);
+                const u32 w = p.width < t->w ? p.width : t->w, h = p.height < t->h ? p.height : t->h;
+                write_full<GPU_RGBA5551, true, u16>(*t, src5551, w, h, p.width);
+                t->drawn = t->ever = true;
+                pica_cache_flush(t->data, storageBytes(*t));
+                t->dirty = true;
+                t->gen++;
+                return;
+            }
+        } else if (u32(p.format) == CF_RGBA && u32(p.dataType) == DT_UNSIGNED_BYTE && t->fmt == GPU_RGBA8 &&
+                   (reinterpret_cast<uintptr_t>(p.data) & 3) == 0) {
+            /* RDRAMtoColorBuffer (DK64/BT/Conker intro FMVs & CPU framebuffers): p.data is already
+             * aligned GL RGBA8 u32 (bswap32 -> PICA RGBA8) — skip m_scratch, fetch_all_fast, fits_all. */
+            const u32 *src32 = static_cast<const u32 *>(p.data);
+            if (inFlight(*t)) {
+                if (storageBytes(*t) >= k_orphan_max_bytes) {
+                    CTR64_PROF(37);
+                    if (stagedUpdate(*t, src32, p.x, p.y, p.width, p.height, nullptr, true))
+                        return;
+                } else if (full) {
+                    Tex n = *t;
+                    n.data = gpuAlloc(storageBytes(n), false, n.vram);
+                    if (n.data) {
+                        releaseStorage(*t);
+                        *t = n;
+                        t->used_frame = 0;
+                        storageChanged(id);
+                        Ctr64ProfScope write_scope(39);
+                        const u32 w = p.width < t->w ? p.width : t->w, h = p.height < t->h ? p.height : t->h;
+                        write_full<GPU_RGBA8, true, u32>(*t, src32, w, h, p.width);
+                        t->drawn = t->ever = true;
+                        pica_cache_flush(t->data, storageBytes(*t));
+                        t->dirty = true;
+                        t->gen++;
+                        return;
+                    }
+                }
+            } else if (full) {
+                Ctr64ProfScope write_scope(39);
+                const u32 w = p.width < t->w ? p.width : t->w, h = p.height < t->h ? p.height : t->h;
+                write_full<GPU_RGBA8, true, u32>(*t, src32, w, h, p.width);
+                t->drawn = t->ever = true;
+                pica_cache_flush(t->data, storageBytes(*t));
+                t->dirty = true;
+                t->gen++;
+                return;
+            }
+        }
+    }
     std::vector<u32> &px = m_scratch;
     px.resize((size_t)p.width * p.height);
     Ctr64ProfScope fetch_scope(36);
     fetch_all_fast(static_cast<const u8 *>(p.data), (u32)px.size(), u32(p.format), u32(p.dataType), px.data());
     const bool fits = fits_all(t->fmt, px.data(), (u32)px.size());
     fetch_scope.end();
-    const bool full = p.x == 0 && p.y == 0 && p.width >= t->w && p.height >= t->h;
     if (inFlight(*t) || !fits) {
         if (fits && (t->vram || storageBytes(*t) >= k_orphan_max_bytes)) {
             /* a render target, whose GPU-written contents must survive, or a texture too big to

@@ -295,10 +295,17 @@ static void queue_reserve_tag(int entries, const char *fn)
 
 void pica_cache_flush(const void *p, u32 size)
 {
-    static bool direct = true;
-    if (direct && R_SUCCEEDED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, size)))
-        return;
-    direct = false;
+    static int mode = 0; /* 0 = clean-only svcStore, 1 = svcFlush, 2 = GSPGPU_Flush */
+    if (mode == 0) {
+        if (R_SUCCEEDED(svcStoreProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, size)))
+            return;
+        mode = 1;
+    }
+    if (mode == 1) {
+        if (R_SUCCEEDED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, size)))
+            return;
+        mode = 2;
+    }
     GSPGPU_FlushDataCache(p, size);
 }
 

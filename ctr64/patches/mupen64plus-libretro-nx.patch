@@ -321,7 +321,7 @@ index 745218c..795f78b 100644
 +
  #endif // WriteToRDRAM_H
 diff --git a/GLideN64/src/CRC_OPT.cpp b/GLideN64/src/CRC_OPT.cpp
-index 05a62e5..925a63e 100644
+index 05a62e5..c6ec8ad 100644
 --- a/GLideN64/src/CRC_OPT.cpp
 +++ b/GLideN64/src/CRC_OPT.cpp
 @@ -1,4 +1,5 @@
@@ -330,7 +330,7 @@ index 05a62e5..925a63e 100644
  #define XXH_INLINE_ALL
  #include "xxHash/xxhash.h"
  
-@@ -46,6 +47,117 @@ u32 CRC_Calculate_Strict( u32 crc, const void * buffer, u32 count )
+@@ -46,6 +47,147 @@ u32 CRC_Calculate_Strict( u32 crc, const void * buffer, u32 count )
  	return crc ^ orig;
  }
  
@@ -378,21 +378,51 @@ index 05a62e5..925a63e 100644
 +	}
 +}
 +
-+/* = XXH3_64bits_withSeed for count > 240 */
-+static u64 ctr64_xxh3_long(const void *buffer, u32 count, u64 seed)
++/* ctr64: 1-pass 2-lane 64-bit hash for in-memory texture cache keys (16 bytes/iter, aligned u32
++ * loads, zero secret table, single linear pass over L1 — ~2.5x faster than 4-pass XXH3 on ARM11). */
++static u64 ctr64_fast_hash64(const void *buffer, u32 count, u64 seed)
 +{
-+	return XXH3_hashLong_64b_withSeed_internal(buffer, count, seed, ctr64_xxh3_accumulate,
-+	                                           XXH3_scrambleAcc, XXH3_initCustomSecret);
++	const u32 P1 = 0x9E3779B1U, P2 = 0x85EBCA77U, P3 = 0xC2B2AE3DU, P4 = 0x27D4EB2FU;
++	const u32 origCount = count;
++	u32 a0 = static_cast<u32>(seed) ^ P1, a1 = a0 + P2;
++	u32 b0 = static_cast<u32>(seed >> 32) ^ P3, b1 = b0 + P4;
++	const u8 *p = static_cast<const u8*>(buffer);
++	if ((reinterpret_cast<uintptr_t>(p) & 3) == 0) {
++		const u32 *w = reinterpret_cast<const u32*>(p);
++		u32 n4 = count >> 4;
++		while (n4--) {
++			const u32 w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
++			w += 4;
++			a0 = xr(a0 ^ w0, 13) * P1 + w1;
++			a1 = xr(a1 ^ w2, 15) * P2 + w3;
++			b0 = xr(b0 + w0, 11) * P3 ^ w2;
++			b1 = xr(b1 + w1, 17) * P4 ^ w3;
++		}
++		p = reinterpret_cast<const u8*>(w);
++		count &= 15;
++	}
++	while (count >= 4) {
++		const u32 v = xrd(p);
++		a0 = xr(a0 ^ v, 13) * P1;
++		b0 = xr(b0 + v, 11) * P3;
++		p += 4;
++		count -= 4;
++	}
++	while (count--) {
++		const u32 v = *p++;
++		a1 = xr(a1 ^ v, 11) * P2;
++		b1 = xr(b1 + v, 13) * P4;
++	}
++	const u32 ha = xaval(a0 ^ xr(a1, 7) ^ origCount);
++	const u32 hb = xaval(b0 ^ xr(b1, 13) ^ (a1 * P1) ^ origCount);
++	return (static_cast<u64>(hb) << 32) | ha;
 +}
 +u64 CRC_Calculate( u64 crc, const void * buffer, u32 count )
 +{
-+	/* long inputs (texture data): XXH3's main loop is one 32x32->64 multiply (UMULL) per 8 bytes,
-+	 * about half the work of the two XXH32 lanes; only its short-input paths and final mixing
-+	 * use 64x64 multiplies, which are slow on the ARM11 */
-+	if (count >= 256) {
++	if (count >= 64) {
 +		ctr64_crc_long[0]++;
 +		ctr64_crc_long[1] += count >> 10;
-+		return ctr64_xxh3_long(buffer, count, crc);
++		return ctr64_fast_hash64(buffer, count, crc);
 +	}
 +	const u32 P1 = 0x9E3779B1U, P2 = 0x85EBCA77U, P3 = 0xC2B2AE3DU, P4 = 0x27D4EB2FU, P5 = 0x165667B1U;
 +	const u32 sa = static_cast<u32>(crc), sb = static_cast<u32>(crc >> 32) ^ 0x9E3779B1U;
@@ -448,7 +478,7 @@ index 05a62e5..925a63e 100644
  u64 CRC_Calculate( u64 crc, const void * buffer, u32 count )
  {
  	return XXH3_64bits_withSeed(buffer, count, crc);
-@@ -60,3 +172,4 @@ u64 CRC_CalculatePalette( u64 crc, const void * buffer, u32 count )
+@@ -60,3 +202,4 @@ u64 CRC_CalculatePalette( u64 crc, const void * buffer, u32 count )
  	}
  	return crc;
  }
@@ -1748,7 +1778,7 @@ index 992548c..00cca35 100644
  
  typedef struct
 diff --git a/GLideN64/src/RSP.cpp b/GLideN64/src/RSP.cpp
-index a6b6078..1cd371c 100644
+index a6b6078..b007889 100644
 --- a/GLideN64/src/RSP.cpp
 +++ b/GLideN64/src/RSP.cpp
 @@ -5,6 +5,7 @@
@@ -1759,7 +1789,7 @@ index a6b6078..1cd371c 100644
  #include "uCodes/Turbo3D.h"
  #include "uCodes/T3DUX.h"
  #include "VI.h"
-@@ -23,13 +24,114 @@ using namespace std;
+@@ -23,13 +24,145 @@ using namespace std;
  #define SP_STATUS_HALT 0x0001
  #define SP_STATUS_BROKE 0x0002
  #define SP_STATUS_TASKDONE 0x0200
@@ -1789,8 +1819,17 @@ index a6b6078..1cd371c 100644
 +
 +void RDP_SetPrimColor(u32 w0, u32 w1);
 +void RDP_SetEnvColor(u32 w0, u32 w1);
++void RDP_SetFogColor(u32 w0, u32 w1);
++void RDP_SetBlendColor(u32 w0, u32 w1);
++void RDP_SetFillColor(u32 w0, u32 w1);
++void RDP_SetCombine(u32 w0, u32 w1);
++void RDP_SetScissor(u32 w0, u32 w1);
 +void RDP_SetTImg(u32 w0, u32 w1);
 +void RDP_NoOp(u32 w0, u32 w1);
++void F3D_SetGeometryMode(u32 w0, u32 w1);
++void F3D_ClearGeometryMode(u32 w0, u32 w1);
++void F3D_MoveWord(u32 w0, u32 w1);
++void F3DEX2_GeometryMode(u32 w0, u32 w1);
 +int ctr64_keep_batch = 1; /* dev switch nokeepbatch.txt (pica_ContextImpl.cpp) */
 +
 +/* A command that sets render state between stashed triangles ends their batch. Many set what is
@@ -1807,13 +1846,35 @@ index a6b6078..1cd371c 100644
 +	u32 *changed;
 +	if (f == RDP_NoOp)
 +		return true;
++	if (f == F3D_MoveWord) {
++		const u32 idx = _SHIFTR(w0, 0, 8);
++		if (idx == G_MW_SEGMENT || idx == G_MW_NUMLIGHT || idx == G_MW_MATRIX || idx == G_MW_LIGHTCOL) {
++			f(w0, w1);
++			return true;
++		}
++		return false;
++	}
 +	if (f == RDP_SetTImg && gSP.DMAOffsets.tex_offset == 0) {
-+		/* the address for later texture loads (those end the batch themselves) */
-+		state = &gDP.textureImage; n = sizeof(gDP.textureImage); changed = &gDP.changed;
++		/* drawTriangles() never reads gDP.textureImage (only later loads/rects do, which end batches) */
++		f(w0, w1);
++		return true;
++	}
++	if (f == F3D_SetGeometryMode || f == F3D_ClearGeometryMode || f == F3DEX2_GeometryMode) {
++		state = &gSP.geometryMode; n = sizeof(gSP.geometryMode); changed = &gSP.changed;
++	} else if (f == RDP_SetCombine) {
++		state = &gDP.combine; n = sizeof(gDP.combine); changed = &gDP.changed;
++	} else if (f == RDP_SetScissor) {
++		state = &gDP.scissor; n = sizeof(gDP.scissor); changed = &gDP.changed;
 +	} else if (f == RDP_SetPrimColor) {
 +		state = &gDP.primColor; n = sizeof(gDP.primColor); changed = &gDP.changed;
 +	} else if (f == RDP_SetEnvColor) {
 +		state = &gDP.envColor; n = sizeof(gDP.envColor); changed = &gDP.changed;
++	} else if (f == RDP_SetFogColor) {
++		state = &gDP.fogColor; n = sizeof(gDP.fogColor); changed = &gDP.changed;
++	} else if (f == RDP_SetBlendColor) {
++		state = &gDP.blendColor; n = sizeof(gDP.blendColor); changed = &gDP.changed;
++	} else if (f == RDP_SetFillColor) {
++		state = &gDP.fillColor; n = sizeof(gDP.fillColor); changed = &gDP.changed;
 +	} else if (f == F3DEX2_SetOtherMode_L || f == F3DEX2_SetOtherMode_H || f == F3D_SetOtherMode_L ||
 +			   f == F3D_SetOtherMode_H) {
 +		state = &gDP.otherMode; n = sizeof(gDP.otherMode); changed = &gDP.changed;
@@ -1874,7 +1935,7 @@ index a6b6078..1cd371c 100644
  		if ((RSP.PC[RSP.PCi] + 8) > RDRAMSize) {
  #ifdef DEBUG_DUMP
  			if ((config.debug.dumpMode & DEBUG_DETAIL) != 0)
-@@ -42,8 +144,8 @@ void _ProcessDList()
+@@ -42,8 +175,8 @@ void _ProcessDList()
  			break;
  		}
  
@@ -1885,7 +1946,7 @@ index a6b6078..1cd371c 100644
  		RSP.cmd = _SHIFTR(RSP.w0, 24, 8);
  
  #ifdef DEBUG_DUMP
-@@ -54,11 +156,46 @@ void _ProcessDList()
+@@ -54,11 +187,46 @@ void _ProcessDList()
  		u32 pci = RSP.PCi;
  		if (RSP.count == 1)
  			--pci;
@@ -1933,7 +1994,7 @@ index a6b6078..1cd371c 100644
  }
  
  static
-@@ -88,6 +225,9 @@ void _ProcessDListFactor5()
+@@ -88,6 +256,9 @@ void _ProcessDListFactor5()
  #endif
  
  		RSP.nextCmd = _SHIFTR(*(u32*)&RDRAM[RSP.PC[RSP.PCi] + 8], 24, 8);
@@ -1943,7 +2004,7 @@ index a6b6078..1cd371c 100644
  
  		GBI.cmd[RSP.cmd](RSP.w0, RSP.w1);
  		RSP.PC[RSP.PCi] += 8;
-@@ -164,6 +304,10 @@ void RSP_ProcessDList()
+@@ -164,6 +335,10 @@ void RSP_ProcessDList()
  			RSP.PC[1] = *(u32*)&DMEM[0xff8];
  			*REG.SP_STATUS &= ~0x300;  // clear sig1 | sig2
  			*REG.SP_STATUS |= 0x800;   // set sig4
@@ -1954,7 +2015,7 @@ index a6b6078..1cd371c 100644
  		}
  	}
  
-@@ -184,6 +328,19 @@ void RSP_ProcessDList()
+@@ -184,6 +359,19 @@ void RSP_ProcessDList()
  	}
  
  	if (RSP.infloop && REG.SP_STATUS) {
@@ -1974,7 +2035,7 @@ index a6b6078..1cd371c 100644
  		*REG.SP_STATUS &= ~(SP_STATUS_TASKDONE | SP_STATUS_HALT | SP_STATUS_BROKE);
  		return;
  	}
-@@ -287,6 +444,21 @@ void RSP_Init()
+@@ -287,6 +475,21 @@ void RSP_Init()
  		TFH.shutdown();
  
  	strncpy(RSP.romname, romname, 21);
@@ -2908,7 +2969,7 @@ index 137c33d..9294bbb 100644
  		dest[(destIdx + 3) & destMask] = src[srcIdx++];
  		dest[(destIdx + 2) & destMask] = src[srcIdx++];
 diff --git a/GLideN64/src/gDP.cpp b/GLideN64/src/gDP.cpp
-index adf9d4a..90928d8 100644
+index adf9d4a..6cee35d 100644
 --- a/GLideN64/src/gDP.cpp
 +++ b/GLideN64/src/gDP.cpp
 @@ -1,3 +1,4 @@
@@ -3019,7 +3080,7 @@ index adf9d4a..90928d8 100644
  		return;
  
  	if (address >= RDRAMSize) {
-@@ -568,9 +620,16 @@ void gDPLoadTile(u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt)
+@@ -568,16 +620,39 @@ void gDPLoadTile(u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt)
  	if (gDP.loadTile->size == G_IM_SIZ_32b)
  		gDPLoadTile32b(gDP.loadTile->uls, gDP.loadTile->ult, gDP.loadTile->lrs, gDP.loadTile->lrt);
  	else {
@@ -3034,9 +3095,38 @@ index adf9d4a..90928d8 100644
 +			CTR64_TMEM_PAL_TOUCH();
 +#endif
  		for (u32 y = 0; y < height && address < RDRAMSize; ++y) {
- 			if (address + bpl > RDRAMSize)
- 				UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, RDRAMSize - address);
-@@ -594,6 +653,7 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
+-			if (address + bpl > RDRAMSize)
+-				UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, RDRAMSize - address);
+-			else
+-				UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, bpr);
+-			if (y & 1)
+-				DWordInterleaveWrap(reinterpret_cast<u32*>(TMEM), tmemAddr << 1, 0x3FF, qwpr);
++#ifdef __3DS__
++			if ((address & 3) == 0 && (bpr & 7) == 0 && address + bpl <= RDRAMSize && address + bpr <= RDRAMSize) {
++				u32 *t32 = reinterpret_cast<u32*>(TMEM);
++				const u32 *s32 = reinterpret_cast<const u32*>(RDRAM + address);
++				const u32 sw = y & 1;
++				for (u32 q = 0; q < qwpr; ++q) {
++					const u32 i0 = ((tmemAddr + q) << 1) & 0x3FF;
++					const u32 w0 = __builtin_bswap32(s32[2 * q]);
++					const u32 w1 = __builtin_bswap32(s32[2 * q + 1]);
++					t32[i0 ^ sw] = w0;
++					t32[i0 ^ sw ^ 1] = w1;
++				}
++			} else
++#endif
++			{
++				if (address + bpl > RDRAMSize)
++					UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, RDRAMSize - address);
++				else
++					UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, bpr);
++				if (y & 1)
++					DWordInterleaveWrap(reinterpret_cast<u32*>(TMEM), tmemAddr << 1, 0x3FF, qwpr);
++			}
+ 
+ 			address += gDP.textureImage.bpl;
+ 			tmemAddr += line;
+@@ -594,6 +669,7 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
  	const u32 * src = reinterpret_cast<const u32*>(RDRAM);
  	const u32 tb = gDP.loadTile->tmem << 2;
  	const u32 line = gDP.loadTile->line << 2;
@@ -3044,7 +3134,7 @@ index adf9d4a..90928d8 100644
  
  	u16 *tmem16 = reinterpret_cast<u16*>(TMEM);
  	u32 addr = gDP.loadTile->imageAddress >> 2;
-@@ -602,6 +662,16 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
+@@ -602,6 +678,16 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
  		width = 1;
  	else if (width & 7)
  		width = (width & (~7U)) + 8;
@@ -3061,7 +3151,7 @@ index adf9d4a..90928d8 100644
  
  	if (dxt != 0) {
  		u32 j = 0;
-@@ -615,6 +685,19 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
+@@ -615,6 +701,19 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
  			t = ((j >> 11) & 1) ? 3 : 1;
  			if (t != oldt)
  				i += line;
@@ -3081,7 +3171,7 @@ index adf9d4a..90928d8 100644
  			ptr = ((tb + i) ^ t) & 0x3ff;
  			c = src[addr + i];
  			tmem16[ptr] = c >> 16;
-@@ -623,11 +706,23 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
+@@ -623,11 +722,23 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
  			c = src[addr + i + 1];
  			tmem16[ptr] = c >> 16;
  			tmem16[ptr | 0x400] = c & 0xffff;
@@ -3106,7 +3196,7 @@ index adf9d4a..90928d8 100644
  			ptr = ((tb + i) ^ 1) & 0x3ff;
  			c = src[addr + i];
  			tmem16[ptr] = c >> 16;
-@@ -638,6 +733,7 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
+@@ -638,6 +749,7 @@ void gDPLoadBlock32(u32 uls,u32 lrs, u32 dxt)
  
  void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
  {
@@ -3114,7 +3204,7 @@ index adf9d4a..90928d8 100644
  	gDPSetTileSize( tile, uls, ult, lrs, dxt );
  	gDP.loadTileIdx = tile;
  	gDP.loadTile = &gDP.tiles[tile];
-@@ -680,7 +776,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
+@@ -680,7 +792,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
  	}
  
  	gDP.loadTile->frameBufferAddress = 0;
@@ -3123,7 +3213,7 @@ index adf9d4a..90928d8 100644
  
  	const u32 texLowerBound = gDP.loadTile->tmem;
  	const u32 texUpperBound = gDP.loadTile->tmem + (bytes >> 3);
-@@ -693,10 +789,51 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
+@@ -693,10 +805,51 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
  
  	if (gDP.loadTile->size == G_IM_SIZ_32b)
  		gDPLoadBlock32(gDP.loadTile->uls, gDP.loadTile->lrs, dxt);
@@ -3176,7 +3266,7 @@ index adf9d4a..90928d8 100644
  		UnswapCopyWrap(RDRAM, address, reinterpret_cast<u8*>(TMEM), tmemAddr << 3, 0xFFF, bytes);
  		if (dxt != 0) {
  			u32 dxtCounter = 0;
-@@ -724,6 +861,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
+@@ -724,6 +877,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
  			end_dxt_test:
  				DWordInterleaveWrap(reinterpret_cast<u32*>(TMEM), tmemAddr << 1, 0x3FF, line);
  		}
@@ -3184,7 +3274,7 @@ index adf9d4a..90928d8 100644
  	}
  
  	DebugMsg( DEBUG_NORMAL, "gDPLoadBlock( %i, %i, %i, %i, %i );\n", tile, uls, ult, lrs, dxt );
-@@ -731,6 +869,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
+@@ -731,6 +885,7 @@ void gDPLoadBlock(u32 tile, u32 uls, u32 ult, u32 lrs, u32 dxt)
  
  void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
  {
@@ -3192,7 +3282,7 @@ index adf9d4a..90928d8 100644
  	gDPSetTileSize( tile, uls, ult, lrs, lrt );
  	if (gDP.tiles[tile].tmem < 256) {
  		DebugMsg(DEBUG_NORMAL | DEBUG_ERROR, "gDPLoadTLUT wrong tile tmem addr: tile[%d].tmem=%04x;\n", tile, gDP.tiles[tile].tmem);
-@@ -742,6 +881,111 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
+@@ -742,6 +897,111 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
  	u16 * dest = reinterpret_cast<u16*>(TMEM);
  	u32 destIdx = gDP.tiles[tile].tmem << 2;
  
@@ -3304,7 +3394,7 @@ index adf9d4a..90928d8 100644
  	int i = 0;
  	while (i < count) {
  		for (u16 j = 0; (j < 16) && (i < count); ++j, ++i) {
-@@ -755,6 +999,7 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
+@@ -755,6 +1015,7 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
  	}
  
  	gDP.paletteCRC256 = CRC_Calculate(UINT64_MAX, gDP.paletteCRC16, sizeof(u64) * 16);
@@ -3312,7 +3402,7 @@ index adf9d4a..90928d8 100644
  
  	if (TFH.isInited()) {
  		const u16 start = static_cast<u16>(gDP.tiles[tile].tmem) - 256; // starting location in the palettes
-@@ -762,7 +1007,7 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
+@@ -762,7 +1023,7 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
  		memcpy(reinterpret_cast<u8*>(gDP.TexFilterPalette + start), spal, u32(count)<<1);
  	}
  
@@ -3321,7 +3411,7 @@ index adf9d4a..90928d8 100644
  
  	DebugMsg( DEBUG_NORMAL, "gDPLoadTLUT( %i, %i, %i, %i, %i );\n",
  		tile, gDP.tiles[tile].uls, gDP.tiles[tile].ult, gDP.tiles[tile].lrs, gDP.tiles[tile].lrt );
-@@ -770,6 +1015,9 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
+@@ -770,6 +1031,9 @@ void gDPLoadTLUT( u32 tile, u32 uls, u32 ult, u32 lrs, u32 lrt )
  
  void gDPSetScissor(u32 mode, s16 xh, s16 yh, s16 xl, s16 yl)
  {
@@ -3331,7 +3421,7 @@ index adf9d4a..90928d8 100644
  	gDP.scissor.mode = mode;
  	gDP.scissor.xh = xh;
  	gDP.scissor.yh = yh;
-@@ -885,6 +1133,7 @@ void gDPSetKeyGB(u32 cG, u32 sG, u32 wG, u32 cB, u32 sB, u32 wB )
+@@ -885,6 +1149,7 @@ void gDPSetKeyGB(u32 cG, u32 sG, u32 wG, u32 cB, u32 sB, u32 wB )
  
  void gDPTextureRectangle(f32 ulx, f32 uly, f32 lrx, f32 lry, s32 tile, s16 s, s16 t, f32 dsdx, f32 dtdy , bool flip)
  {
@@ -3339,7 +3429,7 @@ index adf9d4a..90928d8 100644
  	if (gDP.otherMode.cycleType == G_CYC_COPY) {
  		dsdx /= 4.0f;
  		lrx += 1.0f;
-@@ -982,10 +1231,19 @@ void gDPFullSync()
+@@ -982,10 +1247,19 @@ void gDPFullSync()
  	FrameBuffer * pCurrentBuffer = frameBufferList().getCurrent();
  	if (pCurrentBuffer != nullptr)
  		pCurrentBuffer->copyDepthTexture();
