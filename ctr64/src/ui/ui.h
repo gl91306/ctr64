@@ -1,7 +1,6 @@
 #pragma once
 
-/* Bottom-screen UI: a small software renderer (CPU, RGB565, drawn straight into the bottom
- * framebuffer) in the look of the 3DS system menus, with the system font. Only the menus and
+/* Menu-screen UI: a small software renderer (CPU, RGB565) in the look of the 3DS system menus, with the system font. Only the menus and
  * the game list draw with it; while a game runs the bottom screen changes once a second at
  * most (the stats strip), so the emulation pays nothing for it. No GPU work: the GPU belongs to
  * the game's renderer. */
@@ -9,7 +8,11 @@
 #include <3ds.h>
 #include <stdbool.h>
 
-#define UI_W 320
+#define UI_MAX_W 400
+#define UI_W (ui_width())
+int ui_width(void);
+gfxScreen_t ui_screen(void);
+void ui_set_screen(gfxScreen_t screen);
 #define UI_H 240
 
 typedef u16 UiCol; /* RGB565 */
@@ -75,10 +78,10 @@ void ui_init(void);
 /* the libctru console (consoleInit's result): its text is drawn into the UI canvas */
 void ui_set_console(PrintConsole *c);
 PrintConsole *ui_console(void);
-/* what the bottom screen shows (RGB565, 240x320 as the LCD scans it) */
+/* Selected LCD canvas (RGB565, UI_H pixels per column, UI_W columns). */
 const u16 *ui_canvas(unsigned *bytes);
 bool ui_ready(void);
-/* the bottom screen's pixels reach the LCD (data cache flush) */
+/* Present the canvas on the selected LCD (data cache flush). */
 void ui_present(void);
 /* clip rectangle for all drawing (the whole screen by default) */
 void ui_clip(int x, int y, int w, int h);

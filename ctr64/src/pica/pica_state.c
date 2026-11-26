@@ -11,6 +11,7 @@ static struct {
     bool drawn; /* draws issued since the last framebuffer flush */
 
     u32 viewport[5];
+    u16 vp_x, vp_y, vp_w, vp_h;
     u32 scissor[3];
     bool viewport_valid, scissor_valid;
 
@@ -18,6 +19,7 @@ static struct {
 
     u32 attr_format[2];
     u64 attr_perm;
+    const PicaAttrib *last_attribs;
     int attr_count;
     u16 stride;
     u32 vbo_offset;
@@ -36,6 +38,8 @@ static struct {
 
     u32 access[4]; /* framebuffer color read/write, depth read/write (0x112-0x115) */
     u32 depth_color, depth_scale, depth_offset;
+    float depth_scale_f, depth_offset_f;
+    bool depth_map_valid;
     u32 stencil_test, stencil_op; /* 0: off (reset value) */
     u32 cull, alpha_test, blend_func, blend_color;
     bool effect_valid;
@@ -153,6 +157,9 @@ void pica_fb_access(const u32 a[4])
 void pica_viewport(u16 x, u16 y, u16 w, u16 h)
 {
     PICA_CHECK(!w || !h || w > 2048 || h > 2048 || x > 1024 || y > 1024, "viewport %u,%u %ux%u", x, y, w, h);
+    if (S.viewport_valid && x == S.vp_x && y == S.vp_y && w == S.vp_w && h == S.vp_h)
+        return;
+    S.vp_x = x; S.vp_y = y; S.vp_w = w; S.vp_h = h;
     u32 v[5];
     v[0] = f32tof24(w / 2.0f);
     v[1] = f32tof31(2.0f / w) << 1;
@@ -246,6 +253,8 @@ void pica_uniform_matrix(int reg, const float rows[4][4])
 
 void pica_vertex_layout(const PicaAttrib *attribs, int count, u16 stride)
 {
+    if (!S.layout_dirty && attribs == S.last_attribs && count == S.attr_count && stride == S.stride)
+        return;
     u32 fmt[2] = {0, 0xFFFu << 16};
     u64 perm = 0;
 
@@ -258,10 +267,13 @@ void pica_vertex_layout(const PicaAttrib *attribs, int count, u16 stride)
         perm |= (u64)i << (i * 4);
     }
     if (!S.layout_dirty && count == S.attr_count && stride == S.stride &&
-        !memcmp(fmt, S.attr_format, sizeof(fmt)))
+        !memcmp(fmt, S.attr_format, sizeof(fmt))) {
+        S.last_attribs = attribs;
         return;
+    }
     memcpy(S.attr_format, fmt, sizeof(fmt));
     S.attr_perm = perm;
+    S.last_attribs = attribs;
     S.attr_count = count;
     S.stride = stride;
     S.layout_dirty = true;
@@ -283,6 +295,14 @@ void pica_projective(bool on)
 
 void pica_state_prepare_draw(void)
 {
+    if (pica_gpucheck && S.target_valid)
+        for (int u = 0; u < 3; u++) {
+            const u32 addr = S.tex[u][4] << 3;
+            PICA_CHECK((S.tex_units & BIT(u)) && S.tex_valid[u] &&
+                           (addr == osConvertVirtToPhys(S.target.color) ||
+                            (S.target.depth && addr == osConvertVirtToPhys(S.target.depth))),
+                       "render feedback unit %d texture %08lx", u, (unsigned long)addr);
+        }
     /* projective draw: the shader divides by w (screen-linear colours) and texture unit 0
      * divides its coordinates per pixel (texcoord0w); one draw only */
     if (S.proj_req != S.proj_bool) {
@@ -309,14 +329,19 @@ void pica_state_prepare_draw(void)
     if (S.buffer_dirty) {
         /* Buffer 0 holds all attributes interleaved; buffers 1-11 are unused. Each draw has its
          * own vertex memory, so buffer 0 changes per draw: the rest is written once per reset. */
-        u32 cfg[12 * 3];
-        memset(cfg, 0, sizeof(cfg));
-        cfg[0] = S.vbo_offset;
-        cfg[1] = (u32)S.attr_perm;
-        cfg[2] = (u32)(S.attr_perm >> 32) | ((u32)S.stride << 16) | ((u32)S.attr_count << 28);
         if (S.buffers_set) {
+            u32 cfg[3] = {
+                S.vbo_offset,
+                (u32)S.attr_perm,
+                (u32)(S.attr_perm >> 32) | ((u32)S.stride << 16) | ((u32)S.attr_count << 28),
+            };
             GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFER0_OFFSET, cfg, 3);
         } else {
+            u32 cfg[12 * 3];
+            memset(cfg, 0, sizeof(cfg));
+            cfg[0] = S.vbo_offset;
+            cfg[1] = (u32)S.attr_perm;
+            cfg[2] = (u32)(S.attr_perm >> 32) | ((u32)S.stride << 16) | ((u32)S.attr_count << 28);
             GPUCMD_AddWrite(GPUREG_ATTRIBBUFFERS_LOC, PICA_BUFFER_BASE_PADDR >> 3);
             GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFER0_OFFSET, cfg, 12 * 3);
             S.buffers_set = true;
@@ -445,7 +470,12 @@ void pica_stencil(bool enable, GPU_TESTFUNC func, u8 ref)
 
 void pica_depth_map(float scale, float offset)
 {
+    if (S.depth_map_valid && scale == S.depth_scale_f && offset == S.depth_offset_f)
+        return;
     u32 s = f32tof24(scale), o = f32tof24(offset);
+    S.depth_scale_f = scale;
+    S.depth_offset_f = offset;
+    S.depth_map_valid = true;
     if (S.effect_valid && s == S.depth_scale && o == S.depth_offset)
         return;
     S.depth_scale = s;

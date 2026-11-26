@@ -19,7 +19,8 @@ void boxart_begin(void);
 void boxart_add(const char *path, const char *title, const char *id, bool hack);
 /* after the last boxart_add: starts the loader and download threads */
 void boxart_start(void);
-void boxart_select(int index);
+/* direction: -1/+1 for a single step (including wrap), 0 for a letter/touch jump. */
+void boxart_select(int index, int direction);
 /* the theme changed: draw again */
 void boxart_redraw(void);
 /* draws the top screen when something changed (call once per frame) */

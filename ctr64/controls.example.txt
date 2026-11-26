@@ -1,0 +1,36 @@
+# ctr64 optional advanced controls. Copy to sdmc:/3ds/ctr64/controls.txt.
+# Per-game overrides: sdmc:/3ds/ctr64/controls/<ROM id>.advanced.txt.
+# All lines below are commented out: uncomment only the outputs you want to change.
+# Outputs omitted here keep normal menu controls. none disables; default restores menu controls.
+# '+' means any listed input (OR), not a chord. Names are case-sensitive.
+# Reusing an input does NOT remove its other actions: disable those explicitly if desired.
+# SELECT/touch remain reserved for the menu. See CONTROLS.md for the full reference.
+
+# Examples: N64 C-Down on B, and no normal N64 B action:
+# C-Down = B
+# B = none
+# Example: reverse only the horizontal main-stick directions:
+# Stick-Left = CPad-Right
+# Stick-Right = CPad-Left
+# Example: a game can restore an output overridden in the shared file:
+# C-Down = default
+
+# All 18 outputs, with typical New 3DS bindings as examples:
+# A = A
+# B = B
+# Z = L
+# L = ZL
+# R = R
+# Start = START
+# C-Up = X + CStick-Up
+# C-Down = CStick-Down
+# C-Left = Y + CStick-Left
+# C-Right = CStick-Right
+# D-Up = D-Up
+# D-Down = D-Down
+# D-Left = D-Left
+# D-Right = D-Right
+# Stick-Up = CPad-Up
+# Stick-Down = CPad-Down
+# Stick-Left = CPad-Left
+# Stick-Right = CPad-Right

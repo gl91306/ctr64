@@ -86,7 +86,12 @@ The **game list** shows the game titles. Tap a game to select it and tap it agai
 Up/down moves one game, **D-pad left/right** jumps to the first game of the previous/next letter
 (handy with a lot of games; the Circle Pad just moves one game whichever way you push it); **X** opens the settings, **Y** switches dark mode on or off; **START** quits.
 
-The top screen shows the box art of the selected game. With Wi-Fi on, ctr64 downloads the art
+The top screen shows the box art of the selected game. **Video > Box art carousel** chooses
+Horizontal (default) or Vertical scrolling. Both loop smoothly between the last and first game.
+The orientation previews immediately on the top screen while
+the game-list settings are open.
+
+With Wi-Fi on, ctr64 downloads the art
 of your games from [libretro-thumbnails](https://github.com/libretro-thumbnails/Nintendo_-_Nintendo_64)
 while the game list is open (about 350 KB per game, once) and keeps a 128 KB copy sized for
 the screen in `sdmc:/3ds/ctr64/boxart`; games are matched by the cartridge ID in the ROM, so file names do not
@@ -94,25 +99,29 @@ matter. Without Wi-Fi, or for games without art (ROM hacks, test ROMs), a card w
 is shown. To fetch a game's art again, delete its file from that folder (`.none` marks a game
 that has no art). You can also use your own pictures, see [Your own box art and borders](#your-own-box-art-and-borders-rom-hacks).
 
-While a game runs, the bottom screen shows the speed. **SELECT** or a tap on the bottom screen
+While a game runs, the menu screen shows the speed. **Video > Game screen** selects Top
+(default) or Bottom; the menu uses the other screen. **SELECT** or a tap on the bottom screen
 pauses and opens the menu:
 
 - **Resume**, **Save** / **Load** state, **Slot** (0–9; L/R also change it). Loading a state,
   overwriting a used slot, Reset, Game list and Exit ask for confirmation first.
 - **Audio**: volume, sound on or off
 - **Video**: frameskip (Auto by default: it skips drawing only while the game runs behind),
-  fps limit, anti-aliasing (New 3DS), screen shape (4:3, stretch, widescreen), **side borders**
-  (see below),
-  **dark mode**, **bottom screen in game** (Menu, Blank, or Off: the backlight goes off; any
+  fps limit, anti-aliasing (New 3DS), game screen (Top or Bottom), screen shape (4:3, stretch,
+  widescreen), **side borders** (see below),
+  **dark mode**, **menu display in game** (Menu, Blank, or Off: the backlight goes off; any
   tap still opens the menu), frame buffer emulation and copy mode, and options for threads and
   compiling
 - **Controls**: tap a button on the N64 controller picture (or pick it with the D-pad), press A,
   then the 3DS button you want for it; hold two 3DS buttons to put it on both (for example
   shield on L and ZL). X clears, Y resets to the defaults. On the control stick, A selects the
-  Circle Pad range (50-300%), which left/right then change. On the D-pad, A swaps the 3DS D-Pad and Circle
-  Pad (the D-Pad then works as the stick, nice for racing games). With a game running, **START**
+  stick settings: Up/Down chooses Circle Pad, C-Stick (New 3DS), or D-Pad; Left/Right changes
+  range (50-300%). With C-Stick selected, the Circle Pad supplies the C buttons. Press A or B
+  when done. On the D-pad, A also swaps the 3DS D-Pad and Circle Pad. With a game running, **START**
   saves the controls for just that game (`controls/` folder); START again goes back to the shared
-  ones. On a New 3DS the C-Stick works for the C buttons in addition to their mapped buttons.
+  ones. By default on a New 3DS, the C-Stick supplies the C buttons alongside their mapped buttons.
+  For individual direction mappings and hand-edited per-game overrides, see
+  [advanced controls files](ctr64/CONTROLS.md) and the [example](ctr64/controls.example.txt).
 - **Reset**, **Game list**, **Exit**
 
 **Side borders** fill the bars left and right of a 4:3 picture: **Box art** (the default: the
@@ -139,7 +148,10 @@ Default controls:
 | L / R | ZL / R | X / R |
 | Start | START | START |
 
-Anti-aliasing, screen shape and frame buffer emulation take effect when a game starts. A changed
+Game screen, side borders and screen shape update immediately, including while paused.
+Aspect ratio is locked to 4:3 when the game is on the bottom screen.
+Widescreen geometry updates when gameplay resumes. Anti-aliasing and frame buffer emulation
+take effect when a game starts. A changed
 value turns orange, and a banner offers **Restart** (X), which starts the same game again with
 the new settings (CIA; with the .3dsx, start ctr64 again).
 

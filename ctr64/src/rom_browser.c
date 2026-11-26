@@ -266,15 +266,18 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             /* D-pad left / right: by letter. The Circle Pad moves one game whichever way it is
              * pushed (right/down next, left/up previous): a letter jump from a sideways push felt
              * unexpected. */
+            int direction = 0;
             if (rep & (KEY_DLEFT | KEY_DRIGHT))
                 sel = letter_jump(sel, (rep & KEY_DRIGHT) ? 1 : -1);
-            else
-                sel = (sel + ((rep & (KEY_DDOWN | KEY_CPAD_DOWN | KEY_CPAD_RIGHT)) ? 1 : g_count - 1)) % g_count;
+            else {
+                direction = (rep & (KEY_DDOWN | KEY_CPAD_DOWN | KEY_CPAD_RIGHT)) ? 1 : -1;
+                sel = (sel + direction + g_count) % g_count;
+            }
             if (sel * ROW_H < scroll)
                 scroll = sel * ROW_H;
             if (sel * ROW_H + CARD_H > scroll + LIST_H)
                 scroll = sel * ROW_H + CARD_H - LIST_H;
-            boxart_select(sel);
+            boxart_select(sel, direction);
             redraw = true;
         }
         if (touch.dragging && touch.dy && max_scroll) {
@@ -302,7 +305,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
                         return ROM_BROWSER_PICKED;
                     }
                     sel = i;
-                    boxart_select(sel);
+                    boxart_select(sel, 0);
                     redraw = true;
                 }
             }

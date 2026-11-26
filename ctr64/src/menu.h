@@ -31,3 +31,5 @@ int menu_debug_row(void);
 void menu_apply_settings(void);
 /* HOME Menu / exit (true) and back (false): the bottom backlight on, and off again when set so */
 void menu_screen_suspend(bool suspend);
+/* true while menu_run() owns the UI canvas (guards background/log console writes) */
+bool menu_is_open(void);

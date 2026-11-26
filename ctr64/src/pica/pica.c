@@ -38,15 +38,18 @@ static struct {
     Slot slots[SLOT_COUNT];
     int cur;
     bool in_frame;
+    gfxScreen_t lcd;
+    bool wide; /* 800x240 top LCD wide mode */
 
     gxCmdQueue_s queue;
     u64 base; /* entries dropped by queue clears, so fences stay monotonic */
 
     u32 frame_no; /* frames begun */
     bool swap_pending;
-    u64 present_fence;
+    u64 present_fence, present_queued;
     u8 *top_fb[3];  /* presentation buffers, see top_buffers() */
-    u8 *top_own[2]; /* the ones allocated here */
+    u8 *top_own[3]; /* the ones allocated here */
+    size_t top_fb_bytes; /* allocated bytes per top_fb[] buffer */
     int top_next;   /* buffer the next transfer goes to */
     unsigned present_set; /* framebuffer register set used by the last present */
 
@@ -58,6 +61,23 @@ static struct {
     u64 frame_first_entry;
     PicaStats stats;
 } P;
+
+/* Present a completed transfer without waiting for another game frame. The producer
+ * owns GX; this small worker only reads completion and submits LCD buffers. */
+static Thread g_present_thread;
+static LightLock g_present_lock;
+static CondVar g_present_changed;
+static bool g_present_stop;
+static bool g_serial_gx; /* dev-only diagnostic: one outstanding GX job */
+static bool g_ordered_gx; /* dev diagnostic: drain only between completion domains */
+enum GxDomain { GX_DOMAIN_NONE, GX_DOMAIN_P3D, GX_DOMAIN_PPF, GX_DOMAIN_PSC };
+static enum GxDomain g_last_domain;
+static volatile unsigned g_present_phase;
+static u64 g_present_ticks, g_present_max;
+static unsigned g_present_count;
+static void present_worker(void *arg);
+static void present_drain(void);
+static u8 *lcd_frame(int index);
 
 static float ticks_to_ms(u64 ticks)
 {
@@ -90,6 +110,19 @@ void pica_wait_report(FILE *f)
     for (int i = 0; i < 8 && g_waits[i].where; i++)
         fprintf(f, " %s %lu/%.2f", g_waits[i].where, (unsigned long)g_waits[i].count, g_waits[i].ms);
     memset(g_waits, 0, sizeof(g_waits));
+    LightLock_Lock(&g_present_lock);
+    fprintf(f, " present-mode %s gx-mode %s", g_present_thread ? "worker" : "legacy",
+            g_serial_gx ? "serial" : g_ordered_gx ? "ordered" : "queued");
+#ifdef CTR64_REMOTE
+    extern bool ctr64_gsp_diag_ready(void);
+    fprintf(f, " gsp-map %d", ctr64_gsp_diag_ready());
+#endif
+    if (g_present_count)
+        fprintf(f, " present-ready %u/%.2f max %.2f ms", g_present_count,
+                ticks_to_ms(g_present_ticks) / g_present_count, ticks_to_ms(g_present_max));
+    g_present_ticks = g_present_max = 0;
+    g_present_count = 0;
+    LightLock_Unlock(&g_present_lock);
 }
 
 static void note_wait(const char *where, float ms)
@@ -134,10 +167,12 @@ unsigned pica_queue_drains; /* full GX queue: waited for the GPU to finish every
 static void queue_recycle(void)
 {
     gxCmdQueueWait(&P.queue, -1);
+    LightLock_Lock(&g_present_lock);
     P.base += P.queue.numEntries; /* before Stop: stopping an idle queue clears it */
     gxCmdQueueStop(&P.queue);
     gxCmdQueueClear(&P.queue);
     gxCmdQueueRun(&P.queue);
+    LightLock_Unlock(&g_present_lock);
 }
 
 /* profiler (prof.c): running totals in ticks. GPU idle: from the queue's completion callback
@@ -217,6 +252,21 @@ void pica_gputime_report(FILE *f)
 
 static bool g_fill_vram;
 static const char *g_fill_who; /* DEV ONLY gputime: the fill's caller */
+
+/* libctru reports a completion count, not per-entry fences. Preserve a completed
+ * prefix across engines before allowing resources guarded by that count to be
+ * reused. Same-engine jobs may remain batched. This must surround submissions,
+ * not reservations: the FCRAM clear fallback submits a fill followed by a copy. */
+static void queue_order_before(enum GxDomain domain)
+{
+    if (g_serial_gx || (g_ordered_gx && domain != g_last_domain))
+        wait_fence(queue_enqueued());
+}
+#define QUEUE_SUBMIT(domain, call) do { \
+    queue_order_before(domain); \
+    call; \
+    g_last_domain = domain; \
+} while (0)
 static void queue_reserve_tag(int entries, const char *fn);
 #define queue_reserve(n) queue_reserve_tag((n), __func__)
 static void queue_reserve_tag(int entries, const char *fn)
@@ -314,7 +364,7 @@ static void submit_commands(void)
         g_subs[k].pos = queue_enqueued();
         g_subs[k].vi = ctr64_vi_count;
     }
-    GX_ProcessCommandList(list, words * 4, GX_CMDLIST_FLUSH);
+    QUEUE_SUBMIT(GX_DOMAIN_P3D, GX_ProcessCommandList(list, words * 4, GX_CMDLIST_FLUSH));
     P.cmd_bytes += words * 4;
 }
 
@@ -346,6 +396,10 @@ void pica_debug_dump(FILE *f, const char *dir, bool regs_only)
 {
     if (regs_only)
         goto regs;
+#ifdef CTR64_REMOTE
+    extern void ctr64_gsp_debug(FILE *, const char *);
+    ctr64_gsp_debug(f, dir);
+#endif
     extern void pica_state_debug(FILE *f);
     fprintf(f, "GPU queue: completed %llu enqueued %llu (base %llu num %u cur %u last %u max %u)\n",
             queue_completed(), queue_enqueued(), P.base, P.queue.numEntries, P.queue.curEntry,
@@ -355,6 +409,9 @@ void pica_debug_dump(FILE *f, const char *dir, bool regs_only)
         fprintf(f, "  pending entry %lu: type %u args %08lx %08lx %08lx %08lx %08lx %08lx\n", (unsigned long)i,
                 e->type, e->args[0], e->args[1], e->args[2], e->args[3], e->args[4], e->args[5]);
     }
+    fprintf(f, "present: worker %d phase %u pending %d fence %llu next %d lcd pending %d\n",
+            g_present_thread != NULL, g_present_phase, P.swap_pending, P.present_fence, P.top_next,
+            (int)gspIsPresentPending(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM));
     fprintf(f, "slots (cmd phys, pool phys, pool used): cur %d frame %lu\n", P.cur, (unsigned long)P.frame_no);
     for (int i = 0; i < SLOT_COUNT; i++)
         fprintf(f, "  %d: %08lx %08lx %lu\n", i, osConvertVirtToPhys(P.slots[i].cmd),
@@ -483,8 +540,10 @@ void pica_lcd_gamma(bool on)
 static void apt_hook(APT_HookType type, void *param)
 {
     (void)param;
-    if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONEXIT)
+    if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONEXIT) {
         wait_fence(queue_enqueued());
+        present_drain();
+    }
     if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONSLEEP || type == APTHOOK_ONEXIT) {
         g_gamma_away = true;
         gamma_update();
@@ -499,12 +558,26 @@ static void apt_hook(APT_HookType type, void *param)
 bool pica_init(void)
 {
     {
+        FILE *f = fopen("sdmc:/3ds/ctr64/serialgx.txt", "r");
+        g_serial_gx = f != NULL;
+        if (f)
+            fclose(f);
+        f = fopen("sdmc:/3ds/ctr64/orderedgx.txt", "r");
+        g_ordered_gx = f != NULL;
+        if (f)
+            fclose(f);
+        g_last_domain = GX_DOMAIN_NONE;
+    }
+    {
         FILE *f = fopen("sdmc:/3ds/ctr64/gpucheck.txt", "r");
         pica_gpucheck = f != NULL;
         if (f)
             fclose(f);
     }
     memset(&P, 0, sizeof(P));
+    LightLock_Init(&g_present_lock);
+    CondVar_Init(&g_present_changed);
+    g_present_stop = false;
     for (int i = 0; i < SLOT_COUNT; i++) {
         P.slots[i].cmd = linearMemAlign(CMDBUF_BYTES, 16);
         P.slots[i].pool = linearMemAlign(POOL_BYTES, 128);
@@ -520,12 +593,30 @@ bool pica_init(void)
     gxCmdQueueRun(&P.queue);
     aptHook(&P.apt_cookie, apt_hook, NULL);
     P.cur = SLOT_COUNT - 1;
+    FILE *legacy = fopen("sdmc:/3ds/ctr64/latepresent.txt", "r");
+    if (legacy)
+        fclose(legacy);
+    else {
+        s32 priority = 0x30;
+        svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+        g_present_thread = threadCreate(present_worker, NULL, 8 * 1024, priority - 1, -2, false);
+    }
     return true;
 }
 
 void pica_exit(void)
 {
     wait_fence(queue_enqueued());
+    present_drain();
+    if (g_present_thread) {
+        LightLock_Lock(&g_present_lock);
+        g_present_stop = true;
+        CondVar_Signal(&g_present_changed);
+        LightLock_Unlock(&g_present_lock);
+        threadJoin(g_present_thread, U64_MAX);
+        threadFree(g_present_thread);
+        g_present_thread = NULL;
+    }
     gxCmdQueueWait(&P.queue, -1);
     gxCmdQueueStop(&P.queue);
     gxCmdQueueClear(&P.queue);
@@ -533,9 +624,11 @@ void pica_exit(void)
     aptUnhook(&P.apt_cookie);
     pica_lcd_gamma(false);
     free(P.queue.entries);
-    if (P.top_fb[2]) /* hand the screen back to libctru's buffers before freeing ours */
-        gfxScreenSwapBuffers(GFX_TOP, false);
-    for (int i = 0; i < 2; i++)
+    if (P.top_fb[2]) { /* stop LCD reads before freeing our presentation buffers */
+        gfxScreenSwapBuffers(P.lcd, false);
+        gspWaitForVBlank();
+    }
+    for (int i = 0; i < 3; i++)
         if (P.top_own[i])
             linearFree(P.top_own[i]);
     for (int i = 0; i < SLOT_COUNT; i++) {
@@ -591,23 +684,113 @@ void pica_frame_begin(void)
     P.in_frame = true;
 }
 
-/* Three top-screen buffers (BGR8, FCRAM, 240x400 as the LCD scans them): libctru's two from
- * gfxInit, plus one more. */
+static u32 present_fmt(gfxScreen_t lcd)
+{
+    /* libctru gfxPresentFramebuffer: BIT(6) (0x40) is set ONLY for 400px 2D top LCD;
+     * 800px wide mode and bottom LCD both omit 0x40. */
+    return GSP_BGR8_OES | (lcd == GFX_TOP && !P.wide ? 0x40 : 0) | 0x100;
+}
+
+/* Three owned BGR8 buffers, 240x400 (or 240x800 in wide mode) in LCD column order. The menu
+ * uses libctru's buffers independently, so either LCD can display a completed game frame. */
 static bool top_buffers(void)
 {
-    if (P.top_fb[2])
-        return true;
-    P.top_fb[0] = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-    gfxScreenSwapBuffers(GFX_TOP, false);
-    P.top_fb[1] = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
-    if (P.top_fb[1] == P.top_fb[0])
-        P.top_fb[1] = P.top_own[0] = linearAlloc(TOP_FB_BYTES);
-    P.top_fb[2] = P.top_own[1] = linearAlloc(TOP_FB_BYTES);
-    if (!P.top_fb[1] || !P.top_fb[2]) {
-        P.top_fb[2] = NULL;
-        return false;
+    const size_t need = 240u * (P.wide ? 800u : 400u) * 3u;
+    if (P.top_fb[2] && P.top_fb_bytes == need) return true;
+    for (int i = 0; i < 3; i++) {
+        if (P.top_own[i]) linearFree(P.top_own[i]);
+        P.top_fb[i] = P.top_own[i] = NULL;
     }
+    P.top_fb_bytes = 0;
+    for (int i = 0; i < 3; i++) {
+        P.top_fb[i] = P.top_own[i] = linearAlloc(need);
+        if (!P.top_fb[i]) {
+            for (int j = 0; j <= i; j++) {
+                if (P.top_own[j]) linearFree(P.top_own[j]);
+                P.top_fb[j] = P.top_own[j] = NULL;
+            }
+            return false;
+        }
+    }
+    P.top_fb_bytes = need;
+    P.top_next = 0;
     return true;
+}
+
+void pica_set_wide(bool wide)
+{
+    if (wide == P.wide) return;
+    pica_flush();
+    pica_wait_idle();
+    present_drain();
+    if (P.swap_pending) {
+        wait_fence(P.present_fence);
+        P.swap_pending = false;
+    }
+    if (P.top_fb[2]) { /* stop LCD reads before freeing our presentation buffers */
+        gfxScreenSwapBuffers(P.lcd, false);
+        gspWaitForVBlank();
+    } else {
+        gspWaitForVBlank();
+    }
+    for (int i = 0; i < 3; i++) {
+        if (P.top_own[i]) linearFree(P.top_own[i]);
+        P.top_fb[i] = P.top_own[i] = NULL;
+    }
+    P.top_fb_bytes = 0;
+    P.top_next = 0;
+    P.wide = wide;
+    gfxSetWide(wide && P.lcd == GFX_TOP);
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    /* Commit the new 400px/800px mode to GSP immediately with a clean black frame */
+    {
+        u16 fw = 0, fh = 0;
+        u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fw, &fh);
+        if (fb && fw && fh)
+            memset(fb, 0, (size_t)fw * fh * 3u);
+    }
+    gfxSwapBuffers();
+    gspWaitForVBlank();
+}
+
+/* LCD columns are contiguous. A 40-column offset selects the central 320x240
+ * image without changing the render target or copying pixels on the CPU. */
+static u8 *lcd_frame(int index)
+{
+    return P.top_fb[index] + (P.lcd == GFX_BOTTOM ? 40 * 240 * 3 : 0);
+}
+
+/* Called with emulation/video work drained. Keep the completed frame alive while
+ * both LCDs exchange roles; menu drawing never shares these presentation buffers. */
+void pica_set_output(gfxScreen_t lcd)
+{
+    if (lcd == P.lcd) return;
+    pica_flush();
+    pica_wait_idle();
+    present_drain();
+    if (P.swap_pending) {
+        wait_fence(P.present_fence);
+        P.present_set ^= 1;
+        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM,
+                         P.present_set, lcd_frame(P.top_next), lcd_frame(P.top_next),
+                         240 * 3, present_fmt(P.lcd));
+        P.top_next = (P.top_next + 1) % 3;
+        P.swap_pending = false;
+    }
+    gspWaitForVBlank();
+    P.lcd = lcd;
+    gfxSetWide(P.wide && lcd == GFX_TOP);
+    gfxSetScreenFormat(lcd, GSP_BGR8_OES);
+    gfxSetDoubleBuffering(lcd, true);
+    if (P.top_fb[2]) {
+        const int last = (P.top_next + 2) % 3;
+        P.present_set ^= 1;
+        gspPresentBuffer(lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM,
+                         P.present_set, lcd_frame(last), lcd_frame(last),
+                         240 * 3, present_fmt(lcd));
+        gspWaitForVBlank();
+    }
 }
 
 const void *pica_top_latest(unsigned *bytes)
@@ -617,9 +800,10 @@ const void *pica_top_latest(unsigned *bytes)
     /* the one presented last: what the LCD shows. A transfer still waiting to be presented may
      * not have landed yet (Star Fox: the remote SHOT showed a torn image with a doubled ship
      * that the LCD never did) */
-    void *p = P.top_fb[(P.top_next + 2) % 3];
-    GSPGPU_InvalidateDataCache(p, TOP_FB_BYTES);
-    *bytes = TOP_FB_BYTES;
+    void *p = lcd_frame((P.top_next + 2) % 3);
+    const unsigned n = 240u * (P.lcd == GFX_TOP ? (P.wide ? 800u : 400u) : 320u) * 3u;
+    GSPGPU_InvalidateDataCache(p, n);
+    *bytes = n;
     return p;
 }
 
@@ -679,6 +863,53 @@ static void flash_check(const u8 *fb)
         memcpy(prev, fb, TOP_FB_BYTES);
 }
 
+/* No GX calls here: queue recycling and the completion snapshot share this lock. */
+static void present_worker(void *arg)
+{
+    (void)arg;
+    LightLock_Lock(&g_present_lock);
+    while (!g_present_stop) {
+        while (!P.swap_pending && !g_present_stop) {
+            g_present_phase = 0;
+            /* Recheck even if a cross-core wakeup was lost (as for the gfx worker). */
+            CondVar_WaitTimeout(&g_present_changed, &g_present_lock, 1000000);
+        }
+        if (g_present_stop)
+            break;
+        const bool gpu_pending = queue_completed() < P.present_fence;
+        const bool lcd_pending = gspIsPresentPending(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM);
+        if (gpu_pending || lcd_pending) {
+            g_present_phase = gpu_pending ? 1 : 2;
+            LightLock_Unlock(&g_present_lock);
+            svcSleepThread(250000); /* poll at 0.25 ms intervals while a transfer is pending */
+            LightLock_Lock(&g_present_lock);
+            continue;
+        }
+        g_present_phase = 3;
+        const u64 latency = svcGetSystemTick() - P.present_queued;
+        g_present_ticks += latency;
+        if (latency > g_present_max) g_present_max = latency;
+        g_present_count++;
+        P.present_set ^= 1;
+        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, lcd_frame(P.top_next), lcd_frame(P.top_next),
+                         240 * 3, present_fmt(P.lcd));
+        P.top_next = (P.top_next + 1) % 3;
+        P.swap_pending = false;
+        CondVar_Broadcast(&g_present_changed);
+    }
+    LightLock_Unlock(&g_present_lock);
+}
+
+static void present_drain(void)
+{
+    if (!g_present_thread)
+        return;
+    LightLock_Lock(&g_present_lock);
+    while (P.swap_pending)
+        CondVar_WaitTimeout(&g_present_changed, &g_present_lock, 1000000);
+    LightLock_Unlock(&g_present_lock);
+}
+
 void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
 {
     Slot *s = &P.slots[P.cur];
@@ -688,16 +919,18 @@ void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
     submit_commands();
     P.stats.cpu_ms = ticks_to_ms(svcGetSystemTick() - P.tick_begin);
 
-    /* Triple-buffered presentation. The previous frame's transfer is presented once it has
+    /* Legacy fallback when the presentation worker is unavailable (latepresent.txt for A/B).
+     * Triple-buffered presentation. The previous frame's transfer is presented once it has
      * landed; GSP latches it at the next VBlank. Only if the present before that is still
      * unlatched (we are running faster than 60 Hz) do we wait for VBlank. That keeps the
      * buffer shown on screen, the one waiting to be latched and the one transferred into next
      * distinct, so the CPU never blocks on VBlank while emulation runs below full speed. */
-    if (P.swap_pending) {
+    present_drain();
+    if (!g_present_thread && P.swap_pending) {
         wait_fence(P.present_fence);
-        if (pica_flashwatch)
+        if (P.lcd == GFX_TOP && pica_flashwatch)
             flash_check(P.top_fb[P.top_next]);
-        if (gspIsPresentPending(GSP_SCREEN_TOP)) {
+        if (gspIsPresentPending(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM)) {
             CRUMB("pica: vblank");
             u64 t0 = svcGetSystemTick();
             gspWaitForVBlank();
@@ -705,19 +938,31 @@ void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
             P.stats.vblank_ms += ticks_to_ms(svcGetSystemTick() - t0);
             pica_prof_ticks[1] += svcGetSystemTick() - t0;
         }
+        LightLock_Lock(&g_present_lock);
+        const u64 latency = svcGetSystemTick() - P.present_queued;
+        g_present_ticks += latency;
+        if (latency > g_present_max) g_present_max = latency;
+        g_present_count++;
+        LightLock_Unlock(&g_present_lock);
         P.present_set ^= 1;
-        gspPresentBuffer(GSP_SCREEN_TOP, P.present_set, P.top_fb[P.top_next], P.top_fb[P.top_next],
-                         240 * 3, GSP_BGR8_OES | 0x40 | 0x100);
+        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, lcd_frame(P.top_next), lcd_frame(P.top_next),
+                         240 * 3, present_fmt(P.lcd));
         P.top_next = (P.top_next + 1) % 3;
         P.swap_pending = false;
     }
 
-    if (screen && lcd == GFX_TOP && top_buffers()) {
+    if (g_present_thread && P.top_fb[2] && P.lcd == GFX_TOP && !P.wide && pica_flashwatch)
+        flash_check(P.top_fb[(P.top_next + 2) % 3]);
+    if (screen && lcd == P.lcd && top_buffers()) {
         u32 dim = GX_BUFFER_DIM(screen->width, screen->height);
         queue_reserve(1);
-        GX_DisplayTransfer((u32 *)screen->color, dim, (u32 *)P.top_fb[P.top_next], dim, PRESENT_FLAGS);
+        QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)screen->color, dim, (u32 *)P.top_fb[P.top_next], dim, PRESENT_FLAGS));
+        LightLock_Lock(&g_present_lock);
         P.present_fence = queue_enqueued();
+        P.present_queued = svcGetSystemTick();
         P.swap_pending = true;
+        CondVar_Signal(&g_present_changed);
+        LightLock_Unlock(&g_present_lock);
     }
 
     s->fence = queue_enqueued();
@@ -751,10 +996,10 @@ void pica_untile_rgba8(const void *src, u16 width, u16 rows, void *dst)
     PICA_CHECK(!width || !rows || (width & 7) || (rows & 7) || width > 1024 || rows > 1024, "%s %ux%u", __func__, width, rows);
     pica_flush();
     queue_reserve(1);
-    GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                            GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+                           GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO)));
     wait_fence(queue_enqueued());
     pica_cache_invalidate(dst, (u32)width * rows * 4);
 }
@@ -768,10 +1013,10 @@ void pica_untile_async(const void *src, u16 width, u16 rows, void *dst, u32 bpp)
     PICA_CHECK(!width || !rows || (width & 7) || (rows & 7) || width > 1024 || rows > 1024, "%s %ux%u", __func__, width, rows);
     pica_flush();
     queue_reserve(1);
-    GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                            GX_TRANSFER_IN_FORMAT(xfer_fmt(bpp)) | GX_TRANSFER_OUT_FORMAT(xfer_fmt(bpp)) |
-                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO)));
 }
 
 /* 2x2 box downscale of a tiled RGBA8 (bpp 4) or RGBA5551 (2) image (width x rows, multiples of 16) into a linear
@@ -782,10 +1027,10 @@ void pica_downscale2(const void *src, u16 width, u16 rows, void *dst, u32 bpp)
     PICA_CHECK(!width || !rows || (width & 7) || (rows & 7) || width > 1024 || rows > 1024, "%s %ux%u", __func__, width, rows);
     pica_flush();
     queue_reserve(1);
-    GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width / 2, rows / 2),
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width / 2, rows / 2),
                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                            GX_TRANSFER_IN_FORMAT(xfer_fmt(bpp)) | GX_TRANSFER_OUT_FORMAT(xfer_fmt(bpp)) |
-                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_XY));
+                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_XY)));
 }
 
 /* linear RGBA8 or RGBA5551 (width x rows, multiples of 8) to tiled, queued after everything submitted so far */
@@ -794,10 +1039,10 @@ void pica_tile(const void *src, u16 width, u16 rows, void *dst, u32 bpp)
     PICA_CHECK(!width || !rows || (width & 7) || (rows & 7) || width > 1024 || rows > 1024, "%s %ux%u", __func__, width, rows);
     pica_flush();
     queue_reserve(1);
-    GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)src, GX_BUFFER_DIM(width, rows), (u32 *)dst, GX_BUFFER_DIM(width, rows),
                        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) |
                            GX_TRANSFER_IN_FORMAT(xfer_fmt(bpp)) | GX_TRANSFER_OUT_FORMAT(xfer_fmt(bpp)) |
-                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+                           GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO)));
 }
 
 u64 pica_fence(void)
@@ -951,17 +1196,17 @@ static void fill_any_impl(void *p, u32 bytes, u32 value, u32 bpp)
     g_fill_vram = is_vram(p);
     if (is_vram(p) || g_fcram_fill || !g_fill_scratch) {
         queue_reserve(1);
-        GX_MemoryFill((u32 *)p, value, (u32 *)((u8 *)p + bytes), fill_control(bpp), NULL, 0, NULL, 0);
+        QUEUE_SUBMIT(GX_DOMAIN_PSC, GX_MemoryFill((u32 *)p, value, (u32 *)((u8 *)p + bytes), fill_control(bpp), NULL, 0, NULL, 0));
         return;
     }
     u32 first = bytes < FILL_SCRATCH_BYTES ? bytes : FILL_SCRATCH_BYTES;
     queue_reserve(2);
-    GX_MemoryFill((u32 *)g_fill_scratch, value, (u32 *)((u8 *)g_fill_scratch + first), fill_control(bpp), NULL, 0, NULL, 0);
-    GX_TextureCopy((u32 *)g_fill_scratch, 0, (u32 *)p, 0, first, GX_TRANSFER_RAW_COPY(1));
+    QUEUE_SUBMIT(GX_DOMAIN_PSC, GX_MemoryFill((u32 *)g_fill_scratch, value, (u32 *)((u8 *)g_fill_scratch + first), fill_control(bpp), NULL, 0, NULL, 0));
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)g_fill_scratch, 0, (u32 *)p, 0, first, GX_TRANSFER_RAW_COPY(1)));
     for (u32 done = first; done < bytes;) {
         u32 n = done < bytes - done ? done : bytes - done;
         queue_reserve(1);
-        GX_TextureCopy((u32 *)p, 0, (u32 *)((u8 *)p + done), 0, n, GX_TRANSFER_RAW_COPY(1));
+        QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)p, 0, (u32 *)((u8 *)p + done), 0, n, GX_TRANSFER_RAW_COPY(1)));
         done += n;
     }
 }
@@ -981,7 +1226,7 @@ void pica_fill_selftest(void)
     memset(buf, 0, bytes);
     pica_cache_flush(buf, bytes);
     queue_reserve(1);
-    GX_MemoryFill(buf, 0x5A3C1E0Fu, buf + bytes / 4, fill_control(4), NULL, 0, NULL, 0);
+    QUEUE_SUBMIT(GX_DOMAIN_PSC, GX_MemoryFill(buf, 0x5A3C1E0Fu, buf + bytes / 4, fill_control(4), NULL, 0, NULL, 0));
     wait_fence(queue_enqueued());
     pica_cache_invalidate(buf, bytes);
     u32 good = 0;
@@ -1029,7 +1274,7 @@ void pica_clear(const PicaTarget *t, u32 rgba, bool clear_depth, u32 depth24)
         u32 dval = t->depth_fmt == GPU_RB_DEPTH24_STENCIL8 ? (depth24 & 0xFFFFFF) : depth24;
         if (both_vram || g_fcram_fill) {
             queue_reserve(1);
-            GX_MemoryFill(c0, rgba, c1, fill_control(cbpp), d0, dval, d1, fill_control(dbpp));
+            QUEUE_SUBMIT(GX_DOMAIN_PSC, GX_MemoryFill(c0, rgba, c1, fill_control(cbpp), d0, dval, d1, fill_control(dbpp)));
         } else {
             fill_any(c0, pixels * cbpp, rgba, cbpp);
             fill_any(d0, pixels * dbpp, dval, dbpp);
@@ -1052,7 +1297,7 @@ void pica_copy(void *dst, const void *src, u32 bytes)
     pica_cache_flush(src, bytes);
     submit_commands();
     queue_reserve(1);
-    GX_TextureCopy((u32 *)src, 0, (u32 *)dst, 0, bytes, GX_TRANSFER_RAW_COPY(1));
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)src, 0, (u32 *)dst, 0, bytes, GX_TRANSFER_RAW_COPY(1)));
 }
 
 void pica_copy_from_vram(void *dst, const void *src, u32 bytes)
@@ -1060,7 +1305,7 @@ void pica_copy_from_vram(void *dst, const void *src, u32 bytes)
     PICA_CHECK(!bytes || (bytes & 15) || ((u32)dst & 7) || ((u32)src & 7), "copy %p <- %p bytes %lu", dst, src, (unsigned long)bytes);
     submit_commands();
     queue_reserve(1);
-    GX_TextureCopy((u32 *)src, 0, (u32 *)dst, 0, bytes, GX_TRANSFER_RAW_COPY(1));
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)src, 0, (u32 *)dst, 0, bytes, GX_TRANSFER_RAW_COPY(1)));
 }
 
 /* GPU copy of bytes from contiguous src into dst, run16 * 16 bytes at a time with gap16 * 16
@@ -1070,8 +1315,8 @@ void pica_copy_gap(void *dst, const void *src, u32 bytes, u32 run16, u32 gap16)
     PICA_CHECK(!bytes || (bytes & 15) || !run16 || (bytes / 16) % run16, "copy_gap bytes %lu run16 %lu gap16 %lu", (unsigned long)bytes, (unsigned long)run16, (unsigned long)gap16);
     submit_commands();
     queue_reserve(1);
-    GX_TextureCopy((u32 *)src, GX_BUFFER_DIM(run16, 0), (u32 *)dst, GX_BUFFER_DIM(run16, gap16), bytes,
-                   GX_TRANSFER_RAW_COPY(1));
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)src, GX_BUFFER_DIM(run16, 0), (u32 *)dst, GX_BUFFER_DIM(run16, gap16), bytes,
+                   GX_TRANSFER_RAW_COPY(1)));
 }
 
 void pica_copy_rect(void *dst, const void *src, u32 bytes, u32 run16, u32 in_gap16, u32 out_gap16)
@@ -1079,8 +1324,8 @@ void pica_copy_rect(void *dst, const void *src, u32 bytes, u32 run16, u32 in_gap
     PICA_CHECK(!bytes || (bytes & 15) || !run16 || (bytes / 16) % run16, "copy_rect bytes %lu run16 %lu gaps %lu %lu", (unsigned long)bytes, (unsigned long)run16, (unsigned long)in_gap16, (unsigned long)out_gap16);
     submit_commands();
     queue_reserve(1);
-    GX_TextureCopy((u32 *)src, GX_BUFFER_DIM(run16, in_gap16), (u32 *)dst, GX_BUFFER_DIM(run16, out_gap16), bytes,
-                   GX_TRANSFER_RAW_COPY(1));
+    QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_TextureCopy((u32 *)src, GX_BUFFER_DIM(run16, in_gap16), (u32 *)dst, GX_BUFFER_DIM(run16, out_gap16), bytes,
+                   GX_TRANSFER_RAW_COPY(1)));
 }
 
 void pica_fill_zero(void *p, u32 bytes)

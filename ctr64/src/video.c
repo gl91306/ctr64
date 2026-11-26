@@ -22,6 +22,11 @@ static struct {
     float proj_screen[4][4];
 } V;
 
+static bool game_bottom;
+static bool g_wide_supported = true;
+static bool g_wide;
+static u32 *g_scan_tex[2];
+
 bool video_init(void)
 {
     {   /* dev switch noclrdraw.txt: FCRAM color targets cleared by copies, not a quad (pica.c) */
@@ -55,14 +60,48 @@ bool video_init(void)
     shaderProgramSetVsh(&V.prog, ctru_dvle(V.dvlb, 0));
     V.u_proj = shaderInstanceGetUniformLocation(V.prog.vertexShader, "projection");
     pica_mtx_ortho_tilt(V.proj_screen, 0, 400, 240, 0, 0.0f, 1.0f);
+    {
+        u8 model = 0;
+        bool ok = R_SUCCEEDED(cfguInit()) && R_SUCCEEDED(CFGU_GetSystemModel(&model));
+        cfguExit();
+        g_wide_supported = !ok || model != CFG_MODEL_2DS;
+    }
     pica_fill_selftest();
     ctr64_time_mark("GPU fill test done");
     video_npot_selftest();
     return true;
 }
 
+bool video_wide_supported(void) { return g_wide_supported; }
+bool video_is_wide(void) { return g_wide; }
+unsigned video_width(void) { return g_wide ? 800 : 400; }
+void video_set_wide(bool wide)
+{
+    wide = wide && g_wide_supported;
+    g_wide = wide;
+    pica_mtx_ortho_tilt(V.proj_screen, 0, (float)video_width(), 240, 0, 0.0f, 1.0f);
+    pica_set_wide(wide);
+}
+gfxScreen_t video_lcd(void) { return game_bottom ? GFX_BOTTOM : GFX_TOP; }
+int ctr64_bottom_game_applied(void) { return game_bottom; }
+void video_set_game_screen(bool bottom)
+{
+    pica_set_output(bottom ? GFX_BOTTOM : GFX_TOP);
+    game_bottom = bottom;
+    if (bottom) pica_lcd_gamma(false);
+    gfxSetScreenFormat(video_lcd(), GSP_BGR8_OES);
+    gfxSetDoubleBuffering(video_lcd(), true);
+}
+
 void video_exit(void)
 {
+    for (int i = 0; i < 2; i++) {
+        if (g_scan_tex[i]) {
+            linearFree(g_scan_tex[i]);
+            g_scan_tex[i] = NULL;
+        }
+    }
+    pica_set_wide(false);
     pica_exit();
     shaderProgramFree(&V.prog);
     DVLB_Free(V.dvlb);
@@ -279,21 +318,21 @@ void video_draw_to_screen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16
                           bool top_is_t0, bool linear)
 {
     /* 4:3 image centered on the 400x240 screen */
-    draw_screen_quad(tex, tw, th, fmt, w, h, top_is_t0, linear, 40, 360);
+    draw_screen_quad(tex, tw, th, fmt, w, h, top_is_t0, linear, (video_width() - 320) / 2, (video_width() + 320) / 2);
 }
 
 void video_draw_fullscreen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
                            bool top_is_t0, bool linear)
 {
-    draw_screen_quad(tex, tw, th, fmt, w, h, top_is_t0, linear, 0, 400);
+    draw_screen_quad(tex, tw, th, fmt, w, h, top_is_t0, linear, 0, video_width());
 }
 
+extern int ctr64_aspect_applied(void);
 void video_draw_borders(const PicaTarget *t)
 {
     bool changed = false;
     const void *tex = border_texture(&changed);
-    if (!tex)
-        return;
+    if (ctr64_aspect_applied() != 0) return;
     PicaTev tev;
     VideoBatch b;
     if (changed)
@@ -313,30 +352,129 @@ void video_draw_borders(const PicaTarget *t)
     for (int unit = 1; unit < 3; unit++)
         pica_texture(unit, NULL, 0, 0, GPU_RGBA8, 0);
     pica_tev_default(&tev);
-    tev.src_rgb = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+    tev.src_rgb = GPU_TEVSOURCES(tex ? GPU_TEXTURE0 : GPU_CONSTANT, 0, 0);
     tev.src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0);
-    tev.color = 0xFFFFFFFF;
+    tev.color = tex ? 0xFFFFFFFF : pica_const_color(0, 0, 0, 255);
     pica_tev(0, &tev);
     pica_tev_default(&tev);
     for (int i = 1; i < 6; i++)
         pica_tev(i, &tev);
     /* memory row 0 = image row 0 is sampled at v = 1 */
+    const float w = (float)video_width();
+    const float side = (float)BORDER_SIDE * (w / 400.0f);
     const float u_side = (float)BORDER_SIDE / BORDER_TW, u_right = (float)BORDER_RIGHT_U / BORDER_TW;
     const float v_bot = 1.0f - 240.0f / BORDER_TH;
     if (video_batch_begin(&b, 12)) {
-        video_batch_quad4(&b, 0, 0, BORDER_SIDE, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, 1.0f, u_side, v_bot);
-        video_batch_quad4(&b, 400 - BORDER_SIDE, 0, 400, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, u_right, 1.0f,
+        video_batch_quad4(&b, 0, 0, side, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, 1.0f, u_side, v_bot);
+        video_batch_quad4(&b, w - side, 0, w, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, u_right, 1.0f,
                           u_right + u_side, v_bot);
         video_batch_draw(&b);
     }
 }
 
+static u32 *scanline_texture(int level)
+{
+    const int idx = level - 1;
+    if (idx < 0 || idx > 1)
+        return NULL;
+    if (g_scan_tex[idx])
+        return g_scan_tex[idx];
+    u32 *tex = linearMemAlign(8 * 8 * 4, 128);
+    if (!tex)
+        return NULL;
+    const u8 alpha = idx == 0 ? 64 : 128;
+    for (u32 y = 0; y < 8; y++) {
+        const u32 c = (y & 1) ? pica_rgba8(0, 0, 0, alpha) : pica_rgba8(0, 0, 0, 0);
+        for (u32 x = 0; x < 8; x++) {
+            u32 m = 0;
+            for (int b = 0; b < 3; b++)
+                m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
+            tex[m] = c;
+        }
+    }
+    pica_cache_flush(tex, 8 * 8 * 4);
+    pica_texture_flush_cache();
+    g_scan_tex[idx] = tex;
+    return tex;
+}
+
+void video_draw_scanlines(const PicaTarget *t, int level)
+{
+    if (level <= 0 || level > 2)
+        return;
+    u32 *tex = scanline_texture(level);
+    if (!tex)
+        return;
+    PicaTev tev;
+    VideoBatch b;
+    pica_bind_target(t);
+    pica_viewport(0, 0, t->width, t->height);
+    pica_scissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    pica_depth_test(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    pica_depth_map(-1.0f, 0.0f);
+    pica_cull(GPU_CULL_NONE);
+    pica_alpha_test(false, GPU_ALWAYS, 0);
+    pica_blend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
+    video_use_program(V.proj_screen);
+    pica_texture(0, tex, 8, 8, GPU_RGBA8,
+                 GPU_TEXTURE_MAG_FILTER(GPU_NEAREST) | GPU_TEXTURE_MIN_FILTER(GPU_NEAREST) |
+                     GPU_TEXTURE_WRAP_S(GPU_REPEAT) | GPU_TEXTURE_WRAP_T(GPU_REPEAT));
+    for (int unit = 1; unit < 3; unit++)
+        pica_texture(unit, NULL, 0, 0, GPU_RGBA8, 0);
+    pica_tev_default(&tev);
+    tev.src_rgb = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+    tev.src_alpha = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+    pica_tev(0, &tev);
+    pica_tev_default(&tev);
+    for (int i = 1; i < 6; i++)
+        pica_tev(i, &tev);
+    const float w = (float)video_width();
+    if (video_batch_begin(&b, 6)) {
+        video_batch_quad4(&b, 0, 0, w, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, 0, 1.0f, 30.0f);
+        video_batch_draw(&b);
+    }
+    pica_blend_off();
+}
+
+/* Recompose the frozen window into the separate screen target; never overwrite
+ * the original, so repeated paused changes always sample the same completed image. */
+void video_preview_rotated(const void *tex, u16 tw, u16 th, unsigned sx, unsigned sw, unsigned dw)
+{
+    draw_screen_quad(NULL, 0, 0, GPU_RGBA8, 0, 0, false, true, 0, 400);
+    for (int i = 0; i < 3; i++) pica_texture(i, NULL, 0, 0, GPU_RGBA8, 0);
+    pica_texture(0, tex, tw, th, GPU_RGBA8,
+                 GPU_TEXTURE_MAG_FILTER(GPU_LINEAR) | GPU_TEXTURE_MIN_FILTER(GPU_LINEAR) |
+                 GPU_TEXTURE_WRAP_S(GPU_CLAMP_TO_EDGE) | GPU_TEXTURE_WRAP_T(GPU_CLAMP_TO_EDGE));
+    PicaTev tev;
+    pica_tev_default(&tev);
+    tev.src_rgb = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+    tev.src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0);
+    tev.color = 0xFFFFFFFF;
+    pica_tev(0, &tev);
+    pica_tev_default(&tev);
+    for (int i = 1; i < 6; i++) pica_tev(i, &tev);
+    VideoBatch b;
+    const float x0 = (400.0f - dw) / 2, x1 = x0 + dw;
+    const float u = 240.0f / tw, v0 = (float)(400 - sx) / th, v1 = (float)(400 - sx - sw) / th;
+    if (video_batch_begin(&b, 6)) {
+        video_batch_vertex(&b, x0, 0, 0xFFFFFF, u, v0);
+        video_batch_vertex(&b, x0, 240, 0xFFFFFF, 0, v0);
+        video_batch_vertex(&b, x1, 240, 0xFFFFFF, 0, v1);
+        video_batch_vertex(&b, x0, 0, 0xFFFFFF, u, v0);
+        video_batch_vertex(&b, x1, 240, 0xFFFFFF, 0, v1);
+        video_batch_vertex(&b, x1, 0, 0xFFFFFF, u, v1);
+        video_batch_draw(&b);
+    }
+    video_draw_borders(&V.screen);
+    video_present();
+}
+
 void video_present(void)
 {
-    pica_frame_end(&V.screen, GFX_TOP);
+    pica_frame_end(&V.screen, video_lcd());
 }
 
 void video_present_target(const PicaTarget *t)
 {
-    pica_frame_end(t, GFX_TOP);
+    pica_frame_end(t, video_lcd());
 }

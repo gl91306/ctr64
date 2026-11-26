@@ -448,7 +448,7 @@ static void watchdog(void *arg)
         svcSleepThread(1000000000LL);
         if (ctr64_heartbeat == last) {
             if (++stuck >= 2) {
-                if (g_settings.debug_info)
+                if (g_settings.debug_info && g_settings.bottom_screen == BOTTOM_MENU && !menu_is_open())
                     printf("\x1b[26;0Hstall %lus at: %s          \n", stuck, ctr64_crumb ? ctr64_crumb : "?");
                 if (g_stats) {
                     fprintf(g_stats, "stall %lus at: %s | video: %s | called from %p %p\n", stuck,
@@ -650,6 +650,7 @@ static void run_game(void)
     while (aptMainLoop()) {
         u32 kdown, kheld, kup;
         ui_scan(&kdown, &kheld, &kup); /* hidScanInput (+ the development UI script) */
+        kdown |= core_host_menu_input();
         if ((kdown & KEY_SELECT) || menu_running_touched(kdown)) {
             core_host_rb_save();
             core_host_flush_log();
@@ -861,7 +862,7 @@ static void run_game(void)
             ctr64_frames_healed = 0;
             ctr64_frames_skipped = 0;
             ctr64_prof_on = g_prof_file || ctr64_profiler == 2;
-            if (g_settings.debug_info) {
+            if (g_settings.debug_info && g_settings.bottom_screen == BOTTOM_MENU) {
             printf("\x1b[%d;0Hemu    %6.2f ms/frame   \n", menu_debug_row(), emu_ms / 60);
             printf("gpu    %6.2f ms cpu, %5.2f ms wait   \n", s->cpu_ms, s->fence_wait_ms);
             printf("vi     st %08lx org %06lx w %lu   \n", g_dev.vi.regs[VI_STATUS_REG],
@@ -1167,7 +1168,7 @@ static void run_game(void)
             ctr_jit_compile_ticks = 0;
             ctr_jit_flush_calls = ctr_jit_flush_bytes = 0;
             ctr_jit_flush_ticks = 0;
-            if (g_settings.debug_info)
+            if (g_settings.debug_info && g_settings.bottom_screen == BOTTOM_MENU)
                 ui_present(); /* the debug text printed above */
             t_last = now;
             emu_ms = 0;
@@ -1294,6 +1295,10 @@ int main(void)
          * ROM is loaded; menu_init loads the settings again later */
         settings_load(DATA_DIR "/settings.txt");
         settings_publish();
+        menu_screen_suspend(true);
+        video_set_wide(g_settings.wide_mode && !g_settings.bottom_game && video_wide_supported());
+        video_set_game_screen(g_settings.bottom_game);
+        ui_set_screen(g_settings.bottom_game ? GFX_TOP : GFX_BOTTOM);
         if (core_host_load(rom)) {
             s32 prio = 0x30;
             svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -1339,6 +1344,7 @@ int main(void)
             core_host_unload();
             border_free();
             pica_lcd_gamma(false);
+            video_set_wide(false);
             {   /* dev switch blockmap.txt: the rest of the block map (ctr_jit.c) */
                 extern void ctr_jit_blockmap_flush(void);
                 ctr_jit_blockmap_flush();

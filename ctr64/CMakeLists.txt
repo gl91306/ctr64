@@ -23,6 +23,7 @@ add_executable(ctr64
   src/audio_async.c
   src/menu.c
   src/settings.c
+  src/control_map.c
   src/audio_ndsp.c
   src/core_host.c
   src/ctru_abi.c
@@ -81,6 +82,9 @@ if(CTR64_STARTLOG)
 endif()
 if(CTR64_REMOTE)
   target_sources(ctr64 PRIVATE src/remote.c)
+  target_sources(ctr64 PRIVATE src/gsp_diag.c)
+  target_link_options(ctr64 PRIVATE -Wl,--wrap=gspSubmitGxCommand
+    -Wl,--wrap=svcSendSyncRequest -Wl,--wrap=svcMapMemoryBlock)
   target_compile_definitions(ctr64 PRIVATE CTR64_REMOTE=1)
 endif()
 

@@ -6,8 +6,7 @@
 /* User settings, edited in the bottom-screen menu (menu.c) and kept in
  * sdmc:/3ds/ctr64/settings.txt as key=value lines. */
 
-/* N64 inputs that can be assigned a 3DS button (the analog stick, C-stick and D-pad are fixed:
- * Circle Pad = stick, C-stick = C buttons, D-pad = D-pad) */
+/* N64 buttons that can be assigned a 3DS button; stick sources are configured separately. */
 enum {
     IN_A, IN_B, IN_Z, IN_L, IN_R, IN_START, IN_CUP, IN_CDOWN, IN_CLEFT, IN_CRIGHT,
     IN_COUNT
@@ -22,7 +21,11 @@ enum {
 enum { ASPECT_43, ASPECT_STRETCH, ASPECT_WIDE, ASPECT_COUNT };
 /* what fills the sides of a 4:3 picture (border.h) */
 enum { BORDER_OFF, BORDER_ART, BORDER_CONSOLE, BORDER_COUNT };
-/* bottom_screen while a game runs: the menu card and speed, black, or the backlight off */
+/* final screen scaling filter (pica_ContextImpl.cpp) */
+enum { FILTER_SMOOTH, FILTER_SHARP, FILTER_COUNT };
+/* GPU scanline overlay (video.c) */
+enum { SCANLINES_OFF, SCANLINES_LIGHT, SCANLINES_STRONG, SCANLINES_COUNT };
+/* Menu LCD while a game runs: the menu card and speed, black, or the backlight off. */
 enum { BOTTOM_MENU, BOTTOM_BLANK, BOTTOM_OFF, BOTTOM_COUNT };
 
 typedef struct {
@@ -39,12 +42,18 @@ typedef struct {
     int fb_copy;      /* frame buffer copy to RDRAM: FB_COPY_GAME or GLideN64's 0 off, 1 sync, 2 async */
     bool fb_emulation; /* GLideN64 frame buffer emulation (applies when a game starts) */
     bool anti_aliasing; /* render at 2x and scale down (New 3DS; applies when a game starts) */
-    int aspect;        /* ASPECT_*: 4:3, stretched to 5:3, widescreen hack (applies when a game starts) */
+    bool wide_mode;    /* 800x240 top LCD mode (all models except Old 2DS; applies when a game starts) */
+    int screen_filter; /* FILTER_*: final presentation filter (Smooth / Sharp, live) */
+    int scanlines;     /* SCANLINES_*: GPU scanline overlay (Off / Light / Strong, live) */
+    bool bottom_game; /* game on bottom LCD (switches immediately from the menu) */
+    int aspect;        /* ASPECT_*: 4:3, stretched to 5:3, widescreen hack (live layout; new geometry on resume) */
     int border;        /* BORDER_*: the sides of the screen next to a 4:3 picture */
+    bool vertical_carousel; /* game-list box art scrolls vertically instead of horizontally */
     bool dark_mode;    /* the bottom-screen UI in dark colours (ui_set_dark) */
-    int bottom_screen; /* BOTTOM_*: the bottom screen while a game runs (any touch opens the menu) */
-    int stick_range; /* percent: 100 = full N64 deflection at the Circle Pad's edge */
+    int bottom_screen; /* BOTTOM_*: the menu screen while a game runs (any touch opens the menu) */
+    int stick_range; /* percent: 100 = full N64 deflection at the selected pad's edge */
     bool swap_dpad;  /* the 3DS D-pad is the N64 stick (full deflection), the Circle Pad the N64 D-pad */
+    bool swap_cstick; /* C-stick = N64 stick, Circle Pad = C buttons (New 3DS) */
     uint32_t map[IN_COUNT]; /* 3DS KEY_* bits (one or more buttons), 0 = none */
 } Settings;
 
@@ -68,7 +77,7 @@ bool settings_save(const char *path);
 #define SETTINGS_PATH "sdmc:/3ds/ctr64/settings.txt"
 
 /* Per-game controls: sdmc:/3ds/ctr64/controls/<ROM id>.txt holds a game's own mapping (map_*,
- * stick_range, swap_dpad). Loaded over the shared one when the game starts (after settings_load);
+ * stick_range, swap_dpad, swap_cstick). Loaded over the shared one when the game starts (after settings_load);
  * while it is in use, settings_save writes the controls there and keeps the shared ones in
  * settings.txt. */
 void settings_game_controls_load(const char *rom_id);

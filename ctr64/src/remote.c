@@ -441,9 +441,34 @@ static void pause_shot(int s)
         reply(s, "ERR no top-screen image yet");
         return;
     }
-    reply(s, "OK %u %u", tb, bb);
-    if (send_all(s, top, tb) == 0)
-        send_all(s, bot, bb);
+    if (ui_screen() == GFX_TOP) {
+        /* Keep SHOT's physical-LCD protocol: top BGR8, bottom RGB565. */
+        reply(s, "OK %u %u", 400 * 240 * 3, 320 * 240 * 2);
+        u8 col[240 * 3];
+        for (unsigned x = 0; x < 400; x++) {
+            for (unsigned y = 0; y < 240; y++) {
+                const u16 c = bot[x * 240 + y];
+                col[y * 3] = (c & 31) * 255 / 31;
+                col[y * 3 + 1] = ((c >> 5) & 63) * 255 / 63;
+                col[y * 3 + 2] = (c >> 11) * 255 / 31;
+            }
+            if (send_all(s, col, sizeof(col)) != 0) return;
+        }
+        for (unsigned x = 0; x < 320; x++) {
+            const u8 *src = (const u8 *)top + x * 240 * 3;
+            for (unsigned y = 0; y < 240; y++) {
+                const u16 c = ((src[y * 3 + 2] >> 3) << 11) |
+                              ((src[y * 3 + 1] >> 2) << 5) | (src[y * 3] >> 3);
+                col[y * 2] = c & 255;
+                col[y * 2 + 1] = c >> 8;
+            }
+            if (send_all(s, col, 240 * 2) != 0) return;
+        }
+    } else {
+        reply(s, "OK %u %u", tb, bb);
+        if (send_all(s, top, tb) == 0)
+            send_all(s, bot, bb);
+    }
 }
 
 void remote_pause_poll(void)

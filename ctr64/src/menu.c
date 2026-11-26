@@ -9,10 +9,13 @@
 
 #include "audio_ndsp.h"
 #include "border.h"
+#include "boxart.h"
 #include "core_host.h"
 #include "remote.h"
 #include "rom_browser.h"
 #include "settings.h"
+#include "control_map.h"
+#include "video.h"
 #include "ui/icons_img.h"
 #include "ui/n64pad_img.h"
 #include "ui/ui.h"
@@ -31,6 +34,7 @@ static bool g_no_game; /* menu_settings: opened from the game list, no game load
 int ctr64_game_fb_copy(void);         /* GLideN64: the running game's own copy mode */
 int ctr64_fb_emulation_applied(void); /* GLideN64: frame buffer emulation the game started with */
 int ctr64_aa_applied(void);           /* ... anti-aliasing */
+int ctr64_bottom_game_applied(void); /* video.c: current gameplay LCD */
 int ctr64_aspect_applied(void);       /* ... screen shape (ASPECT_*) */
 int ctr64_aa_available(void);         /* New 3DS: room for anti-aliasing */
 int ctr64_aa_excluded(void);          /* main.c: not for the running game (memory) */
@@ -55,10 +59,10 @@ static void console_window(void)
 {
     PrintConsole *con = ui_console();
     if (g_settings.debug_info) {
-        consoleSetWindow(con, 0, DEBUG_ROW, 40, 30 - DEBUG_ROW);
+        consoleSetWindow(con, 0, DEBUG_ROW, UI_W / 8, 30 - DEBUG_ROW);
         consoleClear();
     } else {
-        consoleSetWindow(con, 0, 29, 40, 1); /* stray output goes to the last line */
+        consoleSetWindow(con, 0, 29, UI_W / 8, 1); /* stray output goes to the last line */
     }
 }
 
@@ -67,31 +71,41 @@ int menu_debug_row(void)
     return DEBUG_ROW + 1; /* 1-based screen row: libctru's cursor positions ignore the window */
 }
 
-/* "Bottom screen: Off" turns the bottom backlight off while the game runs (gsp::Lcd) */
+/* Only the menu LCD may be switched off; remember its identity across screen changes. */
 static bool g_backlight_off;
-static void bottom_backlight(bool on)
+static gfxScreen_t g_backlight_screen;
+static void menu_backlight(bool on)
 {
-    if (on != g_backlight_off)
+    if (g_backlight_off && (on || g_backlight_screen != ui_screen())) {
+        if (R_SUCCEEDED(gspLcdInit())) {
+            const Result r = GSPLCD_PowerOnBacklight(g_backlight_screen == GFX_TOP ? GSPLCD_SCREEN_TOP : GSPLCD_SCREEN_BOTTOM);
+            gspLcdExit();
+            if (R_SUCCEEDED(r)) g_backlight_off = false;
+        }
+    }
+    if (on || g_backlight_off)
         return;
     if (R_SUCCEEDED(gspLcdInit())) {
-        if (on)
-            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTTOM);
-        else
-            GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTTOM);
+        g_backlight_screen = ui_screen();
+        const Result r = GSPLCD_PowerOffBacklight(g_backlight_screen == GFX_TOP ? GSPLCD_SCREEN_TOP : GSPLCD_SCREEN_BOTTOM);
         gspLcdExit();
+        g_backlight_off = R_SUCCEEDED(r);
+        char line[80];
+        snprintf(line, sizeof(line), "menu backlight off: %s result %08lx", ui_screen() == GFX_TOP ? "top" : "bottom", (unsigned long)r);
+        extern void ctr64_log_line(const char *);
+        ctr64_log_line(line);
     }
-    g_backlight_off = !on;
 }
 
 /* the game runs with the card and speed hidden (Debug info shows its counters anyway) */
-static bool running_hidden(void) { return g_settings.bottom_screen != BOTTOM_MENU && !g_settings.debug_info; }
+static bool running_hidden(void) { return g_settings.bottom_screen != BOTTOM_MENU; }
 
 void menu_screen_suspend(bool suspend)
 {
     if (suspend)
-        bottom_backlight(true);
+        menu_backlight(true);
     else if (g_running_drawn && running_hidden() && g_settings.bottom_screen == BOTTOM_OFF)
-        bottom_backlight(false);
+        menu_backlight(false);
 }
 
 static void draw_stats_card(void)
@@ -140,7 +154,7 @@ static void draw_running(void)
         ui_present();
         g_running_drawn = true;
         if (g_settings.bottom_screen == BOTTOM_OFF)
-            bottom_backlight(false);
+            menu_backlight(false);
         return;
     }
     ui_background(0, UI_H);
@@ -149,9 +163,10 @@ static void draw_running(void)
         const int x = 8, w = UI_W - 16, y = RUN_CARD_Y, h = RUN_CARD_H;
         ui_rrect(x, y + 1, w, h, 10, UI_SHADOW, UI_SHADOW);
         ui_rrect(x, y, w, h, 10, UI_CARD, UI_CARD_BOT);
-        ui_text(UI_W / 2, ui_text_y(UI_BODY, y + 17), UI_BODY, UI_TEXT, UI_CENTER, "Touch here or press SELECT");
+        ui_text(UI_W / 2, ui_text_y(UI_BODY, y + 17), UI_BODY, UI_TEXT, UI_CENTER,
+                ui_screen() == GFX_TOP ? "Tap bottom screen to pause" : "Touch here or press SELECT");
         ui_text(UI_W / 2, ui_text_y(UI_SMALL, y + 35), UI_SMALL, UI_TEXT_DIM, UI_CENTER,
-                "Save states, settings and controls");
+                ui_screen() == GFX_TOP ? "SELECT: menu, save states and settings" : "Save states, settings and controls");
         ui_rrect(UI_W / 2 - 60, y + 53, 120, 28, 14, UI_RGB(0x14, 0x9C, 0xDC), UI_RGB(0x14, 0x9C, 0xDC));
         ui_rrect(UI_W / 2 - 60, y + 52, 120, 28, 14, UI_RGB(0x46, 0xC8, 0xF6), UI_RGB(0x1E, 0xA6, 0xE4));
         ui_text(UI_W / 2, ui_text_y(UI_BODY, y + 66), UI_BODY, UI_WHITE, UI_CENTER, "Menu");
@@ -168,6 +183,7 @@ void menu_init(const char *settings_path)
     snprintf(g_settings_path, sizeof(g_settings_path), "%s", settings_path);
     settings_load(settings_path);
     settings_game_controls_load(core_host_rom_id()); /* the game's own controls, if saved */
+    control_map_load(core_host_rom_id());
     settings_publish();
     menu_apply_settings();
     ui_init();
@@ -192,6 +208,8 @@ void menu_draw_running(void)
 
 bool menu_running_touched(u32 down)
 {
+    if (ui_screen() == GFX_TOP)
+        return (down & KEY_TOUCH) != 0;
     if (!(down & KEY_TOUCH) || g_settings.debug_info || running_hidden())
         return (down & KEY_TOUCH) && (g_settings.debug_info || running_hidden()); /* any touch */
     touchPosition tp;
@@ -206,7 +224,7 @@ typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
 
 enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
 enum { A_VOLUME, A_SOUND, A_COUNT };
-enum { V_FRAMESKIP, V_LIMIT, V_AA, V_ASPECT, V_BORDER, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
+enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
        V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
 #define PAD_N ((int)(sizeof(k_n64pad_hot) / sizeof(k_n64pad_hot[0])))
 #define PAD_STICK -1
@@ -220,7 +238,7 @@ static Page g_page;
 static int g_sel;
 static int g_scroll;          /* list pages */
 static int g_capture = -1;    /* controls: N64 input waiting for a 3DS button */
-static bool g_adjust;         /* controls: the Circle Pad range has focus */
+static bool g_adjust;         /* controls: stick source/range has focus */
 static u64 g_capture_until;
 static u32 g_capture_keys;    /* controls: 3DS buttons pressed so far while capturing */
 static Rect g_w[32];
@@ -243,9 +261,9 @@ static bool aa_excluded_here(void)
 static bool fb_emulation_pending(void)
 {
     return !g_no_game && (g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0) ||
-           g_settings.aspect != ctr64_aspect_applied() ||
            (ctr64_aa_available() && g_settings.fb_emulation && !aa_excluded_here() &&
-            g_settings.anti_aliasing != (ctr64_aa_applied() != 0)));
+            g_settings.anti_aliasing != (ctr64_aa_applied() != 0)) ||
+           (video_wide_supported() && (g_settings.wide_mode && !g_settings.bottom_game) != video_is_wide()));
 }
 
 static const char *game_title(void)
@@ -372,27 +390,59 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
                          : "");
         }
         break;
+    case V_WIDE:
+        *label = "800px top screen";
+        if (!video_wide_supported()) {
+            snprintf(v, vn, "Not on Old 2DS");
+            *dim = true;
+        } else {
+            const bool want = g_settings.wide_mode && !g_settings.bottom_game;
+            snprintf(v, vn, "%s%s", onoff(want), !g_no_game && want != video_is_wide() ? " *" : "");
+            *dim = g_settings.bottom_game;
+        }
+        break;
+    case V_FILTER: {
+        static const char *const fl[] = {"Smooth", "Sharp"};
+        *label = "Scaling filter";
+        snprintf(v, vn, "%s", fl[g_settings.screen_filter]);
+        break;
+    }
+    case V_SCANLINES: {
+        static const char *const sl[] = {"Off", "Light", "Strong"};
+        *label = "Scanlines";
+        snprintf(v, vn, "%s", sl[g_settings.scanlines]);
+        break;
+    }
+    case V_GAME_SCREEN:
+        *label = "Game screen";
+        snprintf(v, vn, "%s%s", g_settings.bottom_game ? "Bottom" : "Top",
+                 !g_no_game && video_is_wide() && g_settings.bottom_game ? " *" : "");
+        break;
     case V_ASPECT: {
         static const char *const as[] = {"4:3", "Stretch", "Widescreen"};
-        *label = "Screen";
-        snprintf(v, vn, "%s%s", as[g_settings.aspect],
-                 !g_no_game && g_settings.aspect != ctr64_aspect_applied() ? " *" : "");
+        *label = "Aspect ratio";
+        snprintf(v, vn, "%s", as[g_settings.bottom_game ? ASPECT_43 : g_settings.aspect]);
+        *dim = g_settings.bottom_game;
         break;
     }
     case V_BORDER: {
         static const char *const bs[] = {"Off", "Box art", "Console"};
         *label = "Side borders (4:3)";
         snprintf(v, vn, "%s", bs[g_settings.border]);
-        *dim = g_settings.aspect != ASPECT_43;
+        *dim = g_settings.aspect != ASPECT_43 || g_settings.bottom_game;
         break;
     }
+    case V_CAROUSEL:
+        *label = "Box art carousel";
+        snprintf(v, vn, "%s", g_settings.vertical_carousel ? "Vertical" : "Horizontal");
+        break;
     case V_DARK:
         *label = "Dark mode";
         snprintf(v, vn, "%s", onoff(g_settings.dark_mode));
         break;
     case V_BOTTOM: {
         static const char *const bs[] = {"Menu", "Blank", "Off"};
-        *label = "Bottom screen in game";
+        *label = "Menu display";
         snprintf(v, vn, "%s", bs[g_settings.bottom_screen]);
         break;
     }
@@ -629,6 +679,21 @@ static bool has_cstick(void)
     return known;
 }
 
+/* Keep the historical D-pad swap setting compatible with existing controls files. */
+static const char *stick_source(void)
+{
+    return g_settings.swap_dpad ? "D-Pad" : g_settings.swap_cstick ? "C-Stick" : "Circle Pad";
+}
+
+static void change_stick_source(int dir)
+{
+    const int count = has_cstick() ? 3 : 2;
+    int source = g_settings.swap_dpad ? count - 1 : g_settings.swap_cstick ? 1 : 0;
+    source = (source + dir + count) % count;
+    g_settings.swap_dpad = source == count - 1;
+    g_settings.swap_cstick = count == 3 && source == 1;
+}
+
 static void draw_panel(void)
 {
     ui_clip(PANEL_X - 2, STAGE_Y - 2, UI_W - PANEL_X + 2, STAGE_H + 5);
@@ -641,7 +706,7 @@ static void draw_panel(void)
     ui_text_fit(cx, ui_text_y(UI_BODY, STAGE_Y + 67), UI_BODY, UI_TEXT, UI_CENTER, PANEL_W - 8, pad_title(g_sel));
     ui_fill(PANEL_X + 12, STAGE_Y + 81, PANEL_W - 24, 1, UI_DIVIDER);
     ui_text_fit(cx, STAGE_Y + 86, UI_SMALL, UI_TEXT_DIM, UI_CENTER, PANEL_W - 6,
-                in == PAD_STICK ? (g_settings.swap_dpad ? "3DS D-Pad" : "Circle Pad range") : "3DS");
+                in == PAD_STICK ? stick_source() : "3DS");
     const UiCol ac = UI_SEL;
     const int hint_y = STAGE_Y + STAGE_H - 30;
     if (g_capture >= 0) {
@@ -669,16 +734,16 @@ static void draw_panel(void)
         ui_arrow(PANEL_X + 9, CHIP_Y, 9, -1, ac);
         ui_arrow(PANEL_X + PANEL_W - 9, CHIP_Y, 9, 1, ac);
         const UiCol hc = g_adjust ? UI_SEL : UI_TEXT_DIM;
-        ui_text(cx, hint_y, UI_SMALL, hc, UI_CENTER, g_adjust ? "Left / Right" : "Press A");
-        ui_text(cx, hint_y + 12, UI_SMALL, hc, UI_CENTER, "to change");
+        ui_text_fit(cx, hint_y, UI_SMALL, hc, UI_CENTER, PANEL_W - 8, g_adjust ? "Up/Down: input" : "A: change input");
+        ui_text_fit(cx, hint_y + 12, UI_SMALL, hc, UI_CENTER, PANEL_W - 8, g_adjust ? "Left/Right: range" : "and range");
     } else {
         const u32 k = g_settings.map[in];
         chip(cx, CHIP_Y, PANEL_W - 36, k ? map_name(k) : "None", false, !k);
         ui_arrow(PANEL_X + 9, CHIP_Y, 9, -1, ac);
         ui_arrow(PANEL_X + PANEL_W - 9, CHIP_Y, 9, 1, ac);
         if (in >= IN_CUP && in <= IN_CRIGHT && has_cstick()) {
-            /* core_host reads the C-Stick for the C buttons whatever the mapping */
-            ui_text(cx, hint_y, UI_SMALL, UI_TEXT_DIM, UI_CENTER, "The C-Stick");
+            /* The pad not used as the main stick supplies the C buttons. */
+            ui_text(cx, hint_y, UI_SMALL, UI_TEXT_DIM, UI_CENTER, g_settings.swap_cstick ? "The Circle Pad" : "The C-Stick");
             ui_text(cx, hint_y + 12, UI_SMALL, UI_TEXT_DIM, UI_CENTER, "works too");
         }
     }
@@ -722,7 +787,7 @@ static void draw_footer(void)
         if (!g_status[0])
             FOOT(UI_GLYPH_L UI_GLYPH_R, "Slot", 0);
     } else if (g_page == PAGE_CONTROLS && g_adjust) {
-        FOOT(UI_GLYPH_DPAD, "Range", 0);
+        FOOT(UI_GLYPH_DPAD, "Input / range", 0);
         FOOT(UI_GLYPH_A, "Done", KEY_A);
     } else if (g_page == PAGE_CONTROLS) {
         const int in = pad_input(g_sel);
@@ -829,7 +894,8 @@ static void draw_page(void)
             ui_header(game_title(), "Paused");
     } else {
         const bool own = g_page == PAGE_CONTROLS && !g_no_game && settings_game_controls_active();
-        ui_header_tag(titles[g_page], own ? "(this game)" : NULL, g_no_game ? "Settings" : game_title());
+        ui_header_tag(titles[g_page], g_page == PAGE_CONTROLS && !g_no_game && control_map_active()
+                      ? "(file overrides)" : own ? "(this game)" : NULL, g_no_game ? "Settings" : game_title());
         if (g_page == PAGE_CONTROLS)
             draw_pad();
         else
@@ -902,13 +968,53 @@ static bool change(int i, int dir)
                 return false;
             s->anti_aliasing = !s->anti_aliasing;
             settings_publish();
+        } else if (i == V_WIDE) {
+            if (!video_wide_supported() || s->bottom_game)
+                return false;
+            s->wide_mode = !s->wide_mode;
+        } else if (i == V_FILTER) {
+            s->screen_filter = (s->screen_filter + (dir ? dir : 1) + FILTER_COUNT) % FILTER_COUNT;
+        } else if (i == V_SCANLINES) {
+            s->scanlines = (s->scanlines + (dir ? dir : 1) + SCANLINES_COUNT) % SCANLINES_COUNT;
+        } else if (i == V_GAME_SCREEN) {
+            s->bottom_game = !s->bottom_game;
+            if (s->bottom_game) s->aspect = ASPECT_43;
+            settings_publish();
+            if (!g_no_game && !video_is_wide()) {
+                extern void ctr64_gfx_drain(void);
+                ctr64_gfx_drain();
+                menu_backlight(true);
+                video_set_game_screen(s->bottom_game);
+                ui_set_screen(s->bottom_game ? GFX_TOP : GFX_BOTTOM);
+                extern void ctr64_refresh_video(int);
+                ctr64_refresh_video(s->aspect);
+                console_window();
+                g_repaint = true;
+            }
         } else if (i == V_ASPECT) {
+            if (s->bottom_game) return false;
             s->aspect = (s->aspect + (dir ? dir : 1) + ASPECT_COUNT) % ASPECT_COUNT;
             settings_publish();
+            if (!g_no_game) {
+                extern void ctr64_gfx_drain(void);
+                extern void ctr64_refresh_video(int);
+                ctr64_gfx_drain();
+                pica_flush(); pica_wait_idle();
+                ctr64_refresh_video(s->aspect);
+            }
         } else if (i == V_BORDER) {
             s->border = (s->border + (dir ? dir : 1) + BORDER_COUNT) % BORDER_COUNT;
-            if (!g_no_game)
+            if (!g_no_game) {
+                extern void ctr64_gfx_drain(void);
+                extern void ctr64_redraw_borders(void);
+                ctr64_gfx_drain();
+                pica_flush(); pica_wait_idle();
                 border_refresh();
+                ctr64_redraw_borders();
+            }
+        } else if (i == V_CAROUSEL) {
+            s->vertical_carousel = !s->vertical_carousel;
+            if (g_no_game) boxart_redraw();
         } else if (i == V_DARK) {
             s->dark_mode = !s->dark_mode;
             ui_set_dark(s->dark_mode);
@@ -1121,18 +1227,21 @@ void menu_settings(const char *settings_path)
     g_no_game = false;
 }
 
+static volatile bool g_menu_open;
+bool menu_is_open(void) { return g_menu_open; }
+
 MenuResult menu_run(void)
 {
     const Settings before = g_settings;
     MenuResult result = MENU_CONTINUE;
     UiTouch touch = {0};
 
+    g_menu_open = true;
     audio_ndsp_pause(true);
-    bottom_backlight(true);
+    menu_backlight(true);
     core_host_block_input(true);
     hidSetRepeatParameters(18, 5);
     console_window();
-    consoleSetWindow(ui_console(), 0, 29, 40, 1);
     go_page(PAGE_MAIN, g_no_game ? M_VIDEO : M_RESUME);
 
     if (!g_no_game)
@@ -1141,6 +1250,7 @@ MenuResult menu_run(void)
     while ((alive = aptMainLoop())) {
         ctr64_heartbeat++;
         gspWaitForVBlank();
+        if (g_no_game) boxart_frame(); /* live carousel preview above the settings */
         if (!g_no_game)
             remote_pause_poll();
         u32 down, held, up;
@@ -1187,17 +1297,25 @@ MenuResult menu_run(void)
         if ((down & KEY_SELECT) && !g_no_game)
             break;
 
-        /* controls: the Circle Pad range has focus */
+        /* controls: stick source/range has focus */
         if (g_adjust) {
-            int dir = (rep & (KEY_DLEFT | KEY_CPAD_LEFT | KEY_DDOWN | KEY_CPAD_DOWN)) ? -1
-                    : (rep & (KEY_DRIGHT | KEY_CPAD_RIGHT | KEY_DUP | KEY_CPAD_UP)) ? 1 : 0;
+            int dir = (rep & (KEY_DLEFT | KEY_CPAD_LEFT)) ? -1
+                    : (rep & (KEY_DRIGHT | KEY_CPAD_RIGHT)) ? 1 : 0;
+            int source_dir = (rep & (KEY_DUP | KEY_CPAD_UP)) ? -1
+                           : (rep & (KEY_DDOWN | KEY_CPAD_DOWN)) ? 1 : 0;
             bool leave = (down & (KEY_A | KEY_B)) != 0;
             if (touch.tap) {
-                if (ui_hit(touch.x, touch.y, PANEL_X, CHIP_Y - 20, PANEL_W, 46) &&
+                if (ui_hit(touch.x, touch.y, PANEL_X, STAGE_Y + 81, PANEL_W, 20))
+                    source_dir = 1;
+                else if (ui_hit(touch.x, touch.y, PANEL_X, CHIP_Y - 20, PANEL_W, 46) &&
                     (touch.x < PANEL_X + 20 || touch.x >= PANEL_X + PANEL_W - 20))
                     dir = touch.x < PANEL_CX ? -1 : 1;
                 else
                     leave = true;
+            }
+            if (source_dir) {
+                change_stick_source(source_dir);
+                after_change();
             }
             if (dir && change(g_sel, dir))
                 after_change();
@@ -1252,6 +1370,10 @@ MenuResult menu_run(void)
                         after_change();
                     }
                 }
+            } else if (g_page == PAGE_CONTROLS && pad_input(g_sel) == PAD_STICK &&
+                       ui_hit(touch.x, touch.y, PANEL_X, STAGE_Y + 81, PANEL_W, 20)) {
+                change_stick_source(1);
+                after_change();
             } else if (g_page == PAGE_CONTROLS && ui_hit(touch.x, touch.y, PANEL_X, CHIP_Y - 20, PANEL_W, 46)) {
                 /* the panel: its arrows change the mapping, the chip itself waits for a button */
                 if (touch.x < PANEL_X + 20 || touch.x >= PANEL_X + PANEL_W - 20) {
@@ -1316,6 +1438,7 @@ MenuResult menu_run(void)
             memcpy(g_settings.map, d.map, sizeof(d.map));
             g_settings.stick_range = d.stick_range;
             g_settings.swap_dpad = d.swap_dpad;
+            g_settings.swap_cstick = d.swap_cstick;
             snprintf(g_status, sizeof(g_status), "Controls reset to defaults");
             draw_pad();
             draw_footer();
@@ -1343,6 +1466,7 @@ MenuResult menu_run(void)
                 ui_present();
             } else if (in == PAD_DPAD) {
                 g_settings.swap_dpad = !g_settings.swap_dpad;
+                g_settings.swap_cstick = false;
                 snprintf(g_status, sizeof(g_status), g_settings.swap_dpad ? "D-Pad is the stick now" : "Circle Pad is the stick again");
                 draw_pad();
                 draw_footer();
@@ -1431,6 +1555,7 @@ done:
     g_stats_dirty = true;
     if (result == MENU_CONTINUE && !g_no_game)
         draw_running();
+    g_menu_open = false;
     core_host_block_input(false);
     audio_ndsp_pause(false);
     return alive ? result : MENU_EXIT;

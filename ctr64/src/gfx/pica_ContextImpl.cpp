@@ -51,6 +51,7 @@
 #include <3ds.h>
 extern "C" {
 #include "pica/pica.h"
+#include "settings.h"
 #include "video.h"
 }
 #include "ctru_abi.h"
@@ -103,6 +104,8 @@ extern "C" {
 extern "C" bool ctr64_render_skip; /* frameskip.c */
 extern "C" unsigned ctr64_frames_healed; /* frameskip.c: skipped buffers given the last picture */
 extern "C" bool ctr64_frameskip_present(bool stale);
+extern "C" int ctr64_aspect_applied(void);
+
 extern "C" bool ctr64_frame_cleared, ctr64_frame_fbtex, ctr64_frame_drew; /* frameskip.c */
 extern "C" unsigned ctr64_fb_copies;
 bool g_ctr64ReadRgba16; /* ColorBufferToRDRAM: read 16-bit RGBA5551 (GLideN64's converter) instead of RGBA8 bytes */
@@ -314,16 +317,18 @@ static void note_shadow_copy()
 }
 
 static u32 g_rt_pot_bytes; /* the targets drawn lately, at power-of-two sizes (present) */
-static bool pot_storage()
+static bool pot_storage(bool allow_heavy = true)
 {
     if (video_npot_ok)
         return false;
-    const bool aa = config.frameBufferEmulation.enable && config.frameBufferEmulation.nativeResFactor > 1;
-    /* power-of-two targets only if those in use fit the VRAM so (Mario Tennis's do not: its depth
-     * buffer grew to 2 MB and a color buffer was moved every frame) */
-    const bool pot_choice = !aa || g_potfb || (g_shadow_heavy && g_rt_pot_bytes <= 5120 * 1024);
-    if (aa)
-        snprintf(ctr64_rt_mode, sizeof(ctr64_rt_mode), "%s%s%s",
+    /* Start with compact targets at native resolution too: high-resolution games can
+     * exhaust GPU-visible memory before the active-buffer budget is known. Switch to
+     * padded widths only after measured shadow-copy use, and only if the targets fit.
+     * Targets wider than 512 px pad to 1024x512 (2 MB each): three of them exceed VRAM
+     * and can fail allocation in 16 MB FCRAM (C&C 640x480 with AA off), so keep those
+     * at exact widths unless g_potfb is explicitly forced. */
+    const bool pot_choice = g_potfb || (allow_heavy && g_shadow_heavy && g_rt_pot_bytes <= 5120 * 1024);
+    snprintf(ctr64_rt_mode, sizeof(ctr64_rt_mode), "%s%s%s",
                  pot_choice ? "power-of-two widths" : "exact widths + shadow copies", g_shdraw_report,
                  g_fb16 ? " + 16 bit" : "");
     return pot_choice;
@@ -331,7 +336,7 @@ static bool pot_storage()
 
 u16 fb_width(u32 v)
 {
-    if (v < 64 || v > 1024 || pot_storage())
+    if (v < 64 || v > 1024 || pot_storage(v <= 512))
         return pot(v);
     return (u16)((v + 31) & ~31u);
 }
@@ -1078,7 +1083,8 @@ constexpr float k_depth_scale = -(1.0f - 1.0f / 32768.0f);
 const float k_poly_offset = -3.0f / 65536.0f;
 constexpr float k_poly_factor = -3.0f;
 
-constexpr u32 WINDOW_W = 400, WINDOW_H = 240;
+#define WINDOW_W (video_width())
+constexpr u32 WINDOW_H = 240;
 constexpr u32 TEX_WINDOW_COLOR = 0xFFFF0001u, TEX_WINDOW_DEPTH = 0xFFFF0002u;
 
 /* ---- the context ---------------------------------------------------------------------------- */
@@ -1184,6 +1190,9 @@ public:
     /* backend internals */
     void setProgram(const CombinerProgram *p, Kind k) { m_program = p; m_kind = k; }
     void present();
+    void redrawWindow();
+    void previewAspect(int aspect, int sourceAspect);
+    int m_previewSourceAspect = -1;
     void endVI();
     bool skipDraw(bool clear = false);
     void healSkipped(Tex &c);
@@ -1227,6 +1236,12 @@ private:
     bool turned() const { return m_winRot && m_drawFbo == 0; }
     void turnVertices(GVtx *v, u32 n) const
     {
+        if (m_remapViewport) {
+            for (u32 i = 0; i < n; i++) {
+                v[i].x = v[i].x * m_viewportMap[0] + v[i].w * m_viewportMap[2];
+                v[i].y = v[i].y * m_viewportMap[1] + v[i].w * m_viewportMap[3];
+            }
+        }
         if (!turned())
             return;
         for (u32 i = 0; i < n; i++) {
@@ -1235,6 +1250,9 @@ private:
             v[i].y = -x;
         }
     }
+    bool m_remapViewport = false;
+    bool m_noViewportRemap = false, m_loggedViewportRemap = false;
+    float m_viewportMap[4] = {1.0f, 1.0f, 0.0f, 0.0f};
     bool m_winRot = true;
     void allocStorage(Tex &t, bool vram, bool reuse = false, bool zero = true);
     void moveToVram(u32 id, bool copy = true);
@@ -1278,7 +1296,7 @@ private:
     bool setupCombiner(bool rect);
     enum { USE_DRAW, USE_COLOR_CLEARED, USE_DEPTH_ONLY }; /* how materialize's caller uses the FBO */
     void materialize(Fbo &f, int use = USE_DRAW);
-    float poly_offset_for_draw(const GVtx *v, const u16 *idx, u32 count, GPU_Primitive_t prim);
+    GVtx *applyPolyOffset(GVtx *v, u32 &count, const u16 *idx, u32 nidx, GPU_Primitive_t prim, float &fallback_offset);
     GVtx *linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, bool fog_alpha, u16 *&idx, u32 &nidx);
     const char *stateString()
     {
@@ -1291,6 +1309,8 @@ private:
         return b;
     }
     void texture_xforms(TexXform tx[2]);
+    bool m_tileClamp[4] = {};
+    float m_tileLo[4] = {}, m_tileHi[4] = {};
     struct TileRect {
         u16 c0, c1, r0, r1; /* tile columns [c0, c1), tile rows [r0, r1) of the storage */
     };
@@ -1338,6 +1358,7 @@ private:
     std::vector<GVtx> m_idxScratch;   /* drawTriangles: indexed vertices before the expansion */
     std::vector<u32> m_idxUsed;       /* drawTriangles: m_idxGen = vertex referred to by this draw */
     std::vector<u16> m_idxRemap;      /* drawTriangles: its place in the compacted vertices */
+    std::vector<u16> m_idxOrder;      /* drawTriangles: source vertex index for each compacted slot */
     u32 m_idxGen = 0;
     std::unordered_map<u32, Fbo> m_fbo;
     u32 m_nextTex = 1, m_nextFbo = 1;
@@ -1401,7 +1422,6 @@ void ContextImplPica::init()
     ctr64_time_mark("gfx: init");
     SlowStep slow("init", 0);
     g_ctx = this;
-    g_shadow_heavy = false;
     g_shadow_win_start = g_shadow_win_count = 0;
     init_morton();
 
@@ -1428,6 +1448,10 @@ void ContextImplPica::init()
     if (FILE *rl = fopen("sdmc:/3ds/ctr64/rtlog.txt", "r")) {
         fclose(rl);
         m_rtLog = fopen("sdmc:/3ds/ctr64/rtlog.log", "w");
+    }
+    if (FILE *nv = fopen("sdmc:/3ds/ctr64/novpremap.txt", "r")) {
+        fclose(nv);
+        m_noViewportRemap = true;
     }
     if (FILE *nx = fopen("sdmc:/3ds/ctr64/noxfercopy.txt", "r")) {
         fclose(nx);
@@ -1916,7 +1940,6 @@ void *ContextImplPica::gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool 
             if ((ml = fopen("sdmc:/3ds/ctr64/memlog.log", "w"))) {
                 fprintf(ml, "fail %u bytes at %s, linear free %u\n", bytes, where, (unsigned)linearSpaceFree());
                 for (auto &kv : m_tex)
-                    if (kv.second.data)
                         fprintf(ml, "tex %u %ux%u store %ux%u bpp %u depth %d vram %d rt %d lazy %d used %u drawn_frame %u bytes %u\n",
                                 kv.first, kv.second.w, kv.second.h, kv.second.tw, kv.second.th, kv.second.bpp, kv.second.depth,
                                 kv.second.vram, kv.second.rt, kv.second.lazy, kv.second.used_frame, kv.second.draw_frame, storageBytes(kv.second));
@@ -1935,7 +1958,7 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
 {
     CRUMB("gfx: allocStorage");
     t.zclean = 0;
-    const u32 bytes = storageBytes(t);
+    u32 bytes = storageBytes(t);
     if (reuse) {
         /* Storage of the same size released in the last frames (still pending: the GPU may be
          * reading it) is taken over instead of allocating anew: the GPU runs its queue in order,
@@ -1963,6 +1986,16 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
         }
     }
     t.data = gpuAlloc(bytes, vram, t.vram, t.depth);
+    if (!t.data && t.rt && !video_npot_ok && t.w >= 64 && t.w <= 1024 && t.h >= 64 && t.h <= 1024) {
+        const u16 ew = (u16)((t.w + 31) & ~31u);
+        const u16 eh = (u16)((t.h + 7) & ~7u);
+        if (ew < t.tw || eh < t.th) {
+            t.tw = ew;
+            t.th = eh;
+            bytes = storageBytes(t);
+            t.data = gpuAlloc(bytes, vram, t.vram, t.depth);
+        }
+    }
     if (t.data && !t.vram) {
         if (zero) {
             memset(t.data, 0, bytes);
@@ -2749,19 +2782,49 @@ bool ContextImplPica::applyState(bool depth_allowed)
     pica_bind_target(&f.rt);
     pica_bind_program(&m_shader);
     pica_vertex_layout(k_layout, 4, sizeof(GVtx));
-    if (turned())
+    Tex *c = tex(f.color);
+    const s32 px = turned() ? m_vp[1] : m_vp[0];
+    const s32 py = turned() ? WINDOW_W - m_vp[0] - m_vp[2] : m_vp[1];
+    /* PICA viewport origins are signed 10-bit. GLideN64's virtual 640x640 viewport
+     * becomes 1280x1280 with AA; turning it onto the window gives y = -880.
+     * Express the same window positions in a target-sized viewport instead of
+     * truncating the origin in the hardware register. Keep w and depth unchanged. */
+    m_remapViewport = !m_noViewportRemap && (px < -512 || px > 511 || py < -512 || py > 511);
+    if (m_remapViewport) {
+        if (!m_loggedViewportRemap) {
+            char line[144];
+            snprintf(line, sizeof(line), "viewport remap: %ld,%ld %ldx%ld -> %ux%u (turned %d)",
+                     (long)m_vp[0], (long)m_vp[1], (long)m_vp[2], (long)m_vp[3], c->w, c->h, (int)turned());
+            ctr64_log_line(line);
+            m_loggedViewportRemap = true;
+        }
+        const float w = (float)c->w, h = (float)c->h;
+        m_viewportMap[0] = m_vp[2] / w;
+        m_viewportMap[1] = m_vp[3] / h;
+        m_viewportMap[2] = (2.0f * m_vp[0] + m_vp[2]) / w - 1.0f;
+        m_viewportMap[3] = (2.0f * m_vp[1] + m_vp[3]) / h - 1.0f;
+        pica_viewport(0, 0, (u16)(turned() ? c->h : c->w), (u16)(turned() ? c->w : c->h));
+    } else if (turned())
         pica_viewport((u16)m_vp[1], (u16)(WINDOW_W - m_vp[0] - m_vp[2]), (u16)m_vp[3], (u16)m_vp[2]);
     else
         pica_viewport((u16)m_vp[0], (u16)m_vp[1], (u16)m_vp[2], (u16)m_vp[3]);
 
     /* GL clips drawing to the frame buffer's logical size; with scissor on, to the scissor box */
-    Tex *c = tex(f.color);
     s32 x0 = 0, y0 = 0, x1 = c->w, y1 = c->h;
     if (m_enScissor) {
         x0 = m_sc[0] > 0 ? m_sc[0] : 0;
         y0 = m_sc[1] > 0 ? m_sc[1] : 0;
         x1 = m_sc[0] + m_sc[2] < c->w ? m_sc[0] + m_sc[2] : c->w;
         y1 = m_sc[1] + m_sc[3] < c->h ? m_sc[1] + m_sc[3] : c->h;
+        if (x1 <= x0 || y1 <= y0)
+            return false;
+    }
+    if (m_remapViewport) {
+        /* Moving the clip-space boundaries must not reveal pixels outside the old viewport. */
+        x0 = std::max(x0, m_vp[0]);
+        y0 = std::max(y0, m_vp[1]);
+        x1 = std::min(x1, m_vp[0] + m_vp[2]);
+        y1 = std::min(y1, m_vp[1] + m_vp[3]);
         if (x1 <= x0 || y1 <= y0)
             return false;
     }
@@ -2828,6 +2891,7 @@ bool ContextImplPica::applyState(bool depth_allowed)
 void ContextImplPica::bindUnit(int unit, bool n64_filter)
 {
     CRUMB("gfx: bindUnit");
+    m_tileClamp[unit * 2] = m_tileClamp[unit * 2 + 1] = false;
     m_shadowBound[unit] = nullptr;
     ensureStorage(m_unit[unit]); /* sampling a target never drawn to: zeroed storage */
     Tex *t = tex(m_unit[unit]);
@@ -2836,6 +2900,11 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
         return;
     }
     u32 param = t->param;
+    if (m_drawFbo == 0 && !n64_filter) {
+        const GPU_TEXTURE_FILTER_PARAM f = g_settings.screen_filter == FILTER_SHARP ? GPU_NEAREST : GPU_LINEAR;
+        param = (param & ~(GPU_TEXTURE_MAG_FILTER(1) | GPU_TEXTURE_MIN_FILTER(1))) | GPU_TEXTURE_MAG_FILTER(f) |
+                GPU_TEXTURE_MIN_FILTER(f);
+    }
     if (n64_filter) {
         /* GLideN64 keeps N64 textures at GL_NEAREST and filters in the fragment shader when
          * the RDP's texture filter is not point sampling (uTextureFilterMode): use the PICA's
@@ -2855,15 +2924,23 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
                 u32 tileWidth = ((tile->lrs - tile->uls) & 0x03FF) + 1;
                 if (tile->size > ct->size)
                     tileWidth <<= tile->size - ct->size;
-                if (tileWidth > (1u << tile->originalMaskS))
+                if (tileWidth > (1u << tile->originalMaskS)) {
                     param = (param & ~GPU_TEXTURE_WRAP_S(3)) |
                             GPU_TEXTURE_WRAP_S(ct->mirrorS ? GPU_MIRRORED_REPEAT : GPU_REPEAT);
+                    m_tileClamp[unit * 2] = true;
+                    m_tileLo[unit * 2] = 0.5f / sample_w(*t);
+                    m_tileHi[unit * 2] = (tileWidth - 0.5f) / sample_w(*t);
+                }
             }
             if (ct->clampT && ct->maskT) {
                 const u32 tileHeight = ((tile->lrt - tile->ult) & 0x03FF) + 1;
-                if (tileHeight > (1u << tile->originalMaskT))
+                if (tileHeight > (1u << tile->originalMaskT)) {
                     param = (param & ~GPU_TEXTURE_WRAP_T(3)) |
                             GPU_TEXTURE_WRAP_T(ct->mirrorT ? GPU_MIRRORED_REPEAT : GPU_REPEAT);
+                    m_tileClamp[unit * 2 + 1] = true;
+                    m_tileLo[unit * 2 + 1] = 0.5f / sample_h(*t);
+                    m_tileHi[unit * 2 + 1] = (tileHeight - 0.5f) / sample_h(*t);
+                }
             }
         }
     }
@@ -2915,7 +2992,8 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
             pica_texture(unit, NULL, 0, 0, GPU_RGBA8, 0);
             return;
         }
-        pica_texture(unit, sh, pot(t->tw), pot(t->th), t->fmt, param);
+        pica_texture(unit, sh, video_npot_ok ? t->tw : pot(t->tw),
+                     video_npot_ok ? t->th : pot(t->th), t->fmt, param);
     } else {
         pica_texture(unit, t->data, t->tw, t->th, t->fmt, param);
     }
@@ -3634,6 +3712,97 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
     return out;
 }
 
+/* PICA can repeat/mirror or clamp, but the RDP can do both: wrap inside a
+ * finite tile, then hold its border outside it. Split where ST crosses a tile
+ * edge before saturating ST, so a triangle crossing the edge keeps its interior
+ * mapping. Clamping only its vertices stretches textures across that triangle.
+ * No extra textures or render-target memory are needed. */
+static GVtx *clamp_tile(GVtx *v, u32 &count, const u16 *idx, u32 nidx, GPU_Primitive_t prim,
+                       const bool active[4], const float lo[4], const float hi[4], bool fog_alpha)
+{
+    bool needed = false;
+    for (u32 i = 0; i < (nidx ? nidx : count) && !needed; ++i) {
+        const float *st = &v[idx ? idx[i] : i].s0;
+        for (int k = 0; k < 4; ++k)
+            needed |= active[k] && (st[k] < lo[k] || st[k] > hi[k]);
+    }
+    if (!needed)
+        return nullptr;
+    struct Poly { ClipV v[12]; int n; };
+    static std::vector<Poly> pieces, next;
+    static std::vector<GVtx> output;
+    output.clear();
+    const u32 nv = nidx ? nidx : count;
+    const u32 nt = prim == GPU_TRIANGLES ? nv / 3 : nv >= 3 ? nv - 2 : 0;
+    for (u32 t = 0; t < nt; ++t) {
+        u32 vi[3];
+        if (prim == GPU_TRIANGLES) { vi[0] = t*3; vi[1] = t*3+1; vi[2] = t*3+2; }
+        else if (prim == GPU_TRIANGLE_FAN) { vi[0] = 0; vi[1] = t+1; vi[2] = t+2; }
+        else { vi[0] = t; vi[1] = t+1; vi[2] = t+2; if (t & 1) std::swap(vi[0], vi[1]); }
+        Poly triangle;
+        triangle.n = 3;
+        for (int j = 0; j < 3; ++j) triangle.v[j] = to_clip(v[idx ? idx[vi[j]] : vi[j]]);
+        pieces.clear(); pieces.push_back(triangle);
+        for (int k = 0; k < 4; ++k) {
+            if (!active[k]) continue;
+            for (int edge = 0; edge < 2; ++edge) {
+                const float bound = edge ? hi[k] : lo[k];
+                next.clear();
+                for (const Poly &poly : pieces) {
+                    bool below = false, above = false;
+                    for (int j = 0; j < poly.n; ++j) {
+                        below |= poly.v[j].st[k] < bound;
+                        above |= poly.v[j].st[k] > bound;
+                    }
+                    if (!below || !above) { next.push_back(poly); continue; }
+                    Poly halves[2]; halves[0].n = halves[1].n = 0;
+                    for (int j = 0; j < poly.n; ++j) {
+                        const ClipV &a = poly.v[j], &b = poly.v[(j+1)%poly.n];
+                        const float da = a.st[k] - bound, db = b.st[k] - bound;
+                        if (da <= 0) halves[0].v[halves[0].n++] = a;
+                        if (da >= 0) halves[1].v[halves[1].n++] = a;
+                        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+                            const float f = da / (da-db);
+                            ClipV q;
+                            for (int e = 0; e < 4; ++e) {
+                                q.p[e] = a.p[e] + (b.p[e]-a.p[e])*f;
+                                q.st[e] = a.st[e] + (b.st[e]-a.st[e])*f;
+                            }
+                            /* RDP shade is screen-linear; fog alpha remains perspective-correct. */
+                            const float screen_f = q.p[3] > 0 ? f*b.p[3]/q.p[3] : f;
+                            for (int e = 0; e < 4; ++e) {
+                                const float cf = e == 3 && fog_alpha ? f : screen_f;
+                                q.c[e] = a.c[e] + (b.c[e]-a.c[e])*cf;
+                            }
+                            q.st[k] = bound;
+                            halves[0].v[halves[0].n++] = q;
+                            halves[1].v[halves[1].n++] = q;
+                        }
+                    }
+                    for (const Poly &half : halves)
+                        if (half.n >= 3) next.push_back(half);
+                }
+                pieces.swap(next);
+            }
+        }
+        for (Poly &poly : pieces) {
+            for (int j = 0; j < poly.n; ++j)
+                for (int k = 0; k < 4; ++k)
+                    if (active[k]) poly.v[j].st[k] = std::max(lo[k], std::min(hi[k], poly.v[j].st[k]));
+            for (int j = 1; j+1 < poly.n; ++j) {
+                output.push_back(from_clip(poly.v[0]));
+                output.push_back(from_clip(poly.v[j]));
+                output.push_back(from_clip(poly.v[j+1]));
+            }
+        }
+    }
+    GVtx *out = static_cast<GVtx *>(pica_frame_alloc(output.size()*sizeof(GVtx), 16));
+    if (!out) return nullptr;
+    memcpy(out, output.data(), output.size()*sizeof(GVtx));
+    count = (u32)output.size();
+    return out;
+}
+
 /* Adds a draw's screen bounding box to the area drawn this frame; once that reaches 90% of the
  * frame buffer, the frame counts as redrawing its whole image (frameskip.c). SM64 never clears,
  * its skybox covers the screen; Paper Mario's name entry only redraws what changes. */
@@ -3885,6 +4054,7 @@ void ContextImplPica::texture_xforms(TexXform tx[2])
 
 bool ContextImplPica::setupCombiner(bool rect)
 {
+    std::fill(m_tileClamp, m_tileClamp + 4, false);
     CRUMB("gfx: setupCombiner");
     m_shadowBound[0] = m_shadowBound[1] = nullptr;
     (void)rect;
@@ -4038,6 +4208,10 @@ bool ContextImplPica::setupCombiner(bool rect)
 void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 {
     DrawTimer timer;
+    /* Render-state groups, not assumed scene objects: compare models, blended
+     * geometry, primitive-depth passes and decals with the opt-in profiler. */
+    Ctr64ProfScope pass_scope(m_enPolyOffset ? 44 :
+        !RSP.LLE && gDP.otherMode.depthSource == G_ZS_PRIM ? 45 : m_enBlend ? 46 : 47);
     CRUMB("gfx: drawTriangles");
     const u32 mode = u32(p.mode);
     if (mode == DM_LINES || !p.vertices || !p.verticesCount || m_kind == Kind::Noop || skipDraw())
@@ -4094,17 +4268,21 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (m_idxUsed.size() < p.verticesCount) {
             m_idxUsed.resize(p.verticesCount, 0u);
             m_idxRemap.resize(p.verticesCount);
+            m_idxOrder.resize(p.verticesCount);
         }
         if (++m_idxGen == 0) {
             std::fill(m_idxUsed.begin(), m_idxUsed.end(), 0u);
             m_idxGen = 1;
         }
         const u16 *e = static_cast<const u16 *>(p.elements);
-        for (u32 i = 0; i < p.elementsCount; i++)
-            if (m_idxUsed[e[i]] != m_idxGen) {
-                m_idxUsed[e[i]] = m_idxGen;
-                m_idxRemap[e[i]] = u16(compactCount++);
+        for (u32 i = 0; i < p.elementsCount; i++) {
+            const u16 idx = e[i];
+            if (m_idxUsed[idx] != m_idxGen) {
+                m_idxUsed[idx] = m_idxGen;
+                m_idxRemap[idx] = u16(compactCount);
+                m_idxOrder[compactCount++] = idx;
             }
+        }
         v = static_cast<GVtx *>(pica_frame_alloc(compactCount * sizeof(GVtx), 16));
         compactIdx = static_cast<u16 *>(pica_frame_alloc(p.elementsCount * 2, 16));
         if (!v || !compactIdx)
@@ -4145,18 +4323,31 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
      * (Pilotwings: the far part of an ocean triangle floated in the sky, clamped instead) */
     const bool clampFar = m_clamp == ClampMode::NoClipping;
     TexXform tx[2];
-    texture_xforms(tx);
+    const bool usesTex0 = m_kind != Kind::Combiner || !m_program ||
+                          static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[0];
+    const bool usesTex1 = m_kind == Kind::Combiner && m_program &&
+                          static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1];
+    if (usesTex0 || usesTex1)
+        texture_xforms(tx);
     const bool persp = (RSP.LLE || GBI.isTexturePersp()) ? gDP.otherMode.texturePersp != 0 : true;
     const float tscale_s = gSP.texture.scales, tscale_t = gSP.texture.scalet;
+    const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
 
     const ViewportZ vpz;
     bool wPos = true; /* every converted vertex in front of the eye (projective draws) */
     Ctr64ProfScope vtx_scope(33);
-    for (u32 i = 0; i < p.verticesCount; i++) {
-        if ((expand || compact) && m_idxUsed[i] != m_idxGen)
-            continue;
+    const u32 loopCount = compact ? compactCount : p.verticesCount;
+    for (u32 c = 0; c < loopCount; c++) {
+        u32 i;
+        if (compact) {
+            i = m_idxOrder[c];
+        } else {
+            i = c;
+            if (expand && m_idxUsed[i] != m_idxGen)
+                continue;
+        }
         const SPVertex &s = i < p.verticesBase ? p.vertices[i] : p.vertices2[i - p.verticesBase];
-        GVtx &o = compact ? v[m_idxRemap[i]] : v[i];
+        GVtx &o = v[c];
         float x = s.x, y = s.y, z = s.z, w = s.w;
         const u32 mod = s.modify;
 
@@ -4173,8 +4364,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             z *= w;
         x += offset * w;
         y += offset * w;
-        o.x = (x - 0.5f * SCREEN_SIZE_DIM * w) / (0.5f * SCREEN_SIZE_DIM);
-        o.y = (y - 0.5f * SCREEN_SIZE_DIM * w) / (0.5f * SCREEN_SIZE_DIM);
+        o.x = x * invHalfDim - w;
+        o.y = y * invHalfDim - w;
         float zp = vpz.set ? -(z * vpz.a + w * vpz.b) : -0.5f * (z + w);
         if (clampZ) {
             if (zp > 0.0f) zp = 0.0f;
@@ -4195,13 +4386,20 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             else
                 o.c[0] = o.c[1] = o.c[2] = f8;
         }
-        float ts = s.s * tscale_s, tt = s.t * tscale_t;
-        if (!persp && !(mod & MODIFY_ST)) {
-            ts *= 0.5f;
-            tt *= 0.5f;
+        if (usesTex0 || usesTex1) {
+            float ts = s.s * tscale_s, tt = s.t * tscale_t;
+            if (!persp && !(mod & MODIFY_ST)) {
+                ts *= 0.5f;
+                tt *= 0.5f;
+            }
+            if (usesTex0) {
+                o.s0 = tx[0].s(ts); o.t0 = tx[0].t(tt);
+            }
+            if (usesTex1) {
+                o.s1 = tx[1].s(ts); o.t1 = tx[1].t(tt);
+            }
         }
-        o.s0 = tx[0].s(ts); o.t0 = tx[0].t(tt);
-        o.s1 = tx[1].s(ts); o.t1 = tx[1].t(tt);
+
     }
 
     vtx_scope.end();
@@ -4290,13 +4488,43 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         }
     }
 
+    GPU_Primitive_t prim_type = mode == DM_TRIANGLE_STRIP ? GPU_TRIANGLE_STRIP : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES;
+    if (m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]) {
+        std::vector<u16> byteIndices;
+        const u16 *e = elementsCount && elements ? static_cast<const u16 *>(elements) : nullptr;
+        if (e && idxBytes) {
+            const u8 *b = static_cast<const u8 *>(elements);
+            byteIndices.assign(b, b + elementsCount);
+            e = byteIndices.data();
+        }
+        if (GVtx *clamped = clamp_tile(v, count, e, e ? elementsCount : 0, prim_type,
+                                      m_tileClamp, m_tileLo, m_tileHi, fogUsage == 1)) {
+            v = clamped;
+            elements = nullptr; elementsCount = 0; idxPool = nullptr;
+            prim_type = GPU_TRIANGLES;
+        }
+    }
+    float poly_off = k_poly_offset;
+    if (m_enPolyOffset && m_enDepth) {
+        std::vector<u16> byteIndices;
+        const u16 *e = elementsCount && elements ? static_cast<const u16 *>(elements) : nullptr;
+        if (e && idxBytes) {
+            const u8 *b = static_cast<const u8 *>(elements);
+            byteIndices.assign(b, b + elementsCount);
+            e = byteIndices.data();
+        }
+        if (GVtx *off = applyPolyOffset(v, count, e, e ? elementsCount : 0, prim_type, poly_off)) {
+            v = off;
+            elements = nullptr; elementsCount = 0; idxPool = nullptr;
+            prim_type = GPU_TRIANGLES;
+        }
+    }
     if (draw_log())
         log_draw("tri", m_program, (int)m_kind, v, count, m_vp, stateString());
     noteCoverage(v, count);
     noteDrawnRows(v, count);
     pica_vertex_buffer(v);
 
-    GPU_Primitive_t prim_type = mode == DM_TRIANGLE_STRIP ? GPU_TRIANGLE_STRIP : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES;
     u16 *idx = idxPool;
     if (elementsCount && elements && !idx) {
         idx = static_cast<u16 *>(pica_frame_alloc(elementsCount * 2, 16));
@@ -4311,7 +4539,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         }
     }
     if (m_enPolyOffset && m_enDepth)
-        pica_depth_map(k_depth_scale, poly_offset_for_draw(v, idx, idx ? elementsCount : count, prim_type));
+        pica_depth_map(k_depth_scale, poly_off);
     turnVertices(v, count);
     pica_projective(proj);
     CRUMB("gfx: tri draw");
@@ -4319,7 +4547,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         pica_draw_elements(prim_type, idx, elementsCount);
     else
         pica_draw_arrays(prim_type, 0, count);
-    gtDraw(0);
+    gtDraw(m_enPolyOffset ? 3 : !RSP.LLE && gDP.otherMode.depthSource == G_ZS_PRIM ? 4 : m_enBlend ? 5 : 0);
 }
 
 /* ---- screen-linear shade -------------------------------------------------------------------
@@ -4365,21 +4593,26 @@ inline GVtx screen_midpoint(const GVtx &a, const GVtx &b, bool fog_alpha)
  * (alpha ignored when it carries the fog factor, which GL interpolates perspective-correctly too). */
 inline bool shade_needs_split(const GVtx &a, const GVtx &b, const GVtx &c, bool fog_alpha, const ShadeView &sv)
 {
-    const float lo = std::min(a.w, std::min(b.w, c.w)), hi = std::max(a.w, std::max(b.w, c.w));
-    if (lo <= 0.0f)
-        return false;
     int dc = 0;
     for (int k = 0, n = fog_alpha ? 3 : 4; k < n; k++) {
         const int mn = std::min(a.c[k], std::min(b.c[k], c.c[k])), mx = std::max(a.c[k], std::max(b.c[k], c.c[k]));
         dc = std::max(dc, mx - mn);
     }
+    if (dc == 0)
+        return false;
+    const float lo = std::min(a.w, std::min(b.w, c.w)), hi = std::max(a.w, std::max(b.w, c.w));
+    if (lo <= 0.0f)
+        return false;
     if (dc * (hi - lo) <= 2.0f * k_shade_max_error * (hi + lo))
         return false;
-    const float xa = a.x / a.w * sv.hw, xb = b.x / b.w * sv.hw, xc = c.x / c.w * sv.hw;
-    const float ya = a.y / a.w * sv.hh, yb = b.y / b.w * sv.hh, yc = c.y / c.w * sv.hh;
+    const float rwa = 1.0f / a.w, rwb = 1.0f / b.w, rwc = 1.0f / c.w;
+    const float xa = a.x * rwa * sv.hw, xb = b.x * rwb * sv.hw, xc = c.x * rwc * sv.hw;
     const float ex = std::max(xa, std::max(xb, xc)) - std::min(xa, std::min(xb, xc));
+    if (ex > k_shade_min_px)
+        return true;
+    const float ya = a.y * rwa * sv.hh, yb = b.y * rwb * sv.hh, yc = c.y * rwc * sv.hh;
     const float ey = std::max(ya, std::max(yb, yc)) - std::min(ya, std::min(yb, yc));
-    return ex > k_shade_min_px || ey > k_shade_min_px;
+    return ey > k_shade_min_px;
 }
 
 /* Splits a triangle at its screen-space edge midpoints (recursively, while shade_needs_split):
@@ -4464,43 +4697,92 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
     return nv;
 }
 
-/* GL polygon offset for a decal draw: factor * max over its triangles of max(|dz/dx|, |dz/dy|)
- * in window space (depth 0..1 per pixel), plus the constant floor. */
-float ContextImplPica::poly_offset_for_draw(const GVtx *v, const u16 *idx, u32 count, GPU_Primitive_t prim)
+/* GL polygon offset for a decal draw: factor * max(|dz/dx|, |dz/dy|) per triangle in window
+ * space (depth 0..1 per pixel), plus the constant floor (applied in hardware by pica_depth_map).
+ * Applying one max slope to an entire multi-triangle draw pulled flat/distant triangles forward
+ * whenever another triangle in the same draw was nearly edge-on (Conker's Bad Fur Day cliff
+ * decals poking through the grassy ledge). */
+GVtx *ContextImplPica::applyPolyOffset(GVtx *v, u32 &count, const u16 *idx, u32 nidx, GPU_Primitive_t prim,
+                                       float &fallback_offset)
 {
+    fallback_offset = k_poly_offset;
+    const u32 nv = nidx ? nidx : count;
+    const u32 ntri = prim == GPU_TRIANGLES ? nv / 3 : nv >= 3 ? nv - 2 : 0;
+    if (!ntri)
+        return nullptr;
     const float hw = 0.5f * m_vp[2], hh = 0.5f * m_vp[3];
-    auto win = [&](u32 i, float &x, float &y, float &z) {
-        const GVtx &q = v[idx ? idx[i] : i];
-        const float iw = q.w != 0.0f ? 1.0f / q.w : 0.0f;
-        x = q.x * iw * hw;
-        y = q.y * iw * hh;
-        z = -q.z * iw; /* window depth with the depth map at scale -1 */
-    };
-    float slope = 0.0f;
-    const u32 ntri = prim == GPU_TRIANGLES ? count / 3 : count >= 3 ? count - 2 : 0;
-    for (u32 t = 0; t < ntri; t++) {
-        u32 i0, i1, i2;
-        if (prim == GPU_TRIANGLES) { i0 = t * 3; i1 = i0 + 1; i2 = i0 + 2; }
-        else if (prim == GPU_TRIANGLE_FAN) { i0 = 0; i1 = t + 1; i2 = t + 2; }
-        else { i0 = t; i1 = t + 1; i2 = t + 2; }
-        float x0, y0, z0, x1, y1, z1, x2, y2, z2;
-        win(i0, x0, y0, z0);
-        win(i1, x1, y1, z1);
-        win(i2, x2, y2, z2);
+    auto tri_slope = [&](const GVtx &q0, const GVtx &q1, const GVtx &q2) -> float {
+        if (q0.w <= 0.0f || q1.w <= 0.0f || q2.w <= 0.0f)
+            return 0.0f;
+        const float iw0 = 1.0f / q0.w, iw1 = 1.0f / q1.w, iw2 = 1.0f / q2.w;
+        const float x0 = q0.x * iw0 * hw, y0 = q0.y * iw0 * hh, z0 = -q0.z * iw0;
+        const float x1 = q1.x * iw1 * hw, y1 = q1.y * iw1 * hh, z1 = -q1.z * iw1;
+        const float x2 = q2.x * iw2 * hw, y2 = q2.y * iw2 * hh, z2 = -q2.z * iw2;
         const float ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
         const float bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
         const float det = ax * by - ay * bx;
         if (fabsf(det) < 1e-6f)
-            continue;
+            return 0.0f;
         const float dzdx = fabsf((az * by - ay * bz) / det);
         const float dzdy = fabsf((ax * bz - az * bx) / det);
-        const float m = dzdx > dzdy ? dzdx : dzdy;
-        if (m > slope)
-            slope = m;
+        float m = dzdx > dzdy ? dzdx : dzdy;
+        if (m > 0.01f) /* edge-on triangles: keep the offset bounded */
+            m = 0.01f;
+        return m;
+    };
+    auto tri_verts = [&](u32 t, u32 &i0, u32 &i1, u32 &i2) {
+        if (prim == GPU_TRIANGLES) { i0 = t * 3; i1 = i0 + 1; i2 = i0 + 2; }
+        else if (prim == GPU_TRIANGLE_FAN) { i0 = 0; i1 = t + 1; i2 = t + 2; }
+        else { i0 = t; i1 = t + 1; i2 = t + 2; if (t & 1) std::swap(i0, i1); }
+    };
+    if (ntri == 1) {
+        u32 i0, i1, i2;
+        tri_verts(0, i0, i1, i2);
+        const float s = tri_slope(v[idx ? idx[i0] : i0], v[idx ? idx[i1] : i1], v[idx ? idx[i2] : i2]);
+        fallback_offset = k_poly_factor * s + k_poly_offset;
+        return nullptr;
     }
-    if (slope > 0.01f) /* edge-on triangles: keep the offset bounded */
-        slope = 0.01f;
-    return k_poly_factor * slope + k_poly_offset;
+    GVtx *out = static_cast<GVtx *>(pica_frame_alloc(ntri * 3 * sizeof(GVtx), 16));
+    if (!out) {
+        float slope = 0.0f;
+        for (u32 t = 0; t < ntri; t++) {
+            u32 i0, i1, i2;
+            tri_verts(t, i0, i1, i2);
+            const float s = tri_slope(v[idx ? idx[i0] : i0], v[idx ? idx[i1] : i1], v[idx ? idx[i2] : i2]);
+            if (s > slope)
+                slope = s;
+        }
+        fallback_offset = k_poly_factor * slope + k_poly_offset;
+        return nullptr;
+    }
+    const float factor_over_scale = k_poly_factor / k_depth_scale;
+    for (u32 t = 0; t < ntri; t++) {
+        u32 i0, i1, i2;
+        tri_verts(t, i0, i1, i2);
+        GVtx a = v[idx ? idx[i0] : i0];
+        GVtx b = v[idx ? idx[i1] : i1];
+        GVtx c = v[idx ? idx[i2] : i2];
+        const float s = tri_slope(a, b, c);
+        if (s > 0.0f) {
+            const float dzw = factor_over_scale * s;
+            auto shift = [&](GVtx &q) {
+                if (q.w > 0.0f) {
+                    float zn = q.z + dzw * q.w;
+                    if (q.z <= 0.0f && zn > 0.0f)
+                        zn = 0.0f;
+                    q.z = zn;
+                }
+            };
+            shift(a);
+            shift(b);
+            shift(c);
+        }
+        out[t * 3 + 0] = a;
+        out[t * 3 + 1] = b;
+        out[t * 3 + 2] = c;
+    }
+    count = ntri * 3;
+    return out;
 }
 
 void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
@@ -4646,11 +4928,16 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     if (!special)
         noteCoverage(v, p.verticesCount);
     noteDrawnRows(v, p.verticesCount);
-    turnVertices(v, p.verticesCount);
-    pica_vertex_buffer(v);
+    u32 count = p.verticesCount;
     const u32 mode = u32(p.mode);
-    pica_draw_arrays(mode == DM_TRIANGLES ? GPU_TRIANGLES : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLE_STRIP,
-                     0, p.verticesCount);
+    GPU_Primitive_t prim = mode == DM_TRIANGLES ? GPU_TRIANGLES : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLE_STRIP;
+    if (!special)
+        if (GVtx *clamped = clamp_tile(v, count, nullptr, 0, prim, m_tileClamp, m_tileLo, m_tileHi, false)) {
+            v = clamped; prim = GPU_TRIANGLES;
+        }
+    turnVertices(v, count);
+    pica_vertex_buffer(v);
+    pica_draw_arrays(prim, 0, count);
     gtDraw(special ? 2 : 1);
 }
 
@@ -4727,8 +5014,8 @@ void ContextImplPica::gtDraw(int kind)
 {
     if (!pica_gputime)
         return;
-    static char tags[3][2][2][2][16];
-    static const char *const kinds[3] = {"tri", "rect", "special"};
+    static char tags[6][2][2][2][16];
+    static const char *const kinds[6] = {"tri", "rect", "special", "decal", "primz", "blendtri"};
     const Tex *c = tex(drawFbo().color);
     const int f = c && !c->vram, d = m_enDepth ? 1 : 0, b = m_enBlend ? 1 : 0;
     char *t = tags[kind][f][d][b];
@@ -4899,8 +5186,31 @@ static void write_tga(const Tex &t0, const char *path, bool is_turned = false)
         if (!ctr64_xlinear_free(lin)) linearFree(lin);
 }
 
+void ContextImplPica::previewAspect(int aspect, int sourceAspect)
+{
+    if (!m_winRot) return;
+    Tex *c = tex(TEX_WINDOW_COLOR);
+    if (!c || !c->data) return;
+    ensureFrame();
+    bool copied = false;
+    const TileRect all = {0, (u16)(c->tw / 8), 0, (u16)(c->th / 8)};
+    if (m_previewSourceAspect < 0) ++c->gen;
+    const void *snapshot = shadowOf(TEX_WINDOW_COLOR, *c, copied, all, nullptr);
+    if (!snapshot) return;
+    if (copied) pica_texture_flush_cache();
+    if (m_previewSourceAspect < 0) m_previewSourceAspect = sourceAspect;
+    video_preview_rotated(snapshot, pot(c->tw), pot(c->th), m_previewSourceAspect == 0 ? 40 : 0,
+                          m_previewSourceAspect == 0 ? 320 : 400, aspect == 0 || video_lcd() == GFX_BOTTOM ? 320 : 400);
+}
+
+void ContextImplPica::redrawWindow()
+{
+    previewAspect(ctr64_aspect_applied(), ctr64_aspect_applied());
+}
+
 void ContextImplPica::present()
 {
+    m_previewSourceAspect = -1;
     struct PresentTimer {
         unsigned long long t0 = svcGetSystemTick();
         ~PresentTimer() { ctr64_gfx_ticks[2] += svcGetSystemTick() - t0; }
@@ -4914,7 +5224,7 @@ void ContextImplPica::present()
     if (m_winClear && !stale && !same)
         clearTarget(m_window, m_winClearColor);
     m_winClear = false;
-    pica_lcd_gamma((*REG.VI_STATUS & 0x08) != 0); /* VI_STATUS_GAMMA_ENABLED */
+    pica_lcd_gamma(video_lcd() == GFX_TOP && (*REG.VI_STATUS & 0x08) != 0); /* VI_STATUS_GAMMA_ENABLED */
     if (!ctr64_frameskip_present(stale) || same)
         return; /* the window holds a buffer with dropped draws or the image on screen: it stays */
     m_shown = copies == 1 ? src : 0;
@@ -4957,12 +5267,14 @@ void ContextImplPica::present()
     ensureFrame();
     Tex *c = tex(TEX_WINDOW_COLOR);
     if (m_winRot) {
+        video_draw_scanlines(&m_window.rt, g_settings.scanlines);
         video_draw_borders(&m_window.rt); /* over the black bars of a 4:3 picture */
         video_present_target(&m_window.rt);
         return;
     }
     pica_texture_flush_cache();
-    video_draw_fullscreen(c->data, c->tw, c->th, GPU_RGBA8, c->w, c->h, false, true);
+    video_draw_fullscreen(c->data, c->tw, c->th, GPU_RGBA8, c->w, c->h, false, g_settings.screen_filter != FILTER_SHARP);
+    video_draw_scanlines(video_screen(), g_settings.scanlines);
     video_draw_borders(video_screen());
     video_present();
 }
@@ -5262,8 +5574,14 @@ const u8 *ContextImplPica::readTexture(CachedTexture *ct, s32 x0, s32 y0, u32 w,
         std::fill(out.begin(), out.end(), 0);
         return out.data();
     }
+    /* Developer-only failure injection: exercise the allocation fallback without exhausting RAM. */
+    static const bool force_fallback = [] {
+        FILE *f = fopen("sdmc:/3ds/ctr64/readbackfallback.txt", "r");
+        if (f) fclose(f);
+        return f != nullptr;
+    }();
     ReadJob j;
-    if (plan_read(t, x0, y0, w, h, j)) {
+    if (!force_fallback && plan_read(t, x0, y0, w, h, j)) {
         /* one linear buffer for all synchronous reads (never destroyed: no GPU wait at exit) */
         static AsyncReadback &s_sync = *new AsyncReadback;
         if (s_sync.reserve(read_bytes(j))) {
@@ -5281,18 +5599,54 @@ const u8 *ContextImplPica::readTexture(CachedTexture *ct, s32 x0, s32 y0, u32 w,
     pica_flush();
     pica_wait_idle();
     std::fill(out.begin(), out.end(), 0);
+    /* CPU access to VRAM aborts on hardware. Copy one tiled row through the already
+     * allocated command pool, waiting before reuse; never allocate a full-image fallback. */
+    Tex readable = *t;
+    u32 strip = ~0u;
+    u8 *scratch = nullptr;
+    const u32 strip_bytes = (u32)t->tw * 8 * t->bpp;
+    if (t->vram) {
+        ensureFrame();
+        pica_reserve(256, strip_bytes);
+        scratch = static_cast<u8 *>(pica_frame_alloc(strip_bytes, 128));
+        if (!scratch) {
+            ctr64_log_line("readback: command pool could not hold one tile row");
+            return out.data();
+        }
+        pica_cache_flush(scratch, strip_bytes);
+        readable.data = scratch;
+        readable.vram = false;
+        static bool logged = false;
+        if (!logged) {
+            char line[96];
+            snprintf(line, sizeof(line), "readback: VRAM tile-row staging (%u bytes, no full-image allocation)", strip_bytes);
+            ctr64_log_line(line);
+            logged = true;
+        }
+    } else {
+        pica_cache_invalidate(t->data, storageBytes(*t));
+    }
     for (u32 y = 0; y < h; y++) {
-        u32 ty = y0 + y;
-        if (ty >= t->th)
-            break;
+        const s32 ty = y0 + (s32)y;
+        if (ty < 0 || (u32)ty >= t->th)
+            continue;
+        const u32 py = t->th - 1 - (u32)ty;
+        if (scratch && strip != py / 8) {
+            strip = py / 8;
+            pica_cache_invalidate(scratch, strip_bytes);
+            pica_copy_from_vram(scratch, static_cast<const u8 *>(t->data) + (size_t)strip * strip_bytes, strip_bytes);
+            pica_wait_fence(pica_fence());
+            pica_cache_invalidate(scratch, strip_bytes);
+        }
         for (u32 x = 0; x < w; x++) {
-            u32 tx = x0 + x;
-            if (tx >= t->tw)
-                break;
-            u32 v = load_texel(*t, gl_index(tx, ty, t->tw, t->th));
+            const s32 tx = x0 + (s32)x;
+            if (tx < 0 || (u32)tx >= t->tw)
+                continue;
+            const u32 index = scratch ? tiled_index((u32)tx, py & 7, t->tw) : gl_index((u32)tx, (u32)ty, t->tw, t->th);
+            u32 v = load_texel(readable, index);
             if (rgba16) {
                 reinterpret_cast<u16 *>(out.data())[(size_t)y * w + x] =
-                    g_ctr64ReadPmBlue ? to_rgba5551<true>(v) : to_rgba5551<false>(v);
+                    (g_ctr64ReadPmBlue && t->fmt != GPU_RGBA5551) ? to_rgba5551<true>(v) : to_rgba5551<false>(v);
                 continue;
             }
             u8 *d = &out[((size_t)y * w + x) * 4];
@@ -5446,3 +5800,6 @@ extern "C" void ctr64_gfx_draw_skipped(void)
 namespace pica {
 
 } // namespace pica
+
+extern "C" void ctr64_preview_aspect(int source, int aspect) { if (g_ctx) g_ctx->previewAspect(aspect, source); }
+extern "C" void ctr64_redraw_borders(void) { if (g_ctx) g_ctx->redrawWindow(); }

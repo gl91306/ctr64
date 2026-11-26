@@ -35,10 +35,12 @@ void settings_defaults(Settings *s)
     s->fb_copy = FB_COPY_GAME;
     s->fb_emulation = true;
     s->anti_aliasing = false;
+    s->wide_mode = true;
     s->aspect = ASPECT_43;
     s->border = BORDER_ART;
     s->stick_range = 100;
     s->swap_dpad = false;
+    s->swap_cstick = false;
     s->map[IN_A] = KEY_A;
     s->map[IN_B] = KEY_B;
     s->map[IN_Z] = KEY_L;
@@ -70,6 +72,7 @@ void ctr64_apply_fb_copy(int mode); /* GLideN64: the running game's copy mode */
 
 void settings_publish(void)
 {
+    if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
     ctr64_setting_fb_copy = g_settings.fb_copy;
     ctr64_setting_fb_emulation = g_settings.fb_emulation;
     ctr64_setting_aa = g_settings.anti_aliasing;
@@ -108,6 +111,7 @@ typedef struct {
     uint32_t map[IN_COUNT];
     int stick_range;
     bool swap_dpad;
+    bool swap_cstick;
 } Controls;
 static Controls g_shared_ctrl;    /* settings.txt's controls while a game's own are in use */
 static bool g_game_ctrl;          /* the running game has its own controls file */
@@ -118,6 +122,7 @@ static void ctrl_get(Controls *c, const Settings *s)
     memcpy(c->map, s->map, sizeof(c->map));
     c->stick_range = s->stick_range;
     c->swap_dpad = s->swap_dpad;
+    c->swap_cstick = s->swap_cstick;
 }
 
 static void ctrl_put(Settings *s, const Controls *c)
@@ -125,6 +130,7 @@ static void ctrl_put(Settings *s, const Controls *c)
     memcpy(s->map, c->map, sizeof(c->map));
     s->stick_range = c->stick_range;
     s->swap_dpad = c->swap_dpad;
+    s->swap_cstick = c->swap_cstick;
 }
 
 /* one key=value of the controls; false: not a controls key */
@@ -136,6 +142,14 @@ static bool ctrl_parse(Settings *s, const char *k, const char *v)
     }
     if (!strcmp(k, "swap_dpad")) {
         s->swap_dpad = atoi(v) != 0;
+        if (s->swap_dpad) s->swap_cstick = false;
+        return true;
+    }
+    if (!strcmp(k, "swap_cstick")) {
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        s->swap_cstick = n3ds && atoi(v) != 0;
+        if (s->swap_cstick) s->swap_dpad = false;
         return true;
     }
     if (!strncmp(k, "map_", 4)) {
@@ -149,7 +163,8 @@ static bool ctrl_parse(Settings *s, const char *k, const char *v)
 
 static void ctrl_write(FILE *f, const Controls *c)
 {
-    fprintf(f, "stick_range=%d\nswap_dpad=%d\n", c->stick_range, c->swap_dpad);
+    fprintf(f, "stick_range=%d\nswap_dpad=%d\nswap_cstick=%d\n",
+            c->stick_range, c->swap_dpad, c->swap_cstick);
     for (int i = 0; i < IN_COUNT; i++) {
         char n[64];
         settings_keys_name(c->map[i], n, sizeof(n));
@@ -265,10 +280,20 @@ void settings_load(const char *path)
             s->fb_emulation = atoi(v) != 0;
         else if (!strcmp(k, "anti_aliasing"))
             s->anti_aliasing = atoi(v) != 0;
+        else if (!strcmp(k, "wide_mode"))
+            s->wide_mode = atoi(v) != 0;
+        else if (!strcmp(k, "screen_filter"))
+            s->screen_filter = clampi(atoi(v), 0, FILTER_COUNT - 1);
+        else if (!strcmp(k, "scanlines"))
+            s->scanlines = clampi(atoi(v), 0, SCANLINES_COUNT - 1);
+        else if (!strcmp(k, "bottom_game"))
+            s->bottom_game = atoi(v) != 0;
         else if (!strcmp(k, "aspect"))
             s->aspect = clampi(atoi(v), 0, ASPECT_COUNT - 1);
         else if (!strcmp(k, "borders"))
             s->border = clampi(atoi(v), 0, BORDER_COUNT - 1);
+        else if (!strcmp(k, "vertical_carousel"))
+            s->vertical_carousel = atoi(v) != 0;
         else if (!strcmp(k, "dark_mode"))
             s->dark_mode = atoi(v) != 0;
         else if (!strcmp(k, "bottom_screen"))
@@ -277,6 +302,7 @@ void settings_load(const char *path)
             ctrl_parse(s, k, v);
     }
     fclose(f);
+    if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
 }
 
 bool settings_save(const char *path)
@@ -293,10 +319,12 @@ bool settings_save(const char *path)
     const Settings *s = &shared;
     fprintf(f, "volume=%d\naudio=%d\nframeskip=%d\nspeed_limit=%d\nthreaded_video=%d\nthreaded_audio=%d\n"
             "debug_info=%d\nfb_copy=%d\nfb_emulation=%d\nremember_blocks=%d\nfast_compile=%d\n"
-            "anti_aliasing=%d\naspect=%d\nborders=%d\nprofiler=%d\ndark_mode=%d\nbottom_screen=%d\n", s->volume,
+            "anti_aliasing=%d\nwide_mode=%d\nscreen_filter=%d\nscanlines=%d\naspect=%d\nborders=%d\n"
+            "profiler=%d\ndark_mode=%d\nbottom_screen=%d\nbottom_game=%d\nvertical_carousel=%d\n", s->volume,
             s->audio, s->frameskip, s->speed_limit, s->threaded_video, s->threaded_audio, s->debug_info, s->fb_copy,
-            s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->aspect, s->border,
-            s->profiler, s->dark_mode, s->bottom_screen);
+            s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->wide_mode, s->screen_filter,
+            s->scanlines, s->aspect, s->border, s->profiler, s->dark_mode, s->bottom_screen, s->bottom_game,
+            s->vertical_carousel);
     Controls c;
     ctrl_get(&c, s);
     ctrl_write(f, &c);

@@ -8,6 +8,8 @@
 #include <Graphics/Context.h>
 
 #include "pica_ContextImpl.h"
+extern "C" unsigned video_width(void);
+extern "C" int ctr64_bottom_game_applied(void);
 
 class DisplayWindowCtr : public DisplayWindow {
 public:
@@ -17,9 +19,9 @@ private:
     bool _start() override
     {
         m_bFullscreen = true;
-        m_screenWidth = m_width = 400;
+        m_screenWidth = m_width = video_width();
         m_screenHeight = m_height = 240;
-        _setBufferSize();
+        ctr64UpdateLayout(ctr64_bottom_game_applied() ? 320 : video_width());
         return true;
     }
     void _stop() override {}
@@ -51,4 +53,25 @@ DisplayWindow &DisplayWindow::get()
 {
     static DisplayWindowCtr video;
     return video;
+}
+
+#include <Config.h>
+#include <FrameBuffer.h>
+#include <gSP.h>
+#include <gDP.h>
+extern int g_ctr64AspectApplied;
+extern "C" void ctr64_preview_aspect(int, int);
+extern "C" void ctr64_refresh_video(int aspect)
+{
+    static const unsigned modes[] = {Config::a43, Config::aStretch, Config::aAdjust43};
+    if (aspect < 0 || aspect > 2) return;
+    if (ctr64_bottom_game_applied()) aspect = 0;
+    const int oldAspect = g_ctr64AspectApplied;
+    config.frameBufferEmulation.aspect = modes[aspect];
+    g_ctr64AspectApplied = aspect;
+    dwnd().ctr64UpdateLayout(ctr64_bottom_game_applied() ? 320 : video_width());
+    gSP.changed |= CHANGED_VIEWPORT | CHANGED_MATRIX;
+    gDP.changed |= CHANGED_SCISSOR;
+    frameBufferList().ctr64RefreshLayout();
+    ctr64_preview_aspect(oldAspect, aspect);
 }

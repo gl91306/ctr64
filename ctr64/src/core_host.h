@@ -25,6 +25,7 @@ bool core_host_load_state(int slot);
 bool core_host_state_exists(int slot);
 void core_host_reset(void);
 const char *core_host_rom_name(void);
+unsigned core_host_menu_input(void); /* menu edges retained during controller polling */
 void core_host_block_input(bool blocked); /* the game sees no buttons while the menu is open */
 
 /* the loaded ROM's id (header CRCs + country), "" before a load: names per-game files */

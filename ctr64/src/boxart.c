@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "jpg.h"
+#include "settings.h"
 #include "net_roots.h"
 #include "pica/pica.h"
 #include "ui/boxart_names.h"
@@ -81,7 +82,7 @@ static struct {
     Art *art;
     int n;
     volatile int sel;
-    float pos;            /* carousel position (animated towards sel) */
+    float pos, target;    /* continuous ring coordinates; sel is the real game index */
     LightLock lock;       /* art[].tex/loading/w/h, pool_used */
     u16 *pool[POOL];
     bool pool_used[POOL];
@@ -104,6 +105,29 @@ static struct {
     float proj[4][4];
     bool active;
 } B;
+
+/* Game indices wrap, while drawing/animation use adjacent virtual positions. */
+static int wrap_index(int index)
+{
+    if (B.n <= 0) return 0;
+    int i = index % B.n;
+    return i < 0 ? i + B.n : i;
+}
+
+static int ring_distance(int a, int b)
+{
+    int d = abs(a - b);
+    return d < B.n - d ? d : B.n - d;
+}
+
+static float ring_delta(float index, float position)
+{
+    if (B.n <= 0) return 0;
+    float d = fmodf(index - position, (float)B.n);
+    if (d > B.n * 0.5f) d -= B.n;
+    if (d < -B.n * 0.5f) d += B.n;
+    return d;
+}
 
 /* ---- names ------------------------------------------------------------------------------ */
 
@@ -696,7 +720,7 @@ static void downloader_main(void *arg)
             const Art *a = &B.art[i];
             if (a->sd != SD_NOFILE || a->tried)
                 continue;
-            const int d = abs(i - B.sel);
+            const int d = ring_distance(i, B.sel);
             if (d < bestd) {
                 bestd = d;
                 best = i;
@@ -794,10 +818,10 @@ static void loader_main(void *arg)
         int best = -1, slot = -1;
         LightLock_Lock(&B.lock);
         const int sel = B.sel;
-        for (int d = 0; d <= KEEP && best < 0; d++)
+        for (int d = 0; B.n > 0 && d <= KEEP && best < 0; d++)
             for (int s = -1; s <= 1 && best < 0; s += 2) {
-                const int i = sel + d * s;
-                if (i < 0 || i >= B.n || (d == 0 && s > 0))
+                const int i = wrap_index(sel + d * s);
+                if (d == 0 && s > 0)
                     continue;
                 Art *a = &B.art[i];
                 if (a->sd == SD_FILE && a->tex < 0 && !a->loading)
@@ -903,7 +927,7 @@ void boxart_start(void)
         if (!B.pool[i])
             B.pool_used[i] = true; /* never handed out */
     pica_mtx_ortho_tilt(B.proj, 0, 400, 240, 0, 0.0f, 1.0f);
-    B.pos = (float)B.sel;
+    B.pos = B.target = (float)B.sel;
     B.dirty = true;
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -917,16 +941,19 @@ void boxart_redraw(void)
     B.dirty = true;
 }
 
-void boxart_select(int index)
+void boxart_select(int index, int direction)
 {
     if (index == B.sel)
         return;
+    if (index < 0 || index >= B.n) return;
+    /* Explicit steps keep their direction even with only two games. Letter/touch jumps take
+     * the shortest route around the ring, retaining the existing bounded jump animation. */
+    B.target = direction ? B.target + direction : B.pos + ring_delta((float)index, B.pos);
     LightLock_Lock(&B.lock);
     B.sel = index;
     LightLock_Unlock(&B.lock);
-    /* a jump across the list (wrap-around): start close to the target instead of flying past */
-    if (fabsf(B.pos - index) > 3.0f)
-        B.pos = index + (B.pos < index ? -3.0f : 3.0f);
+    if (fabsf(B.pos - B.target) > 3.0f)
+        B.pos = B.target + (B.pos < B.target ? -3.0f : 3.0f);
     LightEvent_Signal(&B.wake);
 }
 
@@ -1064,7 +1091,7 @@ static int label_for(int i, bool *made)
         if (!B.label_tex[k])
             continue;
         const int g = B.label_game[k];
-        const int d = g < 0 ? 1 << 20 : abs(g - B.sel);
+        const int d = g < 0 ? 1 << 20 : ring_distance(g, B.sel);
         if (d > far) {
             far = d;
             slot = k;
@@ -1100,11 +1127,11 @@ static int visible(int *order)
 {
     const int c = (int)lroundf(B.pos);
     int n = 0;
+    if (!B.n) return 0;
+    if (B.n == 1) { order[0] = 0; return 1; }
     for (int d = 3; d >= 0; d--) {
-        if (c - d >= 0 && c - d < B.n)
-            order[n++] = c - d;
-        if (d && c + d >= 0 && c + d < B.n)
-            order[n++] = c + d;
+        order[n++] = c - d;
+        if (d) order[n++] = c + d;
     }
     return n;
 }
@@ -1114,10 +1141,14 @@ void boxart_frame(void)
     if (!B.active)
         return;
     /* animation: ease towards the selection */
-    const float target = (float)B.sel;
-    const float diff = target - B.pos;
+    const float diff = B.target - B.pos;
     const bool moving = fabsf(diff) > 0.001f;
-    B.pos = moving ? B.pos + diff * 0.2f : target;
+    B.pos = moving ? B.pos + diff * 0.2f : B.target;
+    if (B.n > 0) { /* keep float precision after repeated laps */
+        const float lap = floorf(B.pos / B.n) * B.n;
+        B.pos -= lap;
+        B.target -= lap;
+    }
     bool fading = false, freed = false;
     LightLock_Lock(&B.lock);
     /* slots given back are reusable a few VBlanks later, when the GPU has finished with them */
@@ -1130,7 +1161,7 @@ void boxart_frame(void)
         const bool stale = a->stale && !a->loading;
         if (stale)
             a->stale = false;
-        if (a->tex >= 0 && (stale || (abs(i - B.sel) > KEEP + 1 && fabsf(i - B.pos) > 3.5f))) {
+        if (a->tex >= 0 && (stale || (ring_distance(i, B.sel) > KEEP + 1 && fabsf(ring_delta((float)i, B.pos)) > 3.5f))) {
             B.pool_free_after[a->tex] = 1;
             B.pool_used[a->tex] = false;
             a->tex = -1;
@@ -1150,15 +1181,16 @@ void boxart_frame(void)
     /* textures made on the CPU first (a title card, the title), outside the GPU frame */
     bool made = false;
     for (int k = 0; k < no; k++)
-        if (B.art[order[k]].tex < 0 && fabsf(order[k] - B.pos) <= 3.2f && label_for(order[k], &made) < 0)
+        if (B.art[wrap_index(order[k])].tex < 0 && fabsf(order[k] - B.pos) <= 3.2f && label_for(wrap_index(order[k]), &made) < 0)
             B.dirty = true; /* one title card per frame: draw again for the next */
-    const int near = (int)lroundf(B.pos);
+    const int near_position = (int)lroundf(B.pos);
+    const int near = wrap_index(near_position);
     int title = -1;
     if (near >= 0 && near < B.n && B.title_tex[0] && B.title_tex[1]) {
         title = B.title_game[B.title_cur] == near ? B.title_cur : -1;
         if (title < 0) {
             title = B.title_cur ^ 1;
-            static u8 mask[UI_W * TITLE_H], wide[TITLE_W * TITLE_H];
+            static u8 mask[UI_MAX_W * TITLE_H], wide[TITLE_W * TITLE_H];
             if (B.drawn_once)
                 pica_wait_idle();
             ui_text_mask(UI_TITLE, B.art[near].title, 300, mask, UI_W, TITLE_H);
@@ -1177,7 +1209,8 @@ void boxart_frame(void)
     const u32 bg_top = rgb_of(UI_BG_TOP), bg_bot = rgb_of(UI_BG_BOT);
     const u32 card = rgb_of(UI_CARD), card_bot = rgb_of(UI_CARD_BOT), text = rgb_of(UI_TEXT);
     const u32 sel_rgb = rgb_of(UI_SEL);
-    const float floor_y = 176.0f, h0 = 150.0f;
+    const bool vertical = g_settings.vertical_carousel;
+    const float floor_y = vertical ? 240.0f : 176.0f, h0 = 150.0f;
 
     pica_frame_begin();
     const PicaTarget *scr = video_screen();
@@ -1204,9 +1237,9 @@ void boxart_frame(void)
     pica_blend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ZERO);
 
     for (int k = 0; k < no; k++) {
-        const int i = order[k];
+        const int i = wrap_index(order[k]);
         Art *a = &B.art[i];
-        const float d = i - B.pos, ad = fabsf(d);
+        const float d = order[k] - B.pos, ad = fabsf(d);
         if (ad > 3.2f)
             continue;
         const float h = h0 * powf(0.72f, ad);
@@ -1216,8 +1249,11 @@ void boxart_frame(void)
             bw = h * 1.5f;
             bh = bw / aspect;
         }
-        const float cx = box_x(d);
-        const float x0 = cx - bw / 2, x1 = cx + bw / 2, y0 = floor_y - bh, y1 = floor_y;
+        const float cx = vertical ? 200.0f : box_x(d);
+        const float offset = ad < 1.0f ? ad * 106.0f : 106.0f + (ad - 1.0f) * 66.0f;
+        const float cy = 101.0f + (d < 0 ? -offset : offset);
+        const float y1 = vertical ? cy + bh / 2 : floor_y, y0 = y1 - bh;
+        const float x0 = cx - bw / 2, x1 = cx + bw / 2;
         const float bright = 1.0f - 0.42f * clampf(ad, 0, 1) - 0.18f * clampf(ad - 1, 0, 1);
         const float edge = clampf(3.2f - ad, 0, 1); /* fade out towards the screen edges */
         const u32 shade = (u32)(255 * bright);
@@ -1247,7 +1283,8 @@ void boxart_frame(void)
             /* reflection on the floor: the bottom of the box, mirrored, fading out */
             const float rh = bh * 0.22f;
             const u8 ra = (u8)(al * (dark ? 0.30f : 0.22f));
-            quad(x0, y1 + 2, x1, y1 + 2 + rh, tint, ra, tint, 0, 0, 1.0f - v1, u1, 1.0f - v1 * (1.0f - 0.22f));
+            if (!vertical)
+                quad(x0, y1 + 2, x1, y1 + 2 + rh, tint, ra, tint, 0, 0, 1.0f - v1, u1, 1.0f - v1 * (1.0f - 0.22f));
         } else {
             /* no art (yet): a plain dark box with the title, in both themes */
             mode(MODE_SOLID);
@@ -1266,9 +1303,15 @@ void boxart_frame(void)
         }
     }
 
+    if (vertical) { /* keep the scrolling covers out of the fixed title area */
+        mode(MODE_SOLID);
+        pica_texture(0, NULL, 0, 0, GPU_RGBA8, 0);
+        quad(0, 196, 400, 240, bg_bot, 255, bg_bot, 255, 0, 0, 0, 0);
+    }
+
     /* the title of the game at the centre, faded out while moving between two games */
     if (title >= 0) {
-        const float ta = clampf(1.0f - fabsf(B.pos - near) * 2.2f, 0, 1);
+        const float ta = clampf(1.0f - fabsf(B.pos - near_position) * 2.2f, 0, 1);
         mode(MODE_MASK);
         tex_bind(B.title_tex[title], TITLE_W, TITLE_H, GPU_A8);
         const u8 al = (u8)(255 * ta);

@@ -39,7 +39,7 @@ const char *const ctr64_prof_names[48] = {
     "fbrender", "gdptexrect", "states", "combiner", "fbtordram", "upload", "fbtexchk", "tmemcopy",
     "swrender", "rb_read", "rb_gx", "rb_conv", "rb_prep", "texcrc", "texconv", "texinit", "texalloc",
     "texswz", "texdel", "gpudrain", "texfetch", "texflush", "trstate", "trvtx", "subdiv", "trdraw",
-    "upfetch", "upstage", "upwait", "upwrite", "swclip", "stash", "", "prep", "", "", "", ""};
+    "upfetch", "upstage", "upwait", "upwrite", "swclip", "stash", "", "prep", "decal", "primz", "blendtri", "opaque"};
 
 /* backend storage accounting (pica_ContextImpl.cpp) */
 unsigned int ctr64_gfx_mem[4];

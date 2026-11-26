@@ -11,12 +11,14 @@
 extern char ctr64_rs_md5[33]; /* rom_stream.c */
 
 #include "audio_ndsp.h"
+#include "menu.h"
 #include "prof.h"
 #include "rom_browser.h"
 #include "rom_stream.h"
 #include "input_script.h"
 #include "libretro.h"
 #include "settings.h"
+#include "control_map.h"
 #include "vru.h"
 
 void ctr64_time_mark(const char *what); /* main.c: timing.log */
@@ -73,11 +75,13 @@ static struct {
     int nuser;
     FILE *log;
     bool loaded;
+    bool no_mempak; /* revision-specific default; explicit options.txt choices take precedence */
     struct retro_system_av_info av;
     char srm_path[300];
     unsigned char *srm_shadow; /* save RAM as last written to the SD card */
     char rom_base[128];        /* ROM file name without extension, names saves and states */
     char rom_id[24];           /* header CRC1, CRC2 and country: names remembered-block lists */
+    u32 menu_input; /* SELECT/touch edges seen by late controller sampling */
     bool input_blocked;        /* menu open: the game sees no buttons */
     bool input_release;        /* ... nor afterwards until all buttons are released */
 } H;
@@ -105,7 +109,7 @@ static void RETRO_CALLCONV core_log(enum retro_log_level level, const char *fmt,
         if (level >= RETRO_LOG_ERROR)
             fflush(H.log);
     }
-    if (level >= RETRO_LOG_WARN && g_settings.debug_info) { /* on the bottom screen: only with Debug info */
+    if (level >= RETRO_LOG_WARN && g_settings.debug_info && !menu_is_open()) { /* on the bottom screen: only with Debug info */
         va_start(ap, fmt);
         vprintf(fmt, ap);
         va_end(ap);
@@ -159,6 +163,10 @@ static void load_user_options(const char *path)
 
 static bool get_variable(struct retro_variable *var)
 {
+    if (H.no_mempak && !strcmp(var->key, "mupen64plus-pak1")) {
+        var->value = "none";
+        return true;
+    }
     for (int i = 0; i < H.nopts; i++) {
         if (!strcmp(H.opts[i].key, var->key)) {
             var->value = H.opts[i].value;
@@ -246,7 +254,21 @@ static size_t RETRO_CALLCONV audio_batch(const int16_t *data, size_t frames)
     return audio_ndsp_write(data, frames);
 }
 
-static void RETRO_CALLCONV input_poll(void) {}
+static void RETRO_CALLCONV input_poll(void)
+{
+    if (H.input_blocked || g_input_script.loaded)
+        return;
+    hidScanInput();
+    /* hidScanInput consumes edges. Keep menu presses until the outer UI loop sees them. */
+    H.menu_input |= hidKeysDown() & (KEY_SELECT | KEY_TOUCH);
+}
+
+unsigned core_host_menu_input(void)
+{
+    const u32 down = H.menu_input;
+    H.menu_input = 0;
+    return down;
+}
 
 /* Development aid: <data dir>/pokes.txt writes N64 RAM at given VIs (counted like inputs.txt),
  * e.g. to warp to other scenes while recording remembered blocks. One write per line, the same
@@ -318,8 +340,13 @@ void ctr64_gfx_drain(void);
 void ctr64_gfx_async_stop(void);
 void ctr64_audio_async_stop(void);
 
-static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsigned index, unsigned id)
+static int16_t input_state_normal(unsigned port, unsigned device, unsigned index, unsigned id)
 {
+    /* The N64 controller read starts with its button mask. Sample here as well as at
+     * VI polling: rendering/compilation may have elapsed since the UI's frame scan. */
+    if (port == 0 && (device & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD &&
+        id == RETRO_DEVICE_ID_JOYPAD_MASK)
+        input_poll();
     u32 k = hidKeysHeld();
 
     if (port == 3 && vru_active()) {
@@ -328,7 +355,8 @@ static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsign
         const bool held = g_input_script.loaded /* scripted tests: the script's Z */
                               ? input_script_state(ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2) != 0
                               : !H.input_blocked && (k & g_settings.map[IN_Z]) != 0;
-        const bool z = vru_talk(held);
+        const bool z = vru_talk(!g_input_script.loaded && !H.input_blocked
+                                   ? control_map_z(k, held) : held);
         if ((device & RETRO_DEVICE_MASK) != RETRO_DEVICE_JOYPAD)
             return 0;
         if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
@@ -390,19 +418,22 @@ static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsign
                 const u32 d = k & ~used;
                 c.dx = (s16)(((d & KEY_DRIGHT) ? 150 : 0) - ((d & KEY_DLEFT) ? 150 : 0));
                 c.dy = (s16)(((d & KEY_DUP) ? 150 : 0) - ((d & KEY_DDOWN) ? 150 : 0));
+            } else if (g_settings.swap_cstick) {
+                hidCstickRead(&c);
             } else {
                 hidCircleRead(&c);
             }
-            int v = id == RETRO_DEVICE_ID_ANALOG_X ? c.dx : -c.dy;
-            v = v * 32767 * g_settings.stick_range / (150 * 100);
+            int64_t v = id == RETRO_DEVICE_ID_ANALOG_X ? c.dx : -c.dy;
+            v = v * 32767 * g_settings.stick_range / ((g_settings.swap_cstick ? 140 : 150) * 100);
             return v > 32767 ? 32767 : v < -32767 ? -32767 : (int16_t)v;
         }
         if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT) {
-            /* C buttons: C-stick on New 3DS, plus the buttons mapped to them */
+            /* C buttons: the other analog pad, plus the buttons mapped to them. */
             circlePosition c;
-            hidCstickRead(&c);
+            if (g_settings.swap_cstick) hidCircleRead(&c);
+            else hidCstickRead(&c);
             int v = id == RETRO_DEVICE_ID_ANALOG_X ? c.dx : -c.dy;
-            v = v * 32767 / 140;
+            v = v * 32767 / (g_settings.swap_cstick ? 150 : 140);
             if (id == RETRO_DEVICE_ID_ANALOG_X && (k & m[IN_CLEFT]))
                 v = -32767;
             if (id == RETRO_DEVICE_ID_ANALOG_X && (k & m[IN_CRIGHT]))
@@ -415,6 +446,19 @@ static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsign
         }
     }
     return 0;
+}
+
+/* The optional file replaces individual N64 outputs after the normal menu mapping. */
+static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsigned index, unsigned id)
+{
+    int16_t normal = input_state_normal(port, device, index, id);
+    if (port != 0 || !control_map_active() || H.input_blocked || H.input_release || g_input_script.loaded)
+        return normal;
+    circlePosition cp, cs;
+    hidCircleRead(&cp);
+    hidCstickRead(&cs);
+    return control_map_state(device, index, id, normal, hidKeysHeld(),
+                             cp.dx, cp.dy, cs.dx, cs.dy, g_settings.stick_range);
 }
 
 /* ---- lifecycle --------------------------------------------------------------------------------- */
@@ -627,6 +671,7 @@ static void rb_load(void);
 static void rom_id_from_header(const unsigned char *d, long size)
 {
     unsigned char h[0x40];
+    H.no_mempak = false;
     if (size < 0x40) {
         snprintf(H.rom_id, sizeof(H.rom_id), "%s", "unknown");
         return;
@@ -641,6 +686,15 @@ static void rom_id_from_header(const unsigned char *d, long size)
     }
     snprintf(H.rom_id, sizeof(H.rom_id), "%02X%02X%02X%02X%02X%02X%02X%02X-%02X", h[0x10], h[0x11], h[0x12],
              h[0x13], h[0x14], h[0x15], h[0x16], h[0x17], h[0x3E]);
+    /* Chameleon Twist USA v1.0 rejects a Memory Pak at boot. v1.1 accepts it.
+     * Match the cartridge checksums, country and revision, independent of filename/byte order.
+     * Keep the normal accessory default for every other release and honour manual overrides. */
+    H.no_mempak = !strcmp(H.rom_id, "6420535A50028062-45") && h[0x3F] == 0;
+    for (int i = 0; i < H.nuser; i++)
+        if (!strcmp(H.user[i].key, "mupen64plus-pak1"))
+            H.no_mempak = false;
+    if (H.no_mempak && H.log)
+        fprintf(H.log, "compatibility: Chameleon Twist USA v1.0: player 1 Memory Pak disabled\n");
     vru_detect(h);
 }
 
@@ -887,9 +941,18 @@ static bool load_state_file(const char *path)
 
 static void load_test_state(void)
 {
-    char path[300];
-    snprintf(path, sizeof(path), "%s/loadstate.st", H.data_dir);
-    if (load_state_file(path)) {
+    char path[300], lp[300];
+    snprintf(lp, sizeof(lp), "%s/loadstate_path.txt", H.data_dir);
+    FILE *pf = fopen(lp, "r");
+    if (pf) {
+        path[0] = 0;
+        if (fgets(path, sizeof(path), pf))
+            path[strcspn(path, "\r\n")] = 0;
+        fclose(pf);
+    } else {
+        snprintf(path, sizeof(path), "%s/loadstate.st", H.data_dir);
+    }
+    if (path[0] && load_state_file(path)) {
         ctr64_gfx_drain();
         ctr64_video_frames = 0;
         ctr64_vi_count = 0;
@@ -1052,6 +1115,7 @@ unsigned core_host_sample_rate(void)
 
 void core_host_block_input(bool blocked)
 {
+    H.menu_input = 0;
     H.input_release = H.input_blocked && !blocked;
     H.input_blocked = blocked;
 }

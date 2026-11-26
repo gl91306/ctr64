@@ -44,6 +44,8 @@ void pica_lcd_gamma(bool on);
 void pica_wait_idle(void);
 
 void pica_frame_begin(void);
+void pica_set_output(gfxScreen_t lcd);
+void pica_set_wide(bool wide);
 /* Ends the frame, transfers `screen` (a 240x400-style portrait target) to the LCD and swaps. */
 void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd);
 /* the newest top-screen image (BGR8, 240x400 as the LCD scans it), NULL before the first; for the

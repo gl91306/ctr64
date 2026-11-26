@@ -25,6 +25,13 @@ typedef struct {
 
 bool video_init(void);
 void video_exit(void);
+void video_set_game_screen(bool bottom);
+bool video_wide_supported(void);
+void video_set_wide(bool wide);
+bool video_is_wide(void);
+unsigned video_width(void);
+gfxScreen_t video_lcd(void);
+int ctr64_bottom_game_applied(void);
 
 shaderProgram_s *video_program(void);
 /* The parsed shader library: DVLE[0] = basic.v.pica, DVLE[1] = gfx.v.pica (GLideN64 backend). */
@@ -55,11 +62,13 @@ void video_clear_draw(const PicaTarget *t, u32 rgba); /* a color target cleared 
 void video_draw_fullscreen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
                            bool top_is_t0, bool linear);
 
-/* the side borders (border.h) over the bars of a 400x240 picture in t (240x400, the LCD's way
- * round), when there are any */
+/* the side borders (border.h) over the bars of a 400x240 or 800x240 picture in t, when there are any */
 void video_draw_borders(const PicaTarget *t);
+/* GPU scanline overlay (level: 0=off, 1=light 25%, 2=strong 50%) over the game area in t */
+void video_draw_scanlines(const PicaTarget *t, int level);
 
 void video_present(void);
+void video_preview_rotated(const void *tex, u16 tw, u16 th, unsigned source_x, unsigned source_width, unsigned destination_width);
 /* the frame ends with this 240x400 target (already the way round the LCD is) instead of the screen */
 void video_present_target(const PicaTarget *t);
 

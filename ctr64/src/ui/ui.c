@@ -11,7 +11,11 @@
  * the bottom of the screen to the top: screen pixel (x, y) is fb[x * 240 + 239 - y]. */
 
 static u16 *g_fb;
-static int g_cx0, g_cy0, g_cx1 = UI_W, g_cy1 = UI_H;
+static gfxScreen_t g_screen = GFX_BOTTOM;
+static int g_cx0, g_cy0, g_cx1 = 320, g_cy1 = UI_H;
+
+int ui_width(void) { return g_screen == GFX_TOP ? 400 : 320; }
+gfxScreen_t ui_screen(void) { return g_screen; }
 
 /* ---- themes ----------------------------------------------------------------------------------- */
 
@@ -59,19 +63,31 @@ bool ui_is_dark(void)
  * only what changes). ui_present copies the finished image into the bottom screen's back buffer
  * and swaps at the next VBlank: drawing straight into the buffer on screen showed every partial
  * redraw (flicker while scrolling, and each stats update during play). */
-static u16 g_canvas[UI_W * UI_H] __attribute__((aligned(32)));
+static u16 g_canvas[UI_MAX_W * UI_H] __attribute__((aligned(32)));
 static PrintConsole *g_console;
+
+static void console_dimensions(void)
+{
+    if (!g_console)
+        return;
+    if (g_fb)
+        g_console->frameBuffer = g_fb;
+    g_console->consoleWidth = UI_W / 8;
+    g_console->consoleHeight = UI_H / 8;
+    consoleSetWindow(g_console, 0, 0, UI_W / 8, UI_H / 8);
+    g_console->cursorX = g_console->cursorY = 0;
+    g_console->prevCursorX = g_console->prevCursorY = 0;
+}
 
 void ui_set_console(PrintConsole *c)
 {
     g_console = c;
-    if (c && g_fb)
-        c->frameBuffer = g_fb;
+    console_dimensions();
 }
 
 const u16 *ui_canvas(unsigned *bytes)
 {
-    *bytes = sizeof(g_canvas);
+    *bytes = UI_W * UI_H * sizeof(u16);
     return g_canvas;
 }
 
@@ -80,17 +96,33 @@ PrintConsole *ui_console(void)
     return g_console;
 }
 
+void ui_set_screen(gfxScreen_t screen)
+{
+    if (screen != GFX_TOP && screen != GFX_BOTTOM)
+        return;
+    if (g_screen == screen)
+        return;
+    g_screen = screen;
+    ui_noclip();
+    memset(g_canvas, 0, sizeof(g_canvas));
+    if (g_fb) {
+        gfxSetScreenFormat(g_screen, GSP_RGB565_OES);
+        gfxSetDoubleBuffering(g_screen, true);
+    }
+    console_dimensions();
+}
+
 void ui_init(void)
 {
     if (g_fb)
         return;
-    gfxSetScreenFormat(GFX_BOTTOM, GSP_RGB565_OES);
-    gfxSetDoubleBuffering(GFX_BOTTOM, true);
-    /* start from what is on screen (the console's text, if any) */
-    memcpy(g_canvas, gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL), sizeof(g_canvas));
+    gfxSetScreenFormat(g_screen, GSP_RGB565_OES);
+    gfxSetDoubleBuffering(g_screen, true);
+    /* Preserve any startup console text on the selected screen. */
+    memcpy(g_canvas, gfxGetFramebuffer(g_screen, GFX_LEFT, NULL, NULL), UI_W * UI_H * sizeof(u16));
     g_fb = g_canvas;
-    if (g_console)
-        g_console->frameBuffer = g_fb; /* debug text (libctru console) goes through the canvas too */
+    console_dimensions();
+    ui_noclip();
 }
 
 bool ui_ready(void) { return g_fb != NULL; }
@@ -101,12 +133,12 @@ void ui_present(void)
         return;
     /* the back buffer may still wait to be shown (two presents in one frame): it is the one the
      * LCD reads next, so let that VBlank pass first */
-    if (gspIsPresentPending(GSP_SCREEN_BOTTOM))
+    if (gspIsPresentPending(g_screen == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM))
         gspWaitForVBlank();
-    u16 *back = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-    memcpy(back, g_canvas, sizeof(g_canvas));
-    GSPGPU_FlushDataCache(back, sizeof(g_canvas));
-    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+    u16 *back = (u16 *)gfxGetFramebuffer(g_screen, GFX_LEFT, NULL, NULL);
+    memcpy(back, g_canvas, UI_W * UI_H * sizeof(u16));
+    GSPGPU_FlushDataCache(back, UI_W * UI_H * sizeof(u16));
+    gfxScreenSwapBuffers(g_screen, false);
 }
 
 void ui_clip(int x, int y, int w, int h)
@@ -577,7 +609,7 @@ int ui_text(int x, int y, int size, UiCol c, int align, const char *s)
 int ui_text_mask(int size, const char *utf8, int max_w, u8 *out, int w, int h)
 {
     enum { MAX_H = 48 };
-    static u16 save[UI_W * MAX_H];
+    static u16 save[UI_MAX_W * MAX_H];
     if (!g_fb || w <= 0 || w > UI_W || h <= 0 || h > MAX_H)
         return 0;
     /* the top h rows of the first w columns: px(x, h-1) .. px(x, 0) are contiguous */
@@ -879,6 +911,10 @@ static void touch_read(int *x, int *y)
 
 void ui_touch_update(UiTouch *t, u32 down, u32 held, u32 up)
 {
+    if (g_screen != GFX_BOTTOM) {
+        memset(t, 0, sizeof(*t));
+        return;
+    }
     t->down = (down & KEY_TOUCH) != 0;
     t->held = (held & KEY_TOUCH) != 0;
     t->up = (up & KEY_TOUCH) != 0;
@@ -917,7 +953,7 @@ void ui_dump(const char *path)
         return;
     const u8 hdr[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_W & 255, UI_W >> 8, UI_H & 255, UI_H >> 8, 24, 0};
     fwrite(hdr, 1, sizeof(hdr), f);
-    static u8 row[UI_W * 3];
+    static u8 row[UI_MAX_W * 3];
     for (int y = UI_H - 1; y >= 0; y--) { /* TGA: bottom row first */
         for (int x = 0; x < UI_W; x++) {
             const u16 c = *px(x, y);
@@ -925,7 +961,7 @@ void ui_dump(const char *path)
             row[x * 3 + 1] = (u8)((((c >> 5) & 63) * 255) / 63);
             row[x * 3 + 2] = (u8)(((c >> 11) * 255) / 31);
         }
-        fwrite(row, 1, sizeof(row), f);
+        fwrite(row, 1, UI_W * 3, f);
     }
     fclose(f);
 }
