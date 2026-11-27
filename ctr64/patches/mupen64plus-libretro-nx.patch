@@ -2203,7 +2203,7 @@ index 992548c..00cca35 100644
  
  typedef struct
 diff --git a/GLideN64/src/RSP.cpp b/GLideN64/src/RSP.cpp
-index a6b6078..bbe1c76 100644
+index a6b6078..1472d40 100644
 --- a/GLideN64/src/RSP.cpp
 +++ b/GLideN64/src/RSP.cpp
 @@ -5,6 +5,7 @@
@@ -2533,7 +2533,7 @@ index a6b6078..bbe1c76 100644
 +	if (strstr(RSP.romname, "GAUNTLET LEGENDS") != nullptr)
 +		ctr64_gfx_infloop_seen = true;
 +	if (strstr(RSP.romname, "Rayman 2") != nullptr)
-+		ctr64_gfx_infloop_seen = ctr64_gfx_inline_game = true;
++		ctr64_gfx_infloop_seen = true; /* streamed on core 2: SP_INT waits until worker finishes reading */
 +	/* Donald Duck (Goin' Quackers / Quack Attack) loses a full sync the same way after "New game";
 +	 * gfx_async.c's rescue unfroze it, but the game then sent half its audio tasks (audio slow and
 +	 * stuttering, HW playtest 2026-11-20). Inline from the start it never loses one. */
