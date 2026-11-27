@@ -534,8 +534,11 @@ void fetch_all(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     if (format == CF_RGBA || (format != CF_RGB && format != CF_RED && format != CF_LUMINANCE && format != CF_RG)) {
         /* bytes R, G, B, A -> 0xRRGGBBAA: a byte swap of the little-endian word */
         const u32 *s = reinterpret_cast<const u32 *>(src);
-        for (u32 i = 0; i < n; i++)
+        for (u32 i = 0; i < n; i++) {
+            if ((i & 7) == 0)
+                __builtin_prefetch(s + i + 16, 0, 0);
             out[i] = __builtin_bswap32(s[i]);
+        }
         return;
     }
     for (u32 i = 0; i < n; i++)
@@ -586,6 +589,8 @@ template <GPU_TEXCOLOR F> void write_rect(Tex &t, const u32 *px, u32 x0, u32 y0,
         const u8 *m = &g_morton[(r & 7) << 3];
         const u32 *s = px + (size_t)y * w;
         for (u32 x = 0; x < xe; x++) {
+            if ((x & 7) == 0)
+                __builtin_prefetch(s + x + 16, 0, 0);
             const u32 tx = x0 + x;
             put_texel<F>(p, rowbase + ((tx >> 3) << 6) + m[tx & 7], s[x]);
         }
@@ -607,6 +612,8 @@ void fetch_all_fast(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     switch (type) {
     case DT_US_5551:
         for (u32 i = 0; i < n; i++) {
+            if ((i & 15) == 0)
+                __builtin_prefetch(s + i + 32, 0, 0);
             const u32 v = s[i];
             const u32 r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
             out[i] = ((r << 3) | (r >> 2)) << 24 | ((g << 3) | (g >> 2)) << 16 | ((b << 3) | (b >> 2)) << 8 |
@@ -615,6 +622,8 @@ void fetch_all_fast(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
         return;
     case DT_US_4444:
         for (u32 i = 0; i < n; i++) {
+            if ((i & 15) == 0)
+                __builtin_prefetch(s + i + 32, 0, 0);
             const u32 v = s[i];
             /* nibbles 0xRGBA -> bytes 0xR0G0B0A0, each byte n * 17 = n << 4 | n */
             const u32 e = (v & 0xF000) << 16 | (v & 0x0F00) << 12 | (v & 0x00F0) << 8 | (v & 0x000F) << 4;
@@ -623,6 +632,8 @@ void fetch_all_fast(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
         return;
     case DT_US_565:
         for (u32 i = 0; i < n; i++) {
+            if ((i & 15) == 0)
+                __builtin_prefetch(s + i + 32, 0, 0);
             const u32 v = s[i];
             const u32 r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
             out[i] = ((r << 3) | (r >> 2)) << 24 | ((g << 2) | (g >> 4)) << 16 | ((b << 3) | (b >> 2)) << 8 | 0xFF;
@@ -646,6 +657,8 @@ GPU_TEXCOLOR pick_format_fast(const u32 *px, u32 n)
     for (u32 i = 0; i < n;) {
         const u32 end = n - i > 256 ? i + 256 : n;
         for (; i < end; i++) {
+            if ((i & 7) == 0)
+                __builtin_prefetch(px + i + 16, 0, 0);
             const u32 v = px[i];
             gray |= v ^ (v >> 8);
             nib |= v ^ (v >> 4);
