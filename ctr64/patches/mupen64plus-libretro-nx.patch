@@ -791,7 +791,7 @@ index fe42b7f..3498378 100644
  	f32 getScaleY() const { return m_scaleY; }
  	f32 getAdjustScale() const { return m_adjustScale; }
 diff --git a/GLideN64/src/FrameBuffer.cpp b/GLideN64/src/FrameBuffer.cpp
-index 68cf2bf..d66d22d 100644
+index 68cf2bf..6a8fe88 100644
 --- a/GLideN64/src/FrameBuffer.cpp
 +++ b/GLideN64/src/FrameBuffer.cpp
 @@ -1,3 +1,4 @@
@@ -866,7 +866,17 @@ index 68cf2bf..d66d22d 100644
  	m_cfb = _cfb;
  	m_cleared = false;
  	m_fingerprint = false;
-@@ -210,8 +243,16 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
+@@ -190,6 +223,9 @@ void FrameBuffer::updateEndAddress()
+ {
+ 	const u32 height = max(1U, m_height);
+ 	m_endAddress = min(RDRAMSize, m_startAddress + (((m_width * height) << m_size >> 1) - 1));
++#ifdef __3DS__
++	frameBufferList().invalidateRangeCache();
++#endif
+ }
+ 
+ inline
+@@ -210,8 +246,16 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
  	m_clearParams.lrx = _lrx;
  	m_clearParams.uly = _uly;
  	m_clearParams.lry = _lry;
@@ -883,7 +893,7 @@ index 68cf2bf..d66d22d 100644
  void FrameBuffer::copyRdram()
  {
  	const u32 stride = m_width << m_size >> 1;
-@@ -239,10 +280,17 @@ void FrameBuffer::copyRdram()
+@@ -239,10 +283,17 @@ void FrameBuffer::copyRdram()
  				pData[start++] = 0;
  		}
  		m_fingerprint = true;
@@ -901,7 +911,7 @@ index 68cf2bf..d66d22d 100644
  }
  
  void FrameBuffer::setDirty()
-@@ -251,6 +299,9 @@ void FrameBuffer::setDirty()
+@@ -251,6 +302,9 @@ void FrameBuffer::setDirty()
  	m_RdramCopy.clear();
  }
  
@@ -911,7 +921,7 @@ index 68cf2bf..d66d22d 100644
  bool FrameBuffer::isValid(bool _forceCheck) const
  {
  	if (!_forceCheck) {
-@@ -272,6 +323,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -272,6 +326,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 start = (m_startAddress >> 2) + static_cast<u32>(m_clearParams.uly) * ci_width_in_dwords;
  		const u32 * dst = pData + start;
  		u32 wrongPixels = 0;
@@ -966,7 +976,7 @@ index 68cf2bf..d66d22d 100644
  		for (s32 y = m_clearParams.uly; y < lry; ++y) {
  			for (s32 x = m_clearParams.ulx; x < m_clearParams.lrx; ++x) {
  				if ((dst[x] & 0xFFFEFFFE) != testColor)
-@@ -280,6 +379,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -280,6 +382,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  			dst += ci_width_in_dwords;
  		}
  		return wrongPixels < (m_endAddress - m_startAddress) / 400; // threshold level 1% of dwords
@@ -974,7 +984,7 @@ index 68cf2bf..d66d22d 100644
  	} else if (m_fingerprint) {
  			//check if our fingerprint is still there
  			u32 start = m_startAddress >> 2;
-@@ -293,11 +393,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -293,11 +396,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 size_dwords = size >> 2;
  		u32 start = m_startAddress >> 2;
  		u32 wrongPixels = 0;
@@ -1031,7 +1041,7 @@ index 68cf2bf..d66d22d 100644
  	}
  	return true; // No data to decide
  }
-@@ -471,6 +616,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
+@@ -471,6 +619,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
  	const bool getDepthTexture = m_isDepthBuffer &&
  								 gDP.colorImage.address == gDP.depthImageAddress &&
  								 m_pDepthBuffer != nullptr &&
@@ -1044,7 +1054,111 @@ index 68cf2bf..d66d22d 100644
  								 (config.generalEmulation.hacks & hack_ZeldaMM) == 0;
  	CachedTexture *pTexture = getDepthTexture ? m_pDepthBuffer->m_pDepthBufferTexture : m_pTexture;
  
-@@ -769,8 +920,13 @@ void FrameBufferList::_createScreenSizeBuffer()
+@@ -650,6 +804,12 @@ void FrameBufferList::init()
+ void FrameBufferList::destroy() {
+ 	gfxContext.bindFramebuffer(bufferTarget::FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
+ 	m_list.clear();
++#ifdef __3DS__
++	m_ranges.clear();
++	m_minStart = ~0u;
++	m_maxEnd = 0;
++	m_rangeDirty = false;
++#endif
+ 	m_pCurrent = nullptr;
+ 	m_pCopy = nullptr;
+ 	m_overscan.destroy();
+@@ -687,22 +847,62 @@ void FrameBufferList::setCurrentDrawBuffer() const
+ 		gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, m_list.back().m_FBO);
+ }
+ 
++#ifdef __3DS__
++void FrameBufferList::_rebuildRangeCache()
++{
++	m_ranges.clear();
++	u32 minS = ~0u, maxE = 0;
++	for (auto &fb : m_list) {
++		m_ranges.push_back({fb.m_startAddress, fb.m_endAddress, &fb});
++		if (fb.m_startAddress < minS) minS = fb.m_startAddress;
++		if (fb.m_endAddress > maxE) maxE = fb.m_endAddress;
++	}
++	m_minStart = minS;
++	m_maxEnd = maxE;
++	m_rangeDirty = false;
++}
++#endif
++
+ FrameBuffer * FrameBufferList::findBuffer(u32 _startAddress)
+ {
++#ifdef __3DS__
++	if (m_rangeDirty)
++		_rebuildRangeCache();
++	if (_startAddress < m_minStart || _startAddress > m_maxEnd)
++		return nullptr;
++	for (const auto &r : m_ranges) {
++		if (r.start <= _startAddress && r.end >= _startAddress)
++			return r.fb;
++	}
++	return nullptr;
++#else
+ 	for (auto iter = m_list.begin(); iter != m_list.end(); ++iter) {
+ 		if (iter->m_startAddress <= _startAddress && iter->m_endAddress >= _startAddress) // [  {  ]
+ 			return &(*iter);
+ 	}
+ 	return nullptr;
++#endif
+ }
+ 
+ FrameBuffer * FrameBufferList::getBuffer(u32 _startAddress)
+ {
++#ifdef __3DS__
++	if (m_rangeDirty)
++		_rebuildRangeCache();
++	if (_startAddress < m_minStart || _startAddress > m_maxEnd)
++		return nullptr;
++	for (const auto &r : m_ranges) {
++		if (r.start == _startAddress)
++			return r.fb;
++	}
++	return nullptr;
++#else
+ 	for (auto iter = m_list.begin(); iter != m_list.end(); ++iter) {
+ 		if (iter->m_startAddress == _startAddress)
+ 			return &(*iter);
+ 	}
+ 	return nullptr;
++#endif
+ }
+ 
+ inline
+@@ -731,15 +931,27 @@ void FrameBufferList::removeIntersections()
+ 		if (iter->m_startAddress <= m_pCurrent->m_startAddress && iter->m_endAddress >= m_pCurrent->m_startAddress) { // [  {  ]
+ 			if (isOverlapping(&(*iter), m_pCurrent)) {
+ 				iter->m_endAddress = m_pCurrent->m_startAddress - 1;
++#ifdef __3DS__
++				m_rangeDirty = true;
++#endif
+ 				continue;
+ 			}
+ 			iter = m_list.erase(iter);
++#ifdef __3DS__
++			m_rangeDirty = true;
++#endif
+ 		} else if (m_pCurrent->m_startAddress <= iter->m_startAddress && m_pCurrent->m_endAddress >= iter->m_startAddress) { // {  [  }
+ 			if (isOverlapping(m_pCurrent, &(*iter))) {
+ 				m_pCurrent->m_endAddress = iter->m_startAddress - 1;
++#ifdef __3DS__
++				m_rangeDirty = true;
++#endif
+ 				continue;
+ 			}
+ 			iter = m_list.erase(iter);
++#ifdef __3DS__
++			m_rangeDirty = true;
++#endif
+ 		}
+ 	} while (iter != m_list.begin());
+ }
+@@ -769,8 +981,13 @@ void FrameBufferList::_createScreenSizeBuffer()
  	buffer.init(VI.width * 2, G_IM_FMT_RGBA, G_IM_SIZ_16b, static_cast<u16>(VI.width), false);
  }
  
@@ -1058,7 +1172,7 @@ index 68cf2bf..d66d22d 100644
  	if (_width > 640)
  		return;
  
-@@ -812,12 +968,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -812,12 +1029,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		removeIntersections();
  	}
  
@@ -1088,7 +1202,15 @@ index 68cf2bf..d66d22d 100644
  
  	auto isSubBuffer = [_address, _width, _size, &wnd](const FrameBuffer * _pBuffer) -> bool
  	{
-@@ -866,9 +1039,37 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -861,14 +1095,45 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+ 				return;
+ 			} else if (isOverlappingBuffer(m_pCurrent)) {
+ 				m_pCurrent->m_endAddress = _address - 1;
++#ifdef __3DS__
++				m_rangeDirty = true;
++#endif
+ 				m_pCurrent = nullptr;
+ 			} else {
  				removeBuffer(m_pCurrent->m_startAddress);
  				m_pCurrent = nullptr;
  			}
@@ -1126,7 +1248,7 @@ index 68cf2bf..d66d22d 100644
  			removeBuffer(m_pCurrent->m_startAddress);
  			m_pCurrent = nullptr;
  		} else {
-@@ -897,6 +1098,13 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -897,6 +1162,13 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		FrameBuffer & buffer = m_list.front();
  		buffer.init(_address, _format, _size, _width, _cfb);
  		m_pCurrent = &buffer;
@@ -1140,7 +1262,37 @@ index 68cf2bf..d66d22d 100644
  		RDRAMtoColorBuffer::get().copyFromRDRAM(m_pCurrent);
  		if (_cfb)
  			m_pCurrent->copyRdram();
-@@ -1330,13 +1538,27 @@ void FrameBufferList::OverscanBuffer::init()
+@@ -945,6 +1217,9 @@ void FrameBufferList::removeAux()
+ 				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
+ 			}
+ 			iter = m_list.erase(iter);
++#ifdef __3DS__
++			m_rangeDirty = true;
++#endif
+ 			if (iter == m_list.end())
+ 				return;
+ 		}
+@@ -960,6 +1235,9 @@ void FrameBufferList::removeBuffer(u32 _address )
+ 				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
+ 			}
+ 			m_list.erase(iter);
++#ifdef __3DS__
++			m_rangeDirty = true;
++#endif
+ 			return;
+ 		}
+ }
+@@ -974,6 +1252,9 @@ void FrameBufferList::removeBuffers(u32 _width)
+ 				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
+ 			}
+ 			iter = m_list.erase(iter);
++#ifdef __3DS__
++			m_rangeDirty = true;
++#endif
+ 			if (iter == m_list.end())
+ 				return;
+ 		}
+@@ -1330,13 +1611,27 @@ void FrameBufferList::OverscanBuffer::init()
  	if (m_enabled)
  		m_FBO = gfxContext.createFramebuffer();
  
@@ -1172,7 +1324,7 @@ index 68cf2bf..d66d22d 100644
  }
  
  void FrameBufferList::OverscanBuffer::destroy()
-@@ -1464,6 +1686,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
+@@ -1464,6 +1759,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
  
  void FrameBufferList::renderBuffer()
  {
@@ -1180,7 +1332,7 @@ index 68cf2bf..d66d22d 100644
  	if (g_debugger.isDebugMode()) {
  		g_debugger.draw();
  		return;
-@@ -1711,12 +1934,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
+@@ -1711,12 +2007,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
  	dst += static_cast<u32>(uly) * ci_width_in_dwords;
  	if (!isMemoryWritable(dst, lowerBound - gDP.colorImage.address))
  		return;
@@ -1213,7 +1365,7 @@ index 68cf2bf..d66d22d 100644
  	m_pCurrent->setBufferClearParams(gDP.fillColor.color, ulx, uly, lrx, lry);
  }
 diff --git a/GLideN64/src/FrameBuffer.h b/GLideN64/src/FrameBuffer.h
-index 6e06dae..9e76721 100644
+index 6e06dae..c237566 100644
 --- a/GLideN64/src/FrameBuffer.h
 +++ b/GLideN64/src/FrameBuffer.h
 @@ -132,6 +132,9 @@ public:
@@ -1236,6 +1388,28 @@ index 6e06dae..9e76721 100644
  		void destroy();
  
  		void setInputBuffer(const FrameBuffer *  _pBuffer);
+@@ -192,6 +198,21 @@ private:
+ 	FrameBuffer * m_pCopy;
+ 	u32 m_prevColorImageHeight;
+ 	OverscanBuffer m_overscan;
++#ifdef __3DS__
++	struct RangeEntry {
++		u32 start;
++		u32 end;
++		FrameBuffer *fb;
++	};
++	std::vector<RangeEntry> m_ranges;
++	u32 m_minStart = ~0u;
++	u32 m_maxEnd = 0;
++	bool m_rangeDirty = true;
++	void _rebuildRangeCache();
++public:
++	void invalidateRangeCache() { m_rangeDirty = true; }
++private:
++#endif
+ 
+ 	struct RdpUpdateResult {
+ 		u32 vi_vres;
 diff --git a/GLideN64/src/GBI.cpp b/GLideN64/src/GBI.cpp
 index 8f733d4..742e112 100644
 --- a/GLideN64/src/GBI.cpp
@@ -2218,7 +2392,7 @@ index d9c5801..360bb3e 100644
 +
  #endif
 diff --git a/GLideN64/src/SoftwareRender.cpp b/GLideN64/src/SoftwareRender.cpp
-index ae6ada6..f4f721f 100644
+index ae6ada6..4e2075a 100644
 --- a/GLideN64/src/SoftwareRender.cpp
 +++ b/GLideN64/src/SoftwareRender.cpp
 @@ -1,3 +1,4 @@
@@ -2329,12 +2503,13 @@ index ae6ada6..f4f721f 100644
  	vResult.reserve(_numElements * 3);
  
  	//Current depth buffer can be null if we are loading from a save state
-@@ -384,16 +466,100 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -384,16 +466,132 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  		Rasterize(vdraw, 3, dzdx);
  	};
  
 +#ifdef __3DS__
 +	const f32 ySign = GBI.isNegativeY() ? -1.0f : 1.0f;
++	const f32 vsSign = gSP.viewport.vscale[0] * gSP.viewport.vscale[1];
 +	const u32 cullMode = (gSP.geometryMode & G_CULL_BOTH);
 +	const bool cullBoth = GBI.isCullBoth();
 +	const f32 vpH = gSP.viewport.y + gSP.viewport.height;
@@ -2399,6 +2574,37 @@ index ae6ada6..f4f721f 100644
 +		/* ctr64: when not software-rasterizing depth and all 3 vertices are in front of the eye
 +		 * plane (w >= 0.01, no CLIP_W), PICA200 + guard_clip handle X/Y clipping in hardware. */
 +		if (orbits == 0 || (!needResterise && (orbits & CLIP_W) == 0)) {
++			if (!needResterise && (modify & MODIFY_XY) == 0) {
++				if (cullMode != 0) {
++					if (cullMode == G_CULL_BOTH && cullBoth) {
++						_statistics.drawnTris--;
++						_statistics.culledTris++;
++						continue;
++					}
++					const SPVertex &a = *vsrc[0], &b = *vsrc[1], &c = *vsrc[2];
++					const f32 det = a.w * (b.y * c.x - b.x * c.y) +
++					                b.w * (a.x * c.y - a.y * c.x) +
++					                c.w * (a.y * b.x - a.x * b.y);
++					const bool clockwise = (det * vsSign < 0.0f);
++					if ((cullMode == G_CULL_FRONT && clockwise) ||
++					    (cullMode == G_CULL_BACK && !clockwise)) {
++						_statistics.drawnTris--;
++						_statistics.culledTris++;
++						continue;
++					}
++				}
++				iResult.push_back(static_cast<u16>(vidx[0]));
++				iResult.push_back(static_cast<u16>(vidx[1]));
++				iResult.push_back(static_cast<u16>(vidx[2]));
++				if (maxY < vpH) {
++					for (u32 k = 0; k < 3; ++k) {
++						const f32 y = g_screenCache.get(*vsrc[k], vidx[k], ySign, false).y;
++						const f32 yc = y > vpH ? vpH : y;
++						if (yc > maxY) maxY = yc;
++					}
++				}
++				continue;
++			}
 +			if (cullMode == 0 && !needResterise && maxY >= vpH) {
 +				iResult.push_back(static_cast<u16>(vidx[0]));
 +				iResult.push_back(static_cast<u16>(vidx[1]));
@@ -2431,7 +2637,7 @@ index ae6ada6..f4f721f 100644
  		if (orbits == 0) {
  			// No clipping is necessary.
  			vertexclip vclip[3];
-@@ -420,6 +586,7 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -420,6 +618,7 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  					maxY = std::max(maxY, vclip[k].y);
  			}
  		} else {
@@ -2439,7 +2645,7 @@ index ae6ada6..f4f721f 100644
  			assert(modify == 0);
  			// No screen space coordinates, so use clipping in homogeneous space.
  			SPVertex vCopy[3];
-@@ -438,7 +605,12 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -438,7 +637,12 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  				continue;
  			}
  
@@ -2452,7 +2658,7 @@ index ae6ada6..f4f721f 100644
  			const bool cull = ((orbits & CLIP_W) == 0);
  			bool clockwise = true;
  			if (!calcScreenCoordinates(vResult.data() + prevNumVtx, vclip.data(), numVertex, cull, clockwise)) {
-@@ -448,6 +620,10 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -448,6 +652,10 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  				continue;
  			}
  
@@ -2463,7 +2669,7 @@ index ae6ada6..f4f721f 100644
  			if (needResterise) {
  				for (size_t l = 0; l < numVertex; l += 3)
  					rasterise(vclip.data() + l, clockwise);
-@@ -458,6 +634,24 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -458,6 +666,24 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  		}
  	}
  
@@ -2488,7 +2694,7 @@ index ae6ada6..f4f721f 100644
  	if (!vResult.empty()) {
  		vResult[0].HWLight = _pVertices[0].HWLight;
  		graphics::Context::DrawTriangleParameters triParams;
-@@ -466,6 +660,11 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
+@@ -466,6 +692,11 @@ f32 renderAndDrawTriangles(const SPVertex *_pVertices,
  		triParams.combiner = currentCombiner();
  		triParams.verticesCount = static_cast<u32>(vResult.size());
  		triParams.vertices = vResult.data();
@@ -3655,7 +3861,7 @@ index adf9d4a..6cee35d 100644
  		FrameBuffer_CopyToRDRAM(gDP.colorImage.address, config.frameBufferEmulation.copyToRDRAM == Config::ctSync);
  
 diff --git a/GLideN64/src/gSP.cpp b/GLideN64/src/gSP.cpp
-index d6662d9..64b093a 100644
+index d6662d9..16098c5 100644
 --- a/GLideN64/src/gSP.cpp
 +++ b/GLideN64/src/gSP.cpp
 @@ -1,3 +1,4 @@
@@ -3763,7 +3969,7 @@ index d6662d9..64b093a 100644
  					vtx.r = orgVtx->normal.x;
  					vtx.g = orgVtx->normal.y;
  					vtx.b = orgVtx->normal.z;
-@@ -974,8 +1026,221 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -974,8 +1026,276 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  	return vi;
  }
  
@@ -3865,6 +4071,61 @@ index d6662d9..64b093a 100644
 +			} else {
 +				cr = ra1; cg = ga1; cb = ba1;
 +				if (intensity > 0.0f) { cr += r01 * intensity; cg += g01 * intensity; cb += b01 * intensity; }
++			}
++			vtx.r = min(1.0f, cr);
++			vtx.g = min(1.0f, cg);
++			vtx.b = min(1.0f, cb);
++		}
++		return;
++	}
++	if (nlt == 2) {
++		const f32 d0x = gSP.lights.i_xyz[0][0] * kNormScale;
++		const f32 d0y = gSP.lights.i_xyz[0][1] * kNormScale;
++		const f32 d0z = gSP.lights.i_xyz[0][2] * kNormScale;
++		const f32 d1x = gSP.lights.i_xyz[1][0] * kNormScale;
++		const f32 d1y = gSP.lights.i_xyz[1][1] * kNormScale;
++		const f32 d1z = gSP.lights.i_xyz[1][2] * kNormScale;
++		const f32 r00 = gSP.lights.rgb[0][0], g00 = gSP.lights.rgb[0][1], b00 = gSP.lights.rgb[0][2];
++		const f32 r10 = gSP.lights.rgb[1][0], g10 = gSP.lights.rgb[1][1], b10 = gSP.lights.rgb[1][2];
++		const f32 ra0 = gSP.lights.rgb[2][0], ga0 = gSP.lights.rgb[2][1], ba0 = gSP.lights.rgb[2][2];
++		const f32 r01 = gSP.lights.rgb2[0][0], g01 = gSP.lights.rgb2[0][1], b01 = gSP.lights.rgb2[0][2];
++		const f32 r11 = gSP.lights.rgb2[1][0], g11 = gSP.lights.rgb2[1][1], b11 = gSP.lights.rgb2[1][2];
++		const f32 ra1 = gSP.lights.rgb2[2][0], ga1 = gSP.lights.rgb2[2][1], ba1 = gSP.lights.rgb2[2][2];
++		for (; vi < end; ++vi, ++orgVtx) {
++			SPVertex &vtx = spVtx[vi];
++			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
++			vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
++			vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
++			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
++			vtx.modify = 0;
++			const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
++			const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
++			const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
++			const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
++			vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++			u8 clip = 0;
++			const f32 scaledX = x * scale;
++			if (scaledX > +w) clip |= CLIP_POSX;
++			if (scaledX < -w) clip |= CLIP_NEGX;
++			if (y > +w) clip |= CLIP_POSY;
++			if (y < -w) clip |= CLIP_NEGY;
++			if (w < 0.01f) clip |= CLIP_W;
++			vtx.clip = clip;
++			vtx.HWLight = 0;
++			const f32 nx = static_cast<f32>(orgVtx->normal.x);
++			const f32 ny = static_cast<f32>(orgVtx->normal.y);
++			const f32 nz = static_cast<f32>(orgVtx->normal.z);
++			const f32 i0 = nx * d0x + ny * d0y + nz * d0z;
++			const f32 i1 = nx * d1x + ny * d1y + nz * d1z;
++			f32 cr, cg, cb;
++			if ((vi & 1) == 0) {
++				cr = ra0; cg = ga0; cb = ba0;
++				if (i0 > 0.0f) { cr += r00 * i0; cg += g00 * i0; cb += b00 * i0; }
++				if (i1 > 0.0f) { cr += r10 * i1; cg += g10 * i1; cb += b10 * i1; }
++			} else {
++				cr = ra1; cg = ga1; cb = ba1;
++				if (i0 > 0.0f) { cr += r01 * i0; cg += g01 * i0; cb += b01 * i0; }
++				if (i1 > 0.0f) { cr += r11 * i1; cg += g11 * i1; cb += b11 * i1; }
 +			}
 +			vtx.r = min(1.0f, cr);
 +			vtx.g = min(1.0f, cg);
@@ -3985,7 +4246,7 @@ index d6662d9..64b093a 100644
  	DebugMsg(DEBUG_NORMAL, "gSPVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1002,6 +1267,12 @@ void gSPVertex(u32 a, u32 n, u32 v0)
+@@ -1002,6 +1322,12 @@ void gSPVertex(u32 a, u32 n, u32 v0)
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -3998,7 +4259,7 @@ index d6662d9..64b093a 100644
  	u32 i = gSPLoadVertexData<VEC_OPT>(vertex, spVtx, v0, v0, n);
  	if (i < n + v0)
  		gSPLoadVertexData<1>(vertex + (i - v0), spVtx, v0, i, n);
-@@ -1011,6 +1282,7 @@ template <u32 VNUM>
+@@ -1011,6 +1337,7 @@ template <u32 VNUM>
  u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  {
  	const u32 end = n - (n%VNUM) + v0;
@@ -4006,7 +4267,7 @@ index d6662d9..64b093a 100644
  	for (; vi < end; vi += VNUM) {
  		for(u32 j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[vi+j];
-@@ -1025,7 +1297,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1025,7 +1352,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  				vtx.nx = _FIXED2FLOATCOLOR((s8)color[3], 7);
  				vtx.ny = _FIXED2FLOATCOLOR((s8)color[2], 7);
  				vtx.nz = _FIXED2FLOATCOLOR((s8)color[1], 7);
@@ -4015,7 +4276,7 @@ index d6662d9..64b093a 100644
  					vtx.r = (s8)color[3];
  					vtx.g = (s8)color[2];
  					vtx.b = (s8)color[1];
-@@ -1046,6 +1318,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1046,6 +1373,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  
  void gSPCIVertex( u32 a, u32 n, u32 v0 )
  {
@@ -4023,7 +4284,7 @@ index d6662d9..64b093a 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCIVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1101,6 +1374,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
+@@ -1101,6 +1429,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  
  void gSPDMAVertex( u32 a, u32 n, u32 v0 )
  {
@@ -4031,7 +4292,7 @@ index d6662d9..64b093a 100644
  	DebugMsg(DEBUG_NORMAL, "gSPDMAVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1150,8 +1424,290 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1150,8 +1479,290 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  	return vi;
  }
  
@@ -4322,7 +4583,7 @@ index d6662d9..64b093a 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCBFDVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1176,6 +1732,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
+@@ -1176,6 +1787,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -4336,7 +4597,7 @@ index d6662d9..64b093a 100644
  	u32 i = gSPLoadCBFDVertexData<VEC_OPT>(vertex, spVtx, v0, v0, n);
  	if (i < n + v0)
  		gSPLoadCBFDVertexData<1>(vertex + (i - v0), spVtx, v0, i, n);
-@@ -1229,6 +1792,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
+@@ -1229,6 +1847,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
  
  void gSPF3DAMVertex(u32 a, u32 n, u32 v0)
  {
@@ -4344,7 +4605,7 @@ index d6662d9..64b093a 100644
  	DebugMsg(DEBUG_NORMAL, "gSPF3DAMVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1393,6 +1957,12 @@ void gSPDisplayList( u32 dl )
+@@ -1393,6 +2012,12 @@ void gSPDisplayList( u32 dl )
  	}
  }
  
@@ -4357,7 +4618,7 @@ index d6662d9..64b093a 100644
  void gSPBranchList( u32 dl )
  {
  	u32 address = RSP_SegmentToPhysical( dl );
-@@ -1406,6 +1976,11 @@ void gSPBranchList( u32 dl )
+@@ -1406,6 +2031,11 @@ void gSPBranchList( u32 dl )
  	DebugMsg(DEBUG_NORMAL, "gSPBranchList( 0x%08X ) nopush\n", dl );
  
  	if (address == (RSP.PC[RSP.PCi] - 8)) {
@@ -4369,7 +4630,7 @@ index d6662d9..64b093a 100644
  		RSP.infloop = true;
  		RSP.PC[RSP.PCi] -= 8;
  		RSP.halt = true;
-@@ -1690,8 +2265,18 @@ void gSPInsertMatrix( u32 where, u32 num )
+@@ -1690,8 +2320,18 @@ void gSPInsertMatrix( u32 where, u32 num )
  void gSPModifyVertex( u32 _vtx, u32 _where, u32 _val )
  {
  	GraphicsDrawer & drawer = dwnd().getDrawer();
@@ -4388,7 +4649,7 @@ index d6662d9..64b093a 100644
  	switch (_where) {
  		case G_MWO_POINT_RGBA:
  			vtx0.r = _FIXED2FLOATCOLOR(_SHIFTR( _val, 24, 8 ),8);
-@@ -2035,7 +2620,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
+@@ -2035,7 +2675,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
  			gDP.tiles[0].frameBufferAddress = pBuffer->m_startAddress;
  			gDP.tiles[0].textureMode = TEXTUREMODE_FRAMEBUFFER_BG;
  			gDP.tiles[0].loadType = LOADTYPE_TILE;
@@ -4397,7 +4658,7 @@ index d6662d9..64b093a 100644
  		}
  	}
  }
-@@ -2065,18 +2650,18 @@ void gSPSprite2DBase(u32 _base)
+@@ -2065,18 +2705,18 @@ void gSPSprite2DBase(u32 _base)
  	gSPTexture( 1.0f, 1.0f, 0, 0, TRUE );
  	gDP.otherMode.texturePersp = 1;
  

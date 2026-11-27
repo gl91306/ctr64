@@ -4066,6 +4066,15 @@ void ContextImplPica::noteDrawnRows(const GVtx *v, u32 n)
     c->trim_gen = ~0u;
     if (c->sh_gen == ~0u || !needs_shadow(*c))
         return; /* never sampled through a shadow */
+    bool anyShadow = false;
+    for (const Shadow &x : m_shadows) {
+        if (x.owner == id && x.src == c->data && x.gen == c->gen) {
+            anyShadow = true;
+            break;
+        }
+    }
+    if (!anyShadow)
+        return;
     /* rows unknown: this generation's shadows miss this draw entirely (a sample before the next
      * generation starts, as drawTriangles makes, must copy again) */
     auto stale = [&]() {
