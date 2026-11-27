@@ -791,7 +791,7 @@ index fe42b7f..3498378 100644
  	f32 getScaleY() const { return m_scaleY; }
  	f32 getAdjustScale() const { return m_adjustScale; }
 diff --git a/GLideN64/src/FrameBuffer.cpp b/GLideN64/src/FrameBuffer.cpp
-index 68cf2bf..b5e22d0 100644
+index 68cf2bf..d66d22d 100644
 --- a/GLideN64/src/FrameBuffer.cpp
 +++ b/GLideN64/src/FrameBuffer.cpp
 @@ -1,3 +1,4 @@
@@ -866,8 +866,13 @@ index 68cf2bf..b5e22d0 100644
  	m_cfb = _cfb;
  	m_cleared = false;
  	m_fingerprint = false;
-@@ -212,6 +245,11 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
+@@ -210,8 +243,16 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
+ 	m_clearParams.lrx = _lrx;
+ 	m_clearParams.uly = _uly;
  	m_clearParams.lry = _lry;
++#ifdef __3DS__
++	m_validityChecked = dwnd().getBuffersSwapCount();
++#endif
  }
  
 +#ifdef __3DS__
@@ -878,17 +883,25 @@ index 68cf2bf..b5e22d0 100644
  void FrameBuffer::copyRdram()
  {
  	const u32 stride = m_width << m_size >> 1;
-@@ -239,6 +277,9 @@ void FrameBuffer::copyRdram()
+@@ -239,10 +280,17 @@ void FrameBuffer::copyRdram()
  				pData[start++] = 0;
  		}
  		m_fingerprint = true;
 +#ifdef __3DS__
 +		ctr64_gfx_wrote(m_startAddress, m_startAddress + dataSize);
++		m_validityChecked = dwnd().getBuffersSwapCount();
 +#endif
  		return;
  	}
  	m_RdramCopy.resize(dataSize);
-@@ -251,6 +292,9 @@ void FrameBuffer::setDirty()
+ 	memcpy(m_RdramCopy.data(), RDRAM + m_startAddress, dataSize);
++#ifdef __3DS__
++	m_validityChecked = dwnd().getBuffersSwapCount();
++#endif
+ }
+ 
+ void FrameBuffer::setDirty()
+@@ -251,6 +299,9 @@ void FrameBuffer::setDirty()
  	m_RdramCopy.clear();
  }
  
@@ -898,7 +911,7 @@ index 68cf2bf..b5e22d0 100644
  bool FrameBuffer::isValid(bool _forceCheck) const
  {
  	if (!_forceCheck) {
-@@ -272,6 +316,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -272,6 +323,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 start = (m_startAddress >> 2) + static_cast<u32>(m_clearParams.uly) * ci_width_in_dwords;
  		const u32 * dst = pData + start;
  		u32 wrongPixels = 0;
@@ -953,7 +966,7 @@ index 68cf2bf..b5e22d0 100644
  		for (s32 y = m_clearParams.uly; y < lry; ++y) {
  			for (s32 x = m_clearParams.ulx; x < m_clearParams.lrx; ++x) {
  				if ((dst[x] & 0xFFFEFFFE) != testColor)
-@@ -280,6 +372,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -280,6 +379,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  			dst += ci_width_in_dwords;
  		}
  		return wrongPixels < (m_endAddress - m_startAddress) / 400; // threshold level 1% of dwords
@@ -961,7 +974,7 @@ index 68cf2bf..b5e22d0 100644
  	} else if (m_fingerprint) {
  			//check if our fingerprint is still there
  			u32 start = m_startAddress >> 2;
-@@ -293,11 +386,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -293,11 +393,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 size_dwords = size >> 2;
  		u32 start = m_startAddress >> 2;
  		u32 wrongPixels = 0;
@@ -1018,7 +1031,7 @@ index 68cf2bf..b5e22d0 100644
  	}
  	return true; // No data to decide
  }
-@@ -471,6 +609,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
+@@ -471,6 +616,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
  	const bool getDepthTexture = m_isDepthBuffer &&
  								 gDP.colorImage.address == gDP.depthImageAddress &&
  								 m_pDepthBuffer != nullptr &&
@@ -1031,7 +1044,7 @@ index 68cf2bf..b5e22d0 100644
  								 (config.generalEmulation.hacks & hack_ZeldaMM) == 0;
  	CachedTexture *pTexture = getDepthTexture ? m_pDepthBuffer->m_pDepthBufferTexture : m_pTexture;
  
-@@ -769,8 +913,13 @@ void FrameBufferList::_createScreenSizeBuffer()
+@@ -769,8 +920,13 @@ void FrameBufferList::_createScreenSizeBuffer()
  	buffer.init(VI.width * 2, G_IM_FMT_RGBA, G_IM_SIZ_16b, static_cast<u16>(VI.width), false);
  }
  
@@ -1045,7 +1058,7 @@ index 68cf2bf..b5e22d0 100644
  	if (_width > 640)
  		return;
  
-@@ -812,12 +961,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -812,12 +968,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		removeIntersections();
  	}
  
@@ -1075,7 +1088,7 @@ index 68cf2bf..b5e22d0 100644
  
  	auto isSubBuffer = [_address, _width, _size, &wnd](const FrameBuffer * _pBuffer) -> bool
  	{
-@@ -866,9 +1032,37 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -866,9 +1039,37 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  				removeBuffer(m_pCurrent->m_startAddress);
  				m_pCurrent = nullptr;
  			}
@@ -1113,7 +1126,7 @@ index 68cf2bf..b5e22d0 100644
  			removeBuffer(m_pCurrent->m_startAddress);
  			m_pCurrent = nullptr;
  		} else {
-@@ -897,6 +1091,13 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -897,6 +1098,13 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		FrameBuffer & buffer = m_list.front();
  		buffer.init(_address, _format, _size, _width, _cfb);
  		m_pCurrent = &buffer;
@@ -1127,7 +1140,7 @@ index 68cf2bf..b5e22d0 100644
  		RDRAMtoColorBuffer::get().copyFromRDRAM(m_pCurrent);
  		if (_cfb)
  			m_pCurrent->copyRdram();
-@@ -1330,13 +1531,27 @@ void FrameBufferList::OverscanBuffer::init()
+@@ -1330,13 +1538,27 @@ void FrameBufferList::OverscanBuffer::init()
  	if (m_enabled)
  		m_FBO = gfxContext.createFramebuffer();
  
@@ -1159,7 +1172,7 @@ index 68cf2bf..b5e22d0 100644
  }
  
  void FrameBufferList::OverscanBuffer::destroy()
-@@ -1464,6 +1679,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
+@@ -1464,6 +1686,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
  
  void FrameBufferList::renderBuffer()
  {
@@ -1167,7 +1180,7 @@ index 68cf2bf..b5e22d0 100644
  	if (g_debugger.isDebugMode()) {
  		g_debugger.draw();
  		return;
-@@ -1711,12 +1927,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
+@@ -1711,12 +1934,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
  	dst += static_cast<u32>(uly) * ci_width_in_dwords;
  	if (!isMemoryWritable(dst, lowerBound - gDP.colorImage.address))
  		return;

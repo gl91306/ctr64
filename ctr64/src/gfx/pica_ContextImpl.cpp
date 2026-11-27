@@ -1342,7 +1342,7 @@ private:
         float vpzA, vpzB;
     };
     RectBatchKey m_rbKey{};
-    std::vector<GVtx> m_rbVerts;
+    GVtx m_rbVerts[256 * 4];
     u32 m_rbCount = 0;
     u32 m_shadowUse = 0;                              /* shadowOf LRU clock */
     const void *m_shadowBound[2] = {nullptr, nullptr}; /* shadow each unit samples in this draw */
@@ -4503,12 +4503,9 @@ void ContextImplPica::flushRectBatch()
     m_rbCount = 0;
     pica_reserve(4096, nv * sizeof(GVtx) + 256);
     GVtx *v = static_cast<GVtx *>(pica_frame_alloc(nv * sizeof(GVtx), 16));
-    if (!v) {
-        m_rbVerts.clear();
+    if (!v)
         return;
-    }
-    memcpy(v, m_rbVerts.data(), nv * sizeof(GVtx));
-    m_rbVerts.clear();
+    memcpy(v, m_rbVerts, nv * sizeof(GVtx));
     noteCoverage(v, nv);
     noteDrawnRows(v, nv);
     turnVertices(v, nv);
@@ -5149,7 +5146,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
         if (match) {
             const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
             const u8 rc[4] = {to_u8(gDP.rectColor.r), to_u8(gDP.rectColor.g), to_u8(gDP.rectColor.b), to_u8(gDP.rectColor.a)};
-            GVtx q[4];
+            GVtx *q = m_rbVerts + m_rbCount * 4;
             for (u32 i = 0; i < 4; i++) {
                 const RectVertex &s = p.vertices[i];
                 GVtx &o = q[i];
@@ -5163,7 +5160,6 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.s1 = (s.s1 + 0.0001f) * m_rbKey.ss1; o.t1 = (s.t1 + 0.0001f) * m_rbKey.st1;
             }
             clipRect(q, 4);
-            m_rbVerts.insert(m_rbVerts.end(), q, q + 4);
             m_rbCount++;
             ctr64_gfx_stats[ST_RECT]++;
             return;
@@ -5320,7 +5316,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             m_rbKey.vpzSet = vpz.set;
             m_rbKey.vpzA = vpz.a;
             m_rbKey.vpzB = vpz.b;
-            GVtx q[4];
+            GVtx *q = m_rbVerts;
             for (u32 i = 0; i < 4; i++) {
                 const RectVertex &s = p.vertices[i];
                 GVtx &o = q[i];
@@ -5334,8 +5330,6 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.s1 = (s.s1 + 0.0001f) * ss1; o.t1 = (s.t1 + 0.0001f) * st1;
             }
             clipRect(q, 4);
-            m_rbVerts.clear();
-            m_rbVerts.insert(m_rbVerts.end(), q, q + 4);
             m_rbCount = 1;
             return;
         }
