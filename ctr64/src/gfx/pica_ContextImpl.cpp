@@ -1221,7 +1221,7 @@ private:
         /* direct-mapped cache of map node pointers (nodes do not move; m_tex.erase/clear call forgetTexHits) */
         if (!id)
             return nullptr;
-        TexHit &h = m_texHit[id & 63u];
+        TexHit &h = m_texHit[id & 255u];
         if (h.id == id)
             return h.t;
         auto it = m_tex.find(id);
@@ -1232,9 +1232,9 @@ private:
         return h.t;
     }
     struct TexHit { u32 id; Tex *t; };
-    TexHit m_texHit[64] = {};
+    TexHit m_texHit[256] = {};
     void forgetTexHits() { memset(m_texHit, 0, sizeof(m_texHit)); }
-    Fbo &drawFbo() { return m_drawFbo == 0 ? m_window : m_fbo[m_drawFbo]; }
+    Fbo &drawFbo() { return *m_drawFboPtr; }
     /* The window is stored the way round the LCD is (240x400, turned by 90 degrees), so the display
      * transfer reads it as it is: no draw of it into a screen target first. Draws into it are
      * turned: clip space (x, y) -> (y, -x), viewport and scissor with them. nowinrot.txt: off. */
@@ -1387,6 +1387,7 @@ private:
     u32 m_nextTex = 1, m_nextFbo = 1;
     Fbo m_window;
     u32 m_drawFbo = 0, m_readFbo = 0;
+    Fbo *m_drawFboPtr = &m_window;
     u32 m_unit[2] = {0, 0};
     struct Pending {
         void *ptr;
@@ -1682,6 +1683,8 @@ void ContextImplPica::destroy()
     m_tex.clear();
     forgetTexHits();
     m_fbo.clear();
+    m_drawFbo = 0;
+    m_drawFboPtr = &m_window;
     if (m_half)
         linearFree(m_half);
     m_half = nullptr;
@@ -2714,8 +2717,10 @@ void ContextImplPica::deleteFramebuffer(ObjectHandle name)
     CRUMB("gfx: deleteFramebuffer");
     u32 id = u32(name);
     m_fbo.erase(id);
-    if (m_drawFbo == id)
+    if (m_drawFbo == id) {
         m_drawFbo = 0;
+        m_drawFboPtr = &m_window;
+    }
     if (m_readFbo == id)
         m_readFbo = 0;
 }
@@ -2724,14 +2729,21 @@ void ContextImplPica::bindFramebuffer(BufferTargetParam target, ObjectHandle nam
 {
     CRUMB("gfx: bindFramebuffer");
     u32 id = u32(name);
-    if (id != 0 && m_fbo.find(id) == m_fbo.end())
-        id = 0;
+    Fbo *fPtr = &m_window;
+    if (id != 0) {
+        auto it = m_fbo.find(id);
+        if (it == m_fbo.end())
+            id = 0;
+        else
+            fPtr = &it->second;
+    }
     u32 t = u32(target);
     ctr64_gfx_stats[ST_FBO]++;
     if (t == BT_FRAMEBUFFER || t == BT_DRAW) {
         if (m_rbCount && m_drawFbo != id)
             flushRectBatch();
         m_drawFbo = id;
+        m_drawFboPtr = fPtr;
     }
     if (t == BT_FRAMEBUFFER || t == BT_READ)
         m_readFbo = id;
@@ -4654,9 +4666,15 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     const bool persp = (RSP.LLE || GBI.isTexturePersp()) ? gDP.otherMode.texturePersp != 0 : true;
     const float tscale_s = gSP.texture.scales, tscale_t = gSP.texture.scalet;
     const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
+    const float offW = offset * invHalfDim - 1.0f;
 
     const ViewportZ vpz;
     bool wPos = true; /* every converted vertex in front of the eye (projective draws) */
+    const bool checkGuard = (mode == DM_TRIANGLES && !g_noguard);
+    bool guardAny = false, farAny = false;
+    float guardPl[GB_PLANES][3];
+    if (checkGuard)
+        guard_planes(m_vp, guardPl);
     Ctr64ProfScope vtx_scope(33);
     const u32 loopCount = compact ? compactCount : p.verticesCount;
     for (u32 c = 0; c < loopCount; c++) {
@@ -4684,10 +4702,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         }
         if (mod & MODIFY_Z)
             z *= w;
-        x += offset * w;
-        y += offset * w;
-        o.x = x * invHalfDim - w;
-        o.y = y * invHalfDim - w;
+        o.x = x * invHalfDim + w * offW;
+        o.y = y * invHalfDim + w * offW;
         float zp = vpz.set ? -(z * vpz.a + w * vpz.b) : -0.5f * (z + w);
         if (clampZ) {
             if (zp > 0.0f) zp = 0.0f;
@@ -4697,6 +4713,10 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         o.w = w;
         if (!(w > 1e-4f)) /* 1/w in the shader: no infinities (float24) */
             wPos = false;
+        if (checkGuard) {
+            guardAny |= guard_out(guardPl, o);
+            farAny |= (w > GB_WFAR);
+        }
 
         const float *col = p.flatColors ? &s.flat_r : &s.r;
         o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
@@ -4725,27 +4745,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
 
     vtx_scope.end();
-    bool guardAny = false;
-    float guardPl[GB_PLANES][3];
-    if (mode == DM_TRIANGLES && !g_noguard) {
-        guard_planes(m_vp, guardPl);
-        if (compact) {
-            for (u32 i = 0; i < compactCount && !guardAny; i++)
-                guardAny = guard_out(guardPl, v[i]);
-        } else {
-            for (u32 i = 0; i < p.verticesCount && !guardAny; i++)
-                if (!expand || m_idxUsed[i] == m_idxGen)
-                    guardAny = guard_out(guardPl, v[i]);
-        }
-        if (guardAny) {
-            const u32 nv = compact ? compactCount : p.verticesCount;
-            for (u32 i = 0; i < nv; i++)
-                if ((!expand || m_idxUsed[i] == m_idxGen) && v[i].w > GB_WFAR) {
-                    ctr64_gfx_far_draws++;
-                    break;
-                }
-        }
-    }
+    if (guardAny && farAny)
+        ctr64_gfx_far_draws++;
     u32 count = compact ? compactCount : p.verticesCount;
     const void *elements = compact ? compactIdx : p.elements;
     u32 elementsCount = p.elementsCount;
