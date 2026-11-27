@@ -4891,7 +4891,7 @@ const float k_shade_min_px = 16.0f;
 /* at most this many triangles a frame come out of the subdivision; past it draws go as they are */
 const u32 k_shade_frame_budget = 6000;
 
-struct ShadeView { float hw, hh; }; /* half the viewport in pixels */
+struct ShadeView { float min_x, min_y; }; /* k_shade_min_px / (0.5 * viewport) */
 
 inline GVtx screen_midpoint(const GVtx &a, const GVtx &b, bool fog_alpha)
 {
@@ -4915,6 +4915,17 @@ inline GVtx screen_midpoint(const GVtx &a, const GVtx &b, bool fog_alpha)
  * (alpha ignored when it carries the fog factor, which GL interpolates perspective-correctly too). */
 inline bool shade_needs_split(const GVtx &a, const GVtx &b, const GVtx &c, bool fog_alpha, const ShadeView &sv)
 {
+    u32 ca, cb, cc;
+    memcpy(&ca, a.c, 4);
+    memcpy(&cb, b.c, 4);
+    memcpy(&cc, c.c, 4);
+    if (fog_alpha) {
+        ca &= 0x00FFFFFFu;
+        cb &= 0x00FFFFFFu;
+        cc &= 0x00FFFFFFu;
+    }
+    if (ca == cb && cb == cc)
+        return false;
     int dc = 0;
     for (int k = 0, n = fog_alpha ? 3 : 4; k < n; k++) {
         const int mn = std::min(a.c[k], std::min(b.c[k], c.c[k])), mx = std::max(a.c[k], std::max(b.c[k], c.c[k]));
@@ -4927,14 +4938,16 @@ inline bool shade_needs_split(const GVtx &a, const GVtx &b, const GVtx &c, bool 
         return false;
     if (dc * (hi - lo) <= 2.0f * k_shade_max_error * (hi + lo))
         return false;
-    const float rwa = 1.0f / a.w, rwb = 1.0f / b.w, rwc = 1.0f / c.w;
-    const float xa = a.x * rwa * sv.hw, xb = b.x * rwb * sv.hw, xc = c.x * rwc * sv.hw;
-    const float ex = std::max(xa, std::max(xb, xc)) - std::min(xa, std::min(xb, xc));
-    if (ex > k_shade_min_px)
+    /* Division-free screen-extent test: max(|xi/wi - xj/wj|) > min_x <=> any edge has
+     * |xi*wj - xj*wi| > min_x * wi * wj (all w > 0). */
+    const float wab = a.w * b.w, wbc = b.w * c.w, wca = c.w * a.w;
+    if (fabsf(a.x * b.w - b.x * a.w) > sv.min_x * wab ||
+        fabsf(b.x * c.w - c.x * b.w) > sv.min_x * wbc ||
+        fabsf(c.x * a.w - a.x * c.w) > sv.min_x * wca)
         return true;
-    const float ya = a.y * rwa * sv.hh, yb = b.y * rwb * sv.hh, yc = c.y * rwc * sv.hh;
-    const float ey = std::max(ya, std::max(yb, yc)) - std::min(ya, std::min(yb, yc));
-    return ey > k_shade_min_px;
+    return fabsf(a.y * b.w - b.y * a.w) > sv.min_y * wab ||
+           fabsf(b.y * c.w - c.y * b.w) > sv.min_y * wbc ||
+           fabsf(c.y * a.w - a.y * c.w) > sv.min_y * wca;
 }
 
 /* Splits a triangle at its screen-space edge midpoints (recursively, while shade_needs_split):
@@ -4944,13 +4957,13 @@ inline bool shade_needs_split(const GVtx &a, const GVtx &b, const GVtx &c, bool 
 void subdivide_for_shade_idx(u32 ia, u32 ib, u32 ic, int depth, bool fog_alpha, const ShadeView &sv,
                              std::vector<GVtx> &ov, std::vector<u16> &oi)
 {
-    const GVtx a = ov[ia], b = ov[ib], c = ov[ic]; /* copies: ov grows below */
-    if (depth == 0 || !shade_needs_split(a, b, c, fog_alpha, sv)) {
+    if (depth == 0 || !shade_needs_split(ov[ia], ov[ib], ov[ic], fog_alpha, sv)) {
         oi.push_back(u16(ia));
         oi.push_back(u16(ib));
         oi.push_back(u16(ic));
         return;
     }
+    const GVtx a = ov[ia], b = ov[ib], c = ov[ic]; /* copies: ov grows below */
     const u32 iab = (u32)ov.size();
     ov.push_back(screen_midpoint(a, b, fog_alpha));
     ov.push_back(screen_midpoint(b, c, fog_alpha));
@@ -4977,7 +4990,10 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
     }
     if (m_shadeTris >= k_shade_frame_budget)
         return v;
-    const ShadeView sv{0.5f * m_vp[2], 0.5f * m_vp[3]};
+    const float hw = 0.5f * m_vp[2], hh = 0.5f * m_vp[3];
+    if (hw <= 0.0f || hh <= 0.0f)
+        return v;
+    const ShadeView sv{k_shade_min_px / hw, k_shade_min_px / hh};
     /* the triangles: v[0..n) in threes, or v[in[0..nin)] */
     const u32 nv3 = in ? nin : n;
     auto at = [&](u32 k) -> const GVtx & { return in ? v[in[k]] : v[k]; };
@@ -4990,14 +5006,23 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
     std::vector<u16> &oi = m_shadeIdx;
     ov.clear();
     oi.clear();
-    for (u32 i = 0; i + 2 < nv3; i += 3) {
-        const u32 base = (u32)ov.size();
-        ov.push_back(at(i));
-        ov.push_back(at(i + 1));
-        ov.push_back(at(i + 2));
-        subdivide_for_shade_idx(base, base + 1, base + 2, k_shade_max_depth, fog_alpha, sv, ov, oi);
-        if (ov.size() > 0xFFFF)
-            break;
+    if (in) {
+        ov.assign(v, v + n);
+        for (u32 i = 0; i + 2 < nv3; i += 3) {
+            subdivide_for_shade_idx(in[i], in[i + 1], in[i + 2], k_shade_max_depth, fog_alpha, sv, ov, oi);
+            if (ov.size() > 0xFFFF)
+                break;
+        }
+    } else {
+        for (u32 i = 0; i + 2 < nv3; i += 3) {
+            const u32 base = (u32)ov.size();
+            ov.push_back(v[i]);
+            ov.push_back(v[i + 1]);
+            ov.push_back(v[i + 2]);
+            subdivide_for_shade_idx(base, base + 1, base + 2, k_shade_max_depth, fog_alpha, sv, ov, oi);
+            if (ov.size() > 0xFFFF)
+                break;
+        }
     }
     /* far more than any real draw (as a flat list): drawn as it is (a restarted pool could not
      * hold it, and v would then point into reused memory) */

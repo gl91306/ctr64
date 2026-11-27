@@ -2123,7 +2123,7 @@ index 992548c..00cca35 100644
  
  typedef struct
 diff --git a/GLideN64/src/RSP.cpp b/GLideN64/src/RSP.cpp
-index a6b6078..b007889 100644
+index a6b6078..aea3899 100644
 --- a/GLideN64/src/RSP.cpp
 +++ b/GLideN64/src/RSP.cpp
 @@ -5,6 +5,7 @@
@@ -2134,7 +2134,7 @@ index a6b6078..b007889 100644
  #include "uCodes/Turbo3D.h"
  #include "uCodes/T3DUX.h"
  #include "VI.h"
-@@ -23,13 +24,145 @@ using namespace std;
+@@ -23,13 +24,206 @@ using namespace std;
  #define SP_STATUS_HALT 0x0001
  #define SP_STATUS_BROKE 0x0002
  #define SP_STATUS_TASKDONE 0x0200
@@ -2170,11 +2170,15 @@ index a6b6078..b007889 100644
 +void RDP_SetCombine(u32 w0, u32 w1);
 +void RDP_SetScissor(u32 w0, u32 w1);
 +void RDP_SetTImg(u32 w0, u32 w1);
++void RDP_SetTile(u32 w0, u32 w1);
 +void RDP_NoOp(u32 w0, u32 w1);
 +void F3D_SetGeometryMode(u32 w0, u32 w1);
 +void F3D_ClearGeometryMode(u32 w0, u32 w1);
 +void F3D_MoveWord(u32 w0, u32 w1);
++void F3DEX_ModifyVtx(u32 w0, u32 w1);
 +void F3DEX2_GeometryMode(u32 w0, u32 w1);
++void F3DEX2_MoveWord(u32 w0, u32 w1);
++void F3DEX2_MoveMem(u32 w0, u32 w1);
 +int ctr64_keep_batch = 1; /* dev switch nokeepbatch.txt (pica_ContextImpl.cpp) */
 +
 +/* A command that sets render state between stashed triangles ends their batch. Many set what is
@@ -2191,6 +2195,11 @@ index a6b6078..b007889 100644
 +	u32 *changed;
 +	if (f == RDP_NoOp)
 +		return true;
++	if (f == F3DEX_ModifyVtx) {
++		/* only modifies a vertex in the RSP vertex buffer; stashed triangles hold their own copies */
++		f(w0, w1);
++		return true;
++	}
 +	if (f == F3D_MoveWord) {
 +		const u32 idx = _SHIFTR(w0, 0, 8);
 +		if (idx == G_MW_SEGMENT || idx == G_MW_NUMLIGHT || idx == G_MW_MATRIX || idx == G_MW_LIGHTCOL) {
@@ -2198,6 +2207,58 @@ index a6b6078..b007889 100644
 +			return true;
 +		}
 +		return false;
++	}
++	if (f == F3DEX2_MoveWord) {
++		const u32 idx = _SHIFTR(w0, 16, 8);
++		if (idx == G_MW_FORCEMTX || idx == G_MW_MATRIX || idx == G_MW_NUMLIGHT || idx == G_MW_CLIP ||
++			idx == G_MW_SEGMENT || idx == G_MW_LIGHTCOL || idx == G_MW_PERSPNORM) {
++			f(w0, w1);
++			return true;
++		}
++		if (idx == G_MW_FOG) {
++			const auto prevFog = gSP.fog;
++			const u32 ch = gSP.changed;
++			f(w0, w1);
++			const bool same = memcmp(&prevFog, &gSP.fog, sizeof(prevFog)) == 0;
++			if (!same)
++				gSP.fog = prevFog;
++			gSP.changed = ch;
++			return same;
++		}
++		return false;
++	}
++	if (f == F3DEX2_MoveMem) {
++		const u32 idx = _SHIFTR(w0, 0, 8);
++		if (idx == G_MV_MATRIX) {
++			f(w0, w1);
++			return true;
++		}
++		if (idx == F3DEX2_MV_VIEWPORT) {
++			const auto prevVp = gSP.viewport;
++			const u32 ch = gSP.changed;
++			f(w0, w1);
++			const bool same = memcmp(&prevVp, &gSP.viewport, sizeof(prevVp)) == 0;
++			if (!same)
++				gSP.viewport = prevVp;
++			gSP.changed = ch;
++			return same;
++		}
++		return false;
++	}
++	if (f == RDP_SetTile) {
++		const u32 tile = _SHIFTR(w1, 24, 3);
++		if (&gDP.tiles[tile] != gSP.textureTile[0] && &gDP.tiles[tile] != gSP.textureTile[1]) {
++			f(w0, w1);
++			return true;
++		}
++		const gDPTile prevTile = gDP.tiles[tile];
++		const u32 ch = gDP.changed;
++		f(w0, w1);
++		const bool same = memcmp(&prevTile, &gDP.tiles[tile], sizeof(prevTile)) == 0;
++		if (!same)
++			gDP.tiles[tile] = prevTile;
++		gDP.changed = ch;
++		return same;
 +	}
 +	if (f == RDP_SetTImg && gSP.DMAOffsets.tex_offset == 0) {
 +		/* drawTriangles() never reads gDP.textureImage (only later loads/rects do, which end batches) */
@@ -2280,7 +2341,7 @@ index a6b6078..b007889 100644
  		if ((RSP.PC[RSP.PCi] + 8) > RDRAMSize) {
  #ifdef DEBUG_DUMP
  			if ((config.debug.dumpMode & DEBUG_DETAIL) != 0)
-@@ -42,8 +175,8 @@ void _ProcessDList()
+@@ -42,8 +236,8 @@ void _ProcessDList()
  			break;
  		}
  
@@ -2291,7 +2352,7 @@ index a6b6078..b007889 100644
  		RSP.cmd = _SHIFTR(RSP.w0, 24, 8);
  
  #ifdef DEBUG_DUMP
-@@ -54,11 +187,46 @@ void _ProcessDList()
+@@ -54,11 +248,46 @@ void _ProcessDList()
  		u32 pci = RSP.PCi;
  		if (RSP.count == 1)
  			--pci;
@@ -2339,7 +2400,7 @@ index a6b6078..b007889 100644
  }
  
  static
-@@ -88,6 +256,9 @@ void _ProcessDListFactor5()
+@@ -88,6 +317,9 @@ void _ProcessDListFactor5()
  #endif
  
  		RSP.nextCmd = _SHIFTR(*(u32*)&RDRAM[RSP.PC[RSP.PCi] + 8], 24, 8);
@@ -2349,7 +2410,7 @@ index a6b6078..b007889 100644
  
  		GBI.cmd[RSP.cmd](RSP.w0, RSP.w1);
  		RSP.PC[RSP.PCi] += 8;
-@@ -164,6 +335,10 @@ void RSP_ProcessDList()
+@@ -164,6 +396,10 @@ void RSP_ProcessDList()
  			RSP.PC[1] = *(u32*)&DMEM[0xff8];
  			*REG.SP_STATUS &= ~0x300;  // clear sig1 | sig2
  			*REG.SP_STATUS |= 0x800;   // set sig4
@@ -2360,7 +2421,7 @@ index a6b6078..b007889 100644
  		}
  	}
  
-@@ -184,6 +359,19 @@ void RSP_ProcessDList()
+@@ -184,6 +420,19 @@ void RSP_ProcessDList()
  	}
  
  	if (RSP.infloop && REG.SP_STATUS) {
@@ -2380,7 +2441,7 @@ index a6b6078..b007889 100644
  		*REG.SP_STATUS &= ~(SP_STATUS_TASKDONE | SP_STATUS_HALT | SP_STATUS_BROKE);
  		return;
  	}
-@@ -287,6 +475,21 @@ void RSP_Init()
+@@ -287,6 +536,21 @@ void RSP_Init()
  		TFH.shutdown();
  
  	strncpy(RSP.romname, romname, 21);
