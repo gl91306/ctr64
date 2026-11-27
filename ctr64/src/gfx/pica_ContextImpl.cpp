@@ -1337,7 +1337,7 @@ private:
         s32 sc[4], vp[4];
         f32 colors[16]; /* prim, env, fog, blendColor */
         bool enBlend, enDepth, depthWrite, enScissor, enPolyOffset, usesTex0, usesTex1;
-        float ss0, st0, ss1, st1, offset;
+        float ss0, st0, ss1, st1, bs0, bt0, bs1, bt1, offset;
         bool vpzSet;
         float vpzA, vpzB;
     };
@@ -5169,8 +5169,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.z = m_rbKey.vpzSet ? -(s.z * m_rbKey.vpzA + w * m_rbKey.vpzB) : -0.5f * (s.z + w);
                 o.w = w;
                 memcpy(o.c, rc, 4);
-                o.s0 = (s.s0 + 0.0001f) * m_rbKey.ss0; o.t0 = (s.t0 + 0.0001f) * m_rbKey.st0;
-                o.s1 = (s.s1 + 0.0001f) * m_rbKey.ss1; o.t1 = (s.t1 + 0.0001f) * m_rbKey.st1;
+                o.s0 = s.s0 * m_rbKey.ss0 + m_rbKey.bs0; o.t0 = s.t0 * m_rbKey.st0 + m_rbKey.bt0;
+                o.s1 = s.s1 * m_rbKey.ss1 + m_rbKey.bs1; o.t1 = s.t1 * m_rbKey.st1 + m_rbKey.bt1;
             }
             clipRect(q, 4);
             m_rbCount++;
@@ -5249,10 +5249,12 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
 
     /* Texture coordinates are normalized to the logical texture size; scale them into storage. */
     float ss0 = 1.0f, st0 = 1.0f, ss1 = 1.0f, st1 = 1.0f;
+    float bs0 = 0.0001f, bt0 = 0.0001f, bs1 = 0.0001f, bt1 = 0.0001f;
     const bool usesTex0 = special || !m_program ||
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[0];
     const bool usesTex1 = !special && m_program &&
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1];
+    const bool nearestRect = !special && (gDP.otherMode.textureFilter == G_TF_POINT || gDP.otherMode.cycleType == G_CYC_COPY);
     /* N64 texture rectangles: coordinates come normalised by GLideN64's cache scale, which is
      * 1/pow2(width) with a wrap mask (MK64's title: 320-texel strips, mask 512), so texel u is at
      * u * scale; normalise by the storage size as for triangles (texture_xforms) */
@@ -5264,19 +5266,35 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             Tex *t = tex(m_unit[u]);
             if (!t || !t->tw)
                 continue;
+            const float sw = sample_w(*t), sh = sample_h(*t);
             const CachedTexture *ct = !special ? cache.current[u] : nullptr;
+            float ss, st;
             if (ct && ct->scaleS > 0.0f && ct->scaleT > 0.0f && t->w == ct->width) {
                 if (ct->frameBufferTexture != CachedTexture::fbNone) { /* see texture_xforms */
-                    (u ? ss1 : ss0) = float(ct->width) / sample_w(*t);
-                    (u ? st1 : st0) = float(ct->height) / sample_h(*t);
+                    ss = float(ct->width) / sw;
+                    st = float(ct->height) / sh;
                 } else {
-                    (u ? ss1 : ss0) = 1.0f / (ct->scaleS * sample_w(*t));
-                    (u ? st1 : st0) = 1.0f / (ct->scaleT * sample_h(*t));
+                    ss = 1.0f / (ct->scaleS * sw);
+                    st = 1.0f / (ct->scaleT * sh);
                 }
             } else {
-                (u ? ss1 : ss0) = (float)t->w / sample_w(*t);
-                (u ? st1 : st0) = (float)t->h / sample_h(*t);
+                ss = (float)t->w / sw;
+                st = (float)t->h / sh;
             }
+            /* +0.0001 (ShaderFragmentCorrectTexCoords) is only 0.077 texels on a 768-wide nearest
+             * rect, letting PICA200's 24-bit vertex shader / interpolator slip onto the previous
+             * texel on 2:1 integer boundaries (Mario Tennis intro black lines); 0.25 texels keeps
+             * both 1:1 (k+0.75) and 2:1 (2k+1.25) nearest rects safely inside the target texel. */
+            float bs = 0.0001f * ss;
+            float bt = 0.0001f * st;
+            if (nearestRect) {
+                const float ns = 0.25f / sw;
+                const float nt = 0.25f / sh;
+                if (ns > bs) bs = ns;
+                if (nt > bt) bt = nt;
+            }
+            (u ? ss1 : ss0) = ss; (u ? st1 : st0) = st;
+            (u ? bs1 : bs0) = bs; (u ? bt1 : bt0) = bt;
         }
     }
 
@@ -5325,6 +5343,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             m_rbKey.usesTex1 = usesTex1;
             m_rbKey.ss0 = ss0; m_rbKey.st0 = st0;
             m_rbKey.ss1 = ss1; m_rbKey.st1 = st1;
+            m_rbKey.bs0 = bs0; m_rbKey.bt0 = bt0;
+            m_rbKey.bs1 = bs1; m_rbKey.bt1 = bt1;
             m_rbKey.offset = offset;
             m_rbKey.vpzSet = vpz.set;
             m_rbKey.vpzA = vpz.a;
@@ -5339,8 +5359,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.z = vpz.set ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w);
                 o.w = w;
                 memcpy(o.c, rc, 4);
-                o.s0 = (s.s0 + 0.0001f) * ss0; o.t0 = (s.t0 + 0.0001f) * st0;
-                o.s1 = (s.s1 + 0.0001f) * ss1; o.t1 = (s.t1 + 0.0001f) * st1;
+                o.s0 = s.s0 * ss0 + bs0; o.t0 = s.t0 * st0 + bt0;
+                o.s1 = s.s1 * ss1 + bs1; o.t1 = s.t1 * st1 + bt1;
             }
             clipRect(q, 4);
             m_rbCount = 1;
@@ -5367,9 +5387,9 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
         o.z = vpz.set && !special ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w);
         o.w = w;
         memcpy(o.c, special ? (const u8[4]){255, 255, 255, 255} : rc, 4);
-        /* + 0.0001: ShaderFragmentCorrectTexCoords */
-        o.s0 = (s.s0 + 0.0001f) * ss0; o.t0 = (s.t0 + 0.0001f) * st0;
-        o.s1 = (s.s1 + 0.0001f) * ss1; o.t1 = (s.t1 + 0.0001f) * st1;
+        /* + 0.0001 (or +0.25 texels for nearest rects): ShaderFragmentCorrectTexCoords */
+        o.s0 = s.s0 * ss0 + bs0; o.t0 = s.t0 * st0 + bt0;
+        o.s1 = s.s1 * ss1 + bs1; o.t1 = s.t1 * st1 + bt1;
     }
     clipRect(v, p.verticesCount);
 
