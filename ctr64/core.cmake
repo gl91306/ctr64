@@ -199,4 +199,21 @@ elseif(CTR64_PGO STREQUAL "use" AND EXISTS ${CMAKE_CURRENT_LIST_DIR}/pgo/new_dyn
 endif()
 set_source_files_properties(${CORE}/src/device/r4300/new_dynarec/new_dynarec.c PROPERTIES
   COMPILE_OPTIONS "${CTR64_ND_OPTS}")
+# Hot Core 0 (exceptions/TLB/memory/RCP) and Core 1 (audio HLE + resampler) C files at -O3.
+set_source_files_properties(
+  ${CORE}/src/device/r4300/cp0.c
+  ${CORE}/src/device/r4300/interrupt.c
+  ${CORE}/src/device/r4300/tlb.c
+  ${CORE}/src/device/r4300/r4300_core.c
+  ${CORE}/src/device/memory/memory.c
+  ${CORE}/src/device/rcp/mi/mi_controller.c
+  ${CORE}/src/device/rcp/rsp/rsp_core.c
+  ${CORE}/src/device/rcp/rdp/rdp_core.c
+  ${RSPHLE}/src/alist.c
+  ${RSPHLE}/src/alist_audio.c
+  ${RSPHLE}/src/alist_naudio.c
+  ${RSPHLE}/src/alist_nead.c
+  ${RSPHLE}/src/musyx.c
+  ${LRC}/audio/resampler/drivers/sinc_resampler.c
+  PROPERTIES COMPILE_OPTIONS "-O3")
 target_compile_options(ctr64_asm_defines PRIVATE -fno-short-enums)

@@ -1313,7 +1313,7 @@ private:
                  m_unit[1], t1 ? t1->w : 0, t1 ? t1->h : 0, t1 && t1->data ? "" : "(null)");
         return b;
     }
-    void texture_xforms(TexXform tx[2]);
+    void texture_xforms(TexXform tx[2], bool u0 = true, bool u1 = true);
     bool m_tileClamp[4] = {};
     float m_tileLo[4] = {}, m_tileHi[4] = {};
     struct TileRect {
@@ -4271,10 +4271,13 @@ void ContextImplPica::healSkipped(Tex &c)
     ctr64_frames_healed++;
 }
 
-void ContextImplPica::texture_xforms(TexXform tx[2])
+void ContextImplPica::texture_xforms(TexXform tx[2], bool u0, bool u1)
 {
     TextureCache &cache = textureCache();
+    const bool use[2] = {u0, u1};
     for (u32 t = 0; t < 2; t++) {
+        if (!use[t])
+            continue;
         TexXform &x = tx[t];
         const gDPTile *tile = gSP.textureTile[t];
         CachedTexture *ct = cache.current[t];
@@ -4315,9 +4318,8 @@ void ContextImplPica::texture_xforms(TexXform tx[2])
                     x.rt = 1.0f / (x.ct * sample_h(*p));
                 }
             }
+        x.bake();
     }
-    tx[0].bake();
-    tx[1].bake();
 }
 
 bool ContextImplPica::setupCombiner(bool rect)
@@ -4698,10 +4700,18 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     const bool usesTex1 = m_kind == Kind::Combiner && m_program &&
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1];
     if (usesTex0 || usesTex1)
-        texture_xforms(tx);
+        texture_xforms(tx, usesTex0, usesTex1);
     const bool persp = (RSP.LLE || GBI.isTexturePersp()) ? gDP.otherMode.texturePersp != 0 : true;
     const float tscale_s = gSP.texture.scales, tscale_t = gSP.texture.scalet;
+    const float stMul = persp ? 1.0f : 0.5f;
+    const float as0 = tx[0].as * tscale_s * stMul, bs0 = tx[0].bs;
+    const float at0 = tx[0].at * tscale_t * stMul, bt0 = tx[0].bt;
+    const float as1 = tx[1].as * tscale_s * stMul, bs1 = tx[1].bs;
+    const float at1 = tx[1].at * tscale_t * stMul, bt1 = tx[1].bt;
     const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
+    const float invHalfDimQ = 0.25f * invHalfDim;
+    const float vs0_4 = vs0 * 4.0f, vs1_4 = vs1 * 4.0f;
+    const float vt0_4 = vt0 * 4.0f, vt1_4 = vt1 * 4.0f;
     const float offW = offset * invHalfDim - 1.0f;
 
     const ViewportZ vpz;
@@ -4728,18 +4738,16 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         const u32 mod = s.modify;
 
         if (mod & MODIFY_XY) {
-            x *= w;
-            y *= w;
+            o.x = (x * w) * invHalfDim + w * offW;
+            o.y = (y * w) * invHalfDim + w * offW;
         } else {
-            x = x * vs0 + vt0 * w;
-            y = y * vs1 + vt1 * w;
-            x = fast_floor(x * 4.0f) * 0.25f;
-            y = fast_floor(y * 4.0f) * 0.25f;
+            x = fast_floor(x * vs0_4 + vt0_4 * w);
+            y = fast_floor(y * vs1_4 + vt1_4 * w);
+            o.x = x * invHalfDimQ + w * offW;
+            o.y = y * invHalfDimQ + w * offW;
         }
         if (mod & MODIFY_Z)
             z *= w;
-        o.x = x * invHalfDim + w * offW;
-        o.y = y * invHalfDim + w * offW;
         float zp = vpz.set ? -(z * vpz.a + w * vpz.b) : -0.5f * (z + w);
         if (clampZ) {
             if (zp > 0.0f) zp = 0.0f;
@@ -4765,16 +4773,13 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
                 o.c[0] = o.c[1] = o.c[2] = f8;
         }
         if (usesTex0 || usesTex1) {
-            float ts = s.s * tscale_s, tt = s.t * tscale_t;
-            if (!persp && !(mod & MODIFY_ST)) {
-                ts *= 0.5f;
-                tt *= 0.5f;
-            }
-            if (usesTex0) {
-                o.s0 = tx[0].s(ts); o.t0 = tx[0].t(tt);
-            }
-            if (usesTex1) {
-                o.s1 = tx[1].s(ts); o.t1 = tx[1].t(tt);
+            if (!persp && (mod & MODIFY_ST)) {
+                const float ts = s.s * tscale_s, tt = s.t * tscale_t;
+                if (usesTex0) { o.s0 = tx[0].s(ts); o.t0 = tx[0].t(tt); }
+                if (usesTex1) { o.s1 = tx[1].s(ts); o.t1 = tx[1].t(tt); }
+            } else {
+                if (usesTex0) { o.s0 = s.s * as0 + bs0; o.t0 = s.t * at0 + bt0; }
+                if (usesTex1) { o.s1 = s.s * as1 + bs1; o.t1 = s.t * at1 + bt1; }
             }
         }
 
