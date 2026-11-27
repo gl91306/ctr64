@@ -2350,7 +2350,8 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     const u32 row_bytes = (u32)(t.tw >> 3) * tile_bytes;
     if (run % 16 || (row_bytes - run) % 16)
         return false;
-    const bool partial = (x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7);
+    const bool top_aligned = (x0 == 0 && y0 == 0 && ((raw5551 || rawRgba8) || (w & 7) == 0));
+    const bool partial = !top_aligned && ((x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7));
     if ((raw5551 || rawRgba8) && (partial || g_slowtex))
         return false;
     const u32 bytes = ntr * run;
@@ -2428,6 +2429,23 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                     CTR64_PROF(37);
                     if (stagedUpdate(*t, nullptr, p.x, p.y, p.width, p.height, src5551))
                         return;
+                } else if (full) {
+                    Tex n = *t;
+                    n.data = gpuAlloc(storageBytes(n), false, n.vram);
+                    if (n.data) {
+                        releaseStorage(*t);
+                        *t = n;
+                        t->used_frame = 0;
+                        storageChanged(id);
+                        Ctr64ProfScope write_scope(39);
+                        const u32 w = p.width < t->w ? p.width : t->w, h = p.height < t->h ? p.height : t->h;
+                        write_full<GPU_RGBA5551, true, u16>(*t, src5551, w, h, p.width);
+                        t->drawn = t->ever = true;
+                        pica_cache_flush(t->data, storageBytes(*t));
+                        t->dirty = true;
+                        t->gen++;
+                        return;
+                    }
                 }
             } else if (full) {
                 Ctr64ProfScope write_scope(39);
@@ -2438,9 +2456,47 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->dirty = true;
                 t->gen++;
                 return;
+            } else if (p.y == 0 && (p.x & 7) == 0 && (p.x == 0 || (p.width & 7) == 0) &&
+                       ((p.x + p.width + 7u) & ~7u) <= t->tw && p.height <= t->th) {
+                Ctr64ProfScope write_scope(39);
+                const u32 r_lo = t->th - p.height;
+                const u32 tr0 = r_lo >> 3, ntr = (t->th >> 3) - tr0;
+                const u32 tx0 = p.x >> 3;
+                const u32 tw_aligned = (p.width + 7u) & ~7u;
+                const u32 row_bytes = (u32)(t->tw >> 3) * 128u;
+                u8 *base = static_cast<u8 *>(t->data) + tr0 * row_bytes + tx0 * 128u;
+                for (u32 r = 0; r < ntr; r++) {
+                    Tex strip = *t;
+                    strip.tw = (u16)tw_aligned;
+                    strip.th = 8;
+                    strip.data = base + r * row_bytes;
+                    const u32 gl_y = (ntr - 1 - r) * 8;
+                    const u32 strip_h = gl_y + 8 <= p.height ? 8 : (gl_y < p.height ? p.height - gl_y : 1);
+                    const u32 src_y = gl_y < p.height ? gl_y : p.height - 1;
+                    write_full<GPU_RGBA5551, true, u16>(strip, src5551 + (size_t)src_y * p.width, p.width, strip_h, p.width);
+                }
+                t->drawn = t->ever = true;
+                pica_cache_flush(base, (ntr - 1) * row_bytes + (tw_aligned >> 3) * 128u);
+                t->dirty = true;
+                t->gen++;
+                return;
             }
-        } else if (u32(p.format) == CF_RGBA && u32(p.dataType) == DT_UNSIGNED_BYTE && t->fmt == GPU_RGBA8 &&
+        } else if (u32(p.format) == CF_RGBA && u32(p.dataType) == DT_UNSIGNED_BYTE &&
+                   (t->fmt == GPU_RGBA8 || (t->fmt == GPU_RGBA5551 && p.width * p.height >= 16384)) &&
                    (reinterpret_cast<uintptr_t>(p.data) & 3) == 0) {
+            if (t->fmt == GPU_RGBA5551) {
+                /* Large 32-bit CPU framebuffer upload into a texture initialized as RGB5_A1
+                 * (e.g. Conker 32-bit RDRAMtoColorBuffer): widen once to RGBA8 so every frame
+                 * uses the zero-fetch bswap32 fast path. */
+                releaseStorage(*t);
+                t->data = nullptr;
+                t->fmt = GPU_RGBA8;
+                t->bpp = 4;
+                t->used_frame = 0;
+                ensureStorage(id);
+                if (!t->data)
+                    return;
+            }
             /* RDRAMtoColorBuffer (DK64/BT/Conker intro FMVs & CPU framebuffers): p.data is already
              * aligned GL RGBA8 u32 (bswap32 -> PICA RGBA8) — skip m_scratch, fetch_all_fast, fits_all. */
             const u32 *src32 = static_cast<const u32 *>(p.data);
@@ -3728,11 +3784,10 @@ static inline float guard_dist(const float pl[GB_PLANES][3], int k, const float 
 /* a vertex outside the band (or w <= 0, or w > GB_WFAR) */
 static inline bool guard_out(const float pl[GB_PLANES][3], const GVtx &g)
 {
-    const float p[4] = {g.x, g.y, g.z, g.w};
-    for (int k = 0; k < GB_PLANES; k++)
-        if (guard_dist(pl, k, p) < 0.0f)
-            return true;
-    return false;
+    const float w = g.w;
+    if (w < GB_W || w > GB_WFAR)
+        return true;
+    return g.x > pl[0][2] * w || g.x < -pl[1][2] * w || g.y > pl[2][2] * w || g.y < -pl[3][2] * w;
 }
 GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes, const s32 vp[4])
 {
@@ -4151,13 +4206,18 @@ void ContextImplPica::texture_xforms(TexXform tx[2])
 
 bool ContextImplPica::setupCombiner(bool rect)
 {
-    std::fill(m_tileClamp, m_tileClamp + 4, false);
+    m_tileClamp[0] = m_tileClamp[1] = m_tileClamp[2] = m_tileClamp[3] = false;
     CRUMB("gfx: setupCombiner");
     m_shadowBound[0] = m_shadowBound[1] = nullptr;
     (void)rect;
+    static PicaTev k_def;
+    static bool k_def_init = false;
+    if (!k_def_init) {
+        pica_tev_default(&k_def);
+        k_def_init = true;
+    }
     PicaTev tev[pica_cmb::MAX_STAGES];
-    for (auto &t : tev)
-        pica_tev_default(&t);
+    int used_stages = 1;
     u8 buf_rgb = 0, buf_a = 0;
     u32 buf_color = 0xFFFFFFFF;
     bool alpha_test = false, alpha_greater = false;
@@ -4169,12 +4229,14 @@ bool ContextImplPica::setupCombiner(bool rect)
         bindUnit(0);
         pica_texture(1, NULL, 0, 0, GPU_RGBA8, 0);
         pica_texture(2, NULL, 0, 0, GPU_RGBA8, 0);
+        tev[0] = k_def;
         tev[0].src_rgb = tev[0].src_alpha = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
         break;
     case Kind::Clear:
         pica_texture(0, NULL, 0, 0, GPU_RGBA8, 0);
         pica_texture(1, NULL, 0, 0, GPU_RGBA8, 0);
         pica_texture(2, NULL, 0, 0, GPU_RGBA8, 0);
+        tev[0] = k_def;
         tev[0].src_rgb = tev[0].src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0);
         tev[0].color = 0;
         break;
@@ -4199,21 +4261,27 @@ bool ContextImplPica::setupCombiner(bool rect)
          * light pools into 8-bit buffers that way; read as RGBA their black became opaque black
          * squares on the ground. Every operand on that unit selects R instead. (Mode 2/3,
          * luminance, and the fixed alpha 0.825 for imageRead off are not done.) */
-        for (u32 u = 0; u < 2; u++) {
-            const CachedTexture *ct = textureCache().current[u];
-            if (!pr.uses_tex[u] || !ct || ct->frameBufferTexture == CachedTexture::fbNone ||
-                ct->size != G_IM_SIZ_8b)
-                continue;
-            const u8 src = u ? GPU_TEXTURE1 : GPU_TEXTURE0;
-            for (int i = 0; i < n; i++) {
-                const pica_cmb::Stage &s = pr.st[i];
-                u8 orgb[3], oa[3];
-                for (int k = 0; k < 3; k++) {
-                    orgb[k] = s.src_rgb[k] == src ? (u8)(GPU_TEVOP_RGB_SRC_R | (s.op_rgb[k] & 1)) : s.op_rgb[k];
-                    oa[k] = s.src_a[k] == src ? (u8)(GPU_TEVOP_A_SRC_R | (s.op_a[k] & 1)) : s.op_a[k];
+        {
+            const CachedTexture *ct0 = pr.uses_tex[0] ? textureCache().current[0] : nullptr;
+            const CachedTexture *ct1 = pr.uses_tex[1] ? textureCache().current[1] : nullptr;
+            const bool mono0 = ct0 && ct0->frameBufferTexture != CachedTexture::fbNone && ct0->size == G_IM_SIZ_8b;
+            const bool mono1 = ct1 && ct1->frameBufferTexture != CachedTexture::fbNone && ct1->size == G_IM_SIZ_8b;
+            if (mono0 || mono1) {
+                for (u32 u = 0; u < 2; u++) {
+                    if (!(u ? mono1 : mono0))
+                        continue;
+                    const u8 src = u ? GPU_TEXTURE1 : GPU_TEXTURE0;
+                    for (int i = 0; i < n; i++) {
+                        const pica_cmb::Stage &s = pr.st[i];
+                        u8 orgb[3], oa[3];
+                        for (int k = 0; k < 3; k++) {
+                            orgb[k] = s.src_rgb[k] == src ? (u8)(GPU_TEVOP_RGB_SRC_R | (s.op_rgb[k] & 1)) : s.op_rgb[k];
+                            oa[k] = s.src_a[k] == src ? (u8)(GPU_TEVOP_A_SRC_R | (s.op_a[k] & 1)) : s.op_a[k];
+                        }
+                        tev[i].op_rgb = GPU_TEVOPERANDS(orgb[0], orgb[1], orgb[2]);
+                        tev[i].op_alpha = GPU_TEVOPERANDS(oa[0], oa[1], oa[2]);
+                    }
                 }
-                tev[i].op_rgb = GPU_TEVOPERANDS(orgb[0], orgb[1], orgb[2]);
-                tev[i].op_alpha = GPU_TEVOPERANDS(oa[0], oa[1], oa[2]);
             }
         }
         buf_rgb = pr.buf_rgb_mask;
@@ -4233,6 +4301,7 @@ bool ContextImplPica::setupCombiner(bool rect)
         const bool fog = config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1;
         if ((cvg_alpha || fog) && n < pica_cmb::MAX_STAGES) {
             PicaTev &t = tev[n++];
+            t = k_def;
             if (fog) {
                 t.src_rgb = GPU_TEVSOURCES(GPU_CONSTANT, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
                 t.op_rgb = GPU_TEVOPERANDS(GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
@@ -4242,6 +4311,7 @@ bool ContextImplPica::setupCombiner(bool rect)
                 t.src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0);
             t.color = pica_const_color(to_u8(gDP.fogColor.r), to_u8(gDP.fogColor.g), to_u8(gDP.fogColor.b), 255);
         }
+        used_stages = n;
 
         /* Alpha compare (UAlphaTestInfo + ShaderAlphaTest); cvgXAlpha discards below 0.125.
          * The RDP's threshold compare writes a pixel only when its alpha is GREATER than the
@@ -4294,8 +4364,10 @@ bool ContextImplPica::setupCombiner(bool rect)
         break;
     }
     }
-    for (int i = 0; i < pica_cmb::MAX_STAGES; i++)
+    for (int i = 0; i < used_stages; i++)
         pica_tev(i, &tev[i]);
+    for (int i = used_stages; i < pica_cmb::MAX_STAGES; i++)
+        pica_tev(i, &k_def);
     pica_tev_buffer(buf_rgb, buf_a, buf_color);
     pica_alpha_test(alpha_test, alpha_greater ? GPU_GREATER : GPU_GEQUAL, alpha_ref);
     return true;
@@ -4538,6 +4610,25 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
     bool idxBytes = u32(p.elementsType) == DT_UNSIGNED_BYTE && !compact;
     u16 *idxPool = compactIdx; /* indices already in frame memory (compacted, shade subdivision) */
+    if (guardAny) {
+        /* Clip before proj / linearizeShade: culls off-screen and behind-eye triangles first,
+         * and brings clipped vertices to w >= GB_W so hardware projective shade (proj = true)
+         * can replace CPU linearizeShade on batches that had a vertex behind the camera. */
+        CTR64_PROF(35);
+        CRUMB("gfx: tri guard");
+        const u32 n_idx = (elementsCount && elements) ? elementsCount : 0;
+        if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, m_vp)) {
+            idxPool = nullptr;
+            v = c;
+            elements = nullptr;
+            elementsCount = 0;
+            if (!count)
+                return; /* every triangle outside the band: nothing to draw */
+            wPos = true;
+            for (u32 i = 0; i < count && wPos; i++)
+                wPos = c[i].w > 1e-4f;
+        }
+    }
     /* Screen-linear shade (see linearizeShade): a draw without texture unit 1 is drawn projective
      * instead (pica_projective: the GPU interpolates colour linearly on screen, exactly, and
      * texture 0 stays perspective-correct), with no subdivision. */
@@ -4565,21 +4656,6 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         }
     }
     CTR64_PROF(35);
-
-    if (guardAny) {
-        CRUMB("gfx: tri guard");
-        u32 n_idx = (elementsCount && elements) ? elementsCount : 0;
-        if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, m_vp)) {
-            idxPool = nullptr;
-            v = c;
-            elements = nullptr;
-            elementsCount = 0;
-            if (!count)
-                return; /* every triangle outside the band: nothing to draw */
-            for (u32 i = 0; i < count && proj; i++)
-                proj = c[i].w > 1e-4f;
-        }
-    }
 
     GPU_Primitive_t prim_type = mode == DM_TRIANGLE_STRIP ? GPU_TRIANGLE_STRIP : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES;
     if (m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]) {
@@ -4898,20 +4974,23 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     if (!p.vertices || !p.verticesCount || m_kind == Kind::Noop || skipDraw())
         return;
     const bool special = m_kind != Kind::Combiner;
-    {   /* the rows it reaches (materialize) */
-        float top = 0.0f;
-        for (u32 i = 0; i < p.verticesCount; i++) {
-            const RectVertex &r = p.vertices[i];
-            if (r.w <= 0.0f) {
-                top = 1e9f;
-                break;
+    if (m_drawFbo != 0) {
+        const Tex *dc = tex(drawFbo().color);
+        if (dc && dc->th_full) { /* the rows it reaches (materialize) */
+            float top = 0.0f;
+            for (u32 i = 0; i < p.verticesCount; i++) {
+                const RectVertex &r = p.vertices[i];
+                if (r.w <= 0.0f) {
+                    top = 1e9f;
+                    break;
+                }
+                const float n = special ? (r.y / r.w + 1.0f) * 0.5f : (r.y / r.w + 0.5f) / SCREEN_SIZE_DIM;
+                top = std::max(top, (float)m_vp[1] + n * (float)m_vp[3]);
             }
-            const float n = special ? (r.y / r.w + 1.0f) * 0.5f : (r.y / r.w + 0.5f) / SCREEN_SIZE_DIM;
-            top = std::max(top, (float)m_vp[1] + n * (float)m_vp[3]);
+            if (m_enScissor)
+                top = std::min(top, (float)(m_sc[1] + m_sc[3]));
+            m_drawTop = top < 2048.0f ? (u16)(top + 1.0f) : 0xFFFF;
         }
-        if (m_enScissor)
-            top = std::min(top, (float)(m_sc[1] + m_sc[3]));
-        m_drawTop = top < 2048.0f ? (u16)(top + 1.0f) : 0xFFFF;
     }
     const bool ready = applyState(!special);
     m_drawTop = 0xFFFF;
@@ -4936,6 +5015,9 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                     p.vertices[0].s0, p.vertices[0].t0, p.vertices[3].s0, p.vertices[3].t0);
     }
     for (u32 u = 0; u < 2; u++) { /* the t range per unit, for shadow copies (bindUnit) */
+        const Tex *tu = tex(m_unit[u]);
+        if (!tu || !tu->rt || !needs_shadow(*tu))
+            continue;
         float lo = 1e30f, hi = -1e30f;
         for (u32 i = 0; i < p.verticesCount; i++) {
             const float tc = u ? p.vertices[i].t1 : p.vertices[i].t0;
@@ -4967,16 +5049,24 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
 
     /* Texture coordinates are normalized to the logical texture size; scale them into storage. */
     float ss0 = 1.0f, st0 = 1.0f, ss1 = 1.0f, st1 = 1.0f;
-    if (Tex *t = tex(m_unit[0]))
-        if (t->tw) { ss0 = (float)t->w / sample_w(*t); st0 = (float)t->h / sample_h(*t); }
-    if (Tex *t = tex(m_unit[1]))
-        if (t->tw) { ss1 = (float)t->w / sample_w(*t); st1 = (float)t->h / sample_h(*t); }
+    const bool usesTex0 = special || !m_program ||
+                          static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[0];
+    const bool usesTex1 = !special && m_program &&
+                          static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1];
+    if (usesTex0)
+        if (Tex *t = tex(m_unit[0]))
+            if (t->tw) { ss0 = (float)t->w / sample_w(*t); st0 = (float)t->h / sample_h(*t); }
+    if (usesTex1)
+        if (Tex *t = tex(m_unit[1]))
+            if (t->tw) { ss1 = (float)t->w / sample_w(*t); st1 = (float)t->h / sample_h(*t); }
     /* N64 texture rectangles: coordinates come normalised by GLideN64's cache scale, which is
      * 1/pow2(width) with a wrap mask (MK64's title: 320-texel strips, mask 512), so texel u is at
      * u * scale; normalise by the storage size as for triangles (texture_xforms) */
-    if (!special) {
+    if (!special && (usesTex0 || usesTex1)) {
         TextureCache &cache = textureCache();
         for (u32 u = 0; u < 2; u++) {
+            if (!(u ? usesTex1 : usesTex0))
+                continue;
             const CachedTexture *ct = cache.current[u];
             Tex *t = tex(m_unit[u]);
             if (!ct || !t || !t->tw || ct->scaleS <= 0.0f || ct->scaleT <= 0.0f || t->w != ct->width)
@@ -5059,12 +5149,17 @@ void ContextImplPica::clipRect(GVtx *v, u32 n)
     }
     if (!(x1 > x0) || !(y1 > y0))
         return;
+    const int limW = (int)(turned() ? d->w : d->tw), limH = (int)(turned() ? d->h : d->th);
+    if (m_vp[0] >= -16 && m_vp[0] + m_vp[2] <= limW + 16 &&
+        m_vp[1] >= -16 && m_vp[1] + m_vp[3] <= limH + 16 &&
+        x0 >= -w && x1 <= w && y0 >= -w && y1 <= w)
+        return;
     /* the target plus 16 pixels around it, in clip space (x = ndc * w) */
     const float m = 16.0f;
     const float cx0 = ((-m - m_vp[0]) / m_vp[2] * 2.0f - 1.0f) * w;
-    const float cx1 = (((float)(turned() ? d->w : d->tw) + m - m_vp[0]) / m_vp[2] * 2.0f - 1.0f) * w;
+    const float cx1 = (((float)limW + m - m_vp[0]) / m_vp[2] * 2.0f - 1.0f) * w;
     const float cy0 = ((-m - m_vp[1]) / m_vp[3] * 2.0f - 1.0f) * w;
-    const float cy1 = (((float)(turned() ? d->h : d->th) + m - m_vp[1]) / m_vp[3] * 2.0f - 1.0f) * w;
+    const float cy1 = (((float)limH + m - m_vp[1]) / m_vp[3] * 2.0f - 1.0f) * w;
     if (x0 >= cx0 && x1 <= cx1 && y0 >= cy0 && y1 <= cy1)
         return;
     /* the corners: each at x0 or x1 and y0 or y1 */

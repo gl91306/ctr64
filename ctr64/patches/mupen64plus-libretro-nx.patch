@@ -158,7 +158,7 @@ index 8cf3913..9e0110e 100644
  		return false;
  
 diff --git a/GLideN64/src/BufferCopy/RDRAMtoColorBuffer.cpp b/GLideN64/src/BufferCopy/RDRAMtoColorBuffer.cpp
-index bb4fe0e..77ff54b 100644
+index bb4fe0e..ee8e1d1 100644
 --- a/GLideN64/src/BufferCopy/RDRAMtoColorBuffer.cpp
 +++ b/GLideN64/src/BufferCopy/RDRAMtoColorBuffer.cpp
 @@ -1,3 +1,4 @@
@@ -180,7 +180,26 @@ index bb4fe0e..77ff54b 100644
  	m_pTexture->textureBytes = m_pTexture->width * m_pTexture->height * fbTexFormats.colorFormatBytes;
  
  	m_pTexture->hdRatioS = 1.0f;
-@@ -65,7 +72,9 @@ void RDRAMtoColorBuffer::init()
+@@ -52,9 +59,18 @@ void RDRAMtoColorBuffer::init()
+ 	initParams.handle = m_pTexture->name;
+ 	initParams.width = m_pTexture->width;
+ 	initParams.height = m_pTexture->height;
++#ifdef __3DS__
++	/* ctr64: 16-bit N64 CPU framebuffers (DK64/BT/Conker intros, OoT pause) are RGBA5551:
++	 * keeping the texture RGBA5551 halves VRAM/linear storage (1 MB vs 2 MB), staging copy,
++	 * cache flush, and swizzle cost. 32-bit uploads still widen automatically in update2DTexture. */
++	initParams.internalFormat = internalcolorFormat::RGB5_A1;
++	initParams.format = colorFormat::RGBA;
++	initParams.dataType = datatype::UNSIGNED_SHORT_5_5_5_1;
++#else
+ 	initParams.internalFormat = fbTexFormats.colorInternalFormat;
+ 	initParams.format = fbTexFormats.colorFormat;
+ 	initParams.dataType = fbTexFormats.colorType;
++#endif
+ 	gfxContext.init2DTexture(initParams);
+ 
+ 	Context::TexParameters setParams;
+@@ -65,7 +81,9 @@ void RDRAMtoColorBuffer::init()
  	setParams.magFilter = textureParameters::FILTER_LINEAR;
  	gfxContext.setTextureParameters(setParams);
  
@@ -190,7 +209,7 @@ index bb4fe0e..77ff54b 100644
  }
  
  void RDRAMtoColorBuffer::destroy()
-@@ -94,8 +103,9 @@ void RDRAMtoColorBuffer::addAddress(u32 _address, u32 _size)
+@@ -94,8 +112,9 @@ void RDRAMtoColorBuffer::addAddress(u32 _address, u32 _size)
  }
  
  // Write the whole buffer
@@ -202,7 +221,7 @@ index bb4fe0e..77ff54b 100644
  {
  	if ((_address & 1) != 0)
  		return false;
-@@ -179,9 +189,13 @@ u32 RGBA32ToABGR32(u32 col, bool _fullAlpha)
+@@ -179,9 +198,13 @@ u32 RGBA32ToABGR32(u32 col, bool _fullAlpha)
  void RDRAMtoColorBuffer::_copyFromRDRAM(u32 _height, bool _fullAlpha)
  {
  	Cleaner cleaner(this);
@@ -217,29 +236,47 @@ index bb4fe0e..77ff54b 100644
  
  	const u32 x0 = 0;
  	const u32 y0 = 0;
-@@ -204,11 +218,32 @@ void RDRAMtoColorBuffer::_copyFromRDRAM(u32 _height, bool _fullAlpha)
+@@ -204,11 +227,50 @@ void RDRAMtoColorBuffer::_copyFromRDRAM(u32 _height, bool _fullAlpha)
  	}
  
  	bool bCopy;
 +#ifdef __3DS__
-+	// ctr64: whole 16-bit buffer inside RDRAM, two pixels per word (the generic path below
-+	// costs ~90 ns per pixel on the 3DS). Same result as _copyBufferFromRdram + RGBA16ToABGR32.
++	bool ctr64_is5551 = false;
++	// ctr64: whole 16-bit buffer inside RDRAM, kept directly in RGBA5551 (2 bytes/px instead of 4).
++	// Each 32-bit RDRAM word holds two 16-bit pixels swapped by index^1: swap halves via ROR #16.
 +	if (m_vecAddress.empty() && m_pCurBuffer->m_size == G_IM_SIZ_16b && (address & 3) == 0 &&
 +		(width & 1) == 0 && address + width * height * 2 <= RDRAMSize + 1) {
 +		const u32 * src = reinterpret_cast<const u32*>(RDRAM + address);
++		u32 * dst32 = reinterpret_cast<u32*>(m_pbuf);
 +		const u32 count = width * height / 2;
-+		const u32 alpha = _fullAlpha ? 0xFF000000 : 0;
-+		auto conv = [alpha](u32 c) -> u32 {
-+			return alpha | ((0U - (c & 1)) << 24) | ((c << 18) & 0xF80000) | ((c << 5) & 0xF800) | ((c >> 8) & 0xF8);
-+		};
++		const u32 alphaMask = _fullAlpha ? 0x00010001u : 0u;
 +		u32 any = 0;
 +		for (u32 i = 0; i < count; ++i) {
-+			const u32 w = src[i];	// pixel 2i is the high half (index ^ 1)
++			const u32 w = src[i];
 +			any |= w;
-+			pDst[2 * i] = conv(w >> 16);
-+			pDst[2 * i + 1] = conv(w & 0xFFFF);
++			dst32[i] = ((w >> 16) | (w << 16)) | alphaMask;
 +		}
 +		bCopy = any != 0;
++		ctr64_is5551 = true;
++	} else if (!m_vecAddress.empty() && m_pCurBuffer->m_size == G_IM_SIZ_16b && (address & 1) == 0) {
++		// ctr64: sparse 16-bit FBWrite pixels kept directly in RGBA5551
++		u16 * dst16 = reinterpret_cast<u16*>(m_pbuf);
++		memset(dst16, 0, width * height * sizeof(u16));
++		const u16 * src16 = reinterpret_cast<const u16*>(RDRAM + address);
++		const u16 alphaBit = _fullAlpha ? 1u : 0u;
++		u32 summ = 0;
++		bool ok = true;
++		for (size_t i = 0; i < m_vecAddress.size(); ++i) {
++			if (m_vecAddress[i] < address) { ok = false; break; }
++			const u32 idx = (m_vecAddress[i] - address) >> 1;
++			const u32 h = idx / width;
++			if (h > height) { ok = false; break; }
++			const u16 col = src16[idx];
++			summ += col;
++			dst16[idx ^ 1] = col | alphaBit;
++		}
++		bCopy = ok && summ != 0;
++		ctr64_is5551 = true;
 +	} else
 +#endif
  	if (m_vecAddress.empty()) {
@@ -252,7 +289,26 @@ index bb4fe0e..77ff54b 100644
  	} else {
  		if (m_pCurBuffer->m_size == G_IM_SIZ_16b)
  			bCopy = _copyPixelsFromRdram<u16>(address, m_vecAddress, pDst, RGBA16ToABGR32, 1, width, height, _fullAlpha);
-@@ -320,6 +355,7 @@ void RDRAMtoColorBuffer::copyFromRDRAM(u32 _address, bool _bCFB)
+@@ -252,8 +314,18 @@ void RDRAMtoColorBuffer::_copyFromRDRAM(u32 _height, bool _fullAlpha)
+ 	updateParams.textureUnitIndex = textureIndices::Tex[0];
+ 	updateParams.width = width;
+ 	updateParams.height = height;
++#ifdef __3DS__
++	if (ctr64_is5551) {
++		updateParams.format = colorFormat::RGBA;
++		updateParams.dataType = datatype::UNSIGNED_SHORT_5_5_5_1;
++	} else {
++		updateParams.format = fbTexFormats.colorFormat;
++		updateParams.dataType = fbTexFormats.colorType;
++	}
++#else
+ 	updateParams.format = fbTexFormats.colorFormat;
+ 	updateParams.dataType = fbTexFormats.colorType;
++#endif
+ 	updateParams.data = m_pbuf;
+ 	gfxContext.update2DTexture(updateParams);
+ 
+@@ -320,6 +392,7 @@ void RDRAMtoColorBuffer::copyFromRDRAM(u32 _address, bool _bCFB)
  
  void RDRAMtoColorBuffer::copyFromRDRAM(FrameBuffer * _pBuffer)
  {
