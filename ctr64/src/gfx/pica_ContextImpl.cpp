@@ -1325,7 +1325,25 @@ private:
     int shadowDrawTest();
     int m_shdrawState = 0; /* shadowDraw self-test: 0 not run, 1 running, 2 passed, 3 failed, 4 no memory yet */
     u32 m_shdrawRetry = 0, m_shdrawTries = 0;
-    u16 *m_quadIdx = nullptr; /* 0 1 2, 1 3 2 per quad, for shadowDraw */
+    u16 *m_quadIdx = nullptr; /* 0 1 2, 1 3 2 per quad, for shadowDraw & rect batching */
+    bool ensureQuadIdx();
+    bool fullShadowReady(u32 id, const Tex &t) const;
+    void flushRectBatch();
+    struct RectBatchKey {
+        u32 drawFbo, unit0, unit1, gen0, gen1;
+        const CombinerProgram *prog;
+        u64 otherMode;
+        u32 blend[4], blendColor, depthFunc;
+        s32 sc[4], vp[4];
+        f32 colors[16]; /* prim, env, fog, blendColor */
+        bool enBlend, enDepth, depthWrite, enScissor, enPolyOffset, usesTex0, usesTex1;
+        float ss0, st0, ss1, st1, offset;
+        bool vpzSet;
+        float vpzA, vpzB;
+    };
+    RectBatchKey m_rbKey{};
+    std::vector<GVtx> m_rbVerts;
+    u32 m_rbCount = 0;
     u32 m_shadowUse = 0;                              /* shadowOf LRU clock */
     const void *m_shadowBound[2] = {nullptr, nullptr}; /* shadow each unit samples in this draw */
     /* texture rectangles: the s and t ranges each unit samples (drawRects -> bindUnit), so a
@@ -1651,6 +1669,7 @@ void ContextImplPica::init()
 
 void ContextImplPica::destroy()
 {
+    flushRectBatch();
     CRUMB("gfx: destroy");
     pica_flush();
     pica_wait_idle();
@@ -1707,6 +1726,7 @@ u32 ContextImplPica::isEnabled(EnableParam p)
 
 void ContextImplPica::clearColorBuffer(f32 r, f32 g, f32 b, f32 a)
 {
+    flushRectBatch();
     CRUMB("gfx: clearColorBuffer");
     if (m_drawFbo != 0) /* an N64 frame buffer, not the window GLideN64 clears at each present */
         ctr64_frame_cleared = true;
@@ -1751,6 +1771,7 @@ void ContextImplPica::clearTarget(Fbo &f, u32 rgba)
 
 void ContextImplPica::clearDepthBuffer()
 {
+    flushRectBatch();
     CRUMB("gfx: clearDepthBuffer");
     if (skipDraw(true))
         return;
@@ -1784,6 +1805,7 @@ ObjectHandle ContextImplPica::createTexture(Parameter)
 
 void ContextImplPica::deleteTexture(ObjectHandle name)
 {
+    flushRectBatch();
     CRUMB("gfx: deleteTexture");
     u32 id = u32(name);
     Tex *t = tex(id);
@@ -2147,6 +2169,7 @@ void ContextImplPica::keepInVram(Fbo &f, int use)
 
 void ContextImplPica::init2DTexture(const Context::InitTextureParams &p)
 {
+    flushRectBatch();
     CTR64_PROF(25);
     CRUMB("gfx: init2DTexture");
     const u32 id = u32(p.handle);
@@ -2403,6 +2426,7 @@ const u32 k_orphan_max_bytes = 1024 * 1024;
 
 void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
 {
+    flushRectBatch();
     CRUMB("gfx: update2DTexture");
     ctr64_fb_copies++;
     CTR64_PROF(15);
@@ -2635,6 +2659,8 @@ void ContextImplPica::setTextureParameters(const Context::TexParameters &p)
     CRUMB("gfx: setTextureParameters");
     Tex *t = tex(u32(p.handle));
     u32 unit = u32(p.textureUnitIndex);
+    if (m_rbCount && unit < 2 && m_unit[unit] != u32(p.handle))
+        flushRectBatch();
     if (unit < 2)
         m_unit[unit] = u32(p.handle);
     if (!t)
@@ -2655,14 +2681,19 @@ void ContextImplPica::setTextureParameters(const Context::TexParameters &p)
     GPU_TEXTURE_FILTER_PARAM min = (t->param & GPU_TEXTURE_MIN_FILTER(1)) ? GPU_LINEAR : GPU_NEAREST;
     GPU_TEXTURE_WRAP_PARAM ws = (GPU_TEXTURE_WRAP_PARAM)((t->param >> 12) & 3);
     GPU_TEXTURE_WRAP_PARAM wt = (GPU_TEXTURE_WRAP_PARAM)((t->param >> 8) & 3);
-    t->param = GPU_TEXTURE_MAG_FILTER(filt(p.magFilter, mag)) | GPU_TEXTURE_MIN_FILTER(filt(p.minFilter, min)) |
-               GPU_TEXTURE_WRAP_S(wrap(p.wrapS, ws)) | GPU_TEXTURE_WRAP_T(wrap(p.wrapT, wt));
+    const u32 newParam = GPU_TEXTURE_MAG_FILTER(filt(p.magFilter, mag)) | GPU_TEXTURE_MIN_FILTER(filt(p.minFilter, min)) |
+                         GPU_TEXTURE_WRAP_S(wrap(p.wrapS, ws)) | GPU_TEXTURE_WRAP_T(wrap(p.wrapT, wt));
+    if (m_rbCount && newParam != t->param)
+        flushRectBatch();
+    t->param = newParam;
 }
 
 void ContextImplPica::bindTexture(const Context::BindTextureParameters &p)
 {
     CRUMB("gfx: bindTexture");
     u32 unit = u32(p.textureUnitIndex);
+    if (m_rbCount && unit < 2 && m_unit[unit] != u32(p.texture))
+        flushRectBatch();
     if (unit < 2)
         m_unit[unit] = u32(p.texture);
 }
@@ -2679,6 +2710,7 @@ ObjectHandle ContextImplPica::createFramebuffer()
 
 void ContextImplPica::deleteFramebuffer(ObjectHandle name)
 {
+    flushRectBatch();
     CRUMB("gfx: deleteFramebuffer");
     u32 id = u32(name);
     m_fbo.erase(id);
@@ -2696,8 +2728,11 @@ void ContextImplPica::bindFramebuffer(BufferTargetParam target, ObjectHandle nam
         id = 0;
     u32 t = u32(target);
     ctr64_gfx_stats[ST_FBO]++;
-    if (t == BT_FRAMEBUFFER || t == BT_DRAW)
+    if (t == BT_FRAMEBUFFER || t == BT_DRAW) {
+        if (m_rbCount && m_drawFbo != id)
+            flushRectBatch();
         m_drawFbo = id;
+    }
     if (t == BT_FRAMEBUFFER || t == BT_READ)
         m_readFbo = id;
 }
@@ -2723,6 +2758,7 @@ void ContextImplPica::rebuildFbo(Fbo &f)
 
 void ContextImplPica::addFrameBufferRenderTarget(const Context::FrameBufferRenderTarget &p)
 {
+    flushRectBatch();
     CRUMB("gfx: addFrameBufferRenderTarget");
     u32 id = u32(p.bufferHandle);
     Fbo *f = id == 0 ? &m_window : (m_fbo.count(id) ? &m_fbo[id] : nullptr);
@@ -4428,8 +4464,61 @@ bool ContextImplPica::setupCombiner(bool rect)
 }
 
 
+bool ContextImplPica::ensureQuadIdx()
+{
+    if (m_quadIdx)
+        return true;
+    m_quadIdx = static_cast<u16 *>(linearMemAlign(k_shdraw_quads * 6 * 2, 0x80));
+    if (!m_quadIdx)
+        return false;
+    for (u32 q = 0; q < k_shdraw_quads; q++) {
+        u16 *i = m_quadIdx + q * 6;
+        const u16 b = (u16)(q * 4);
+        i[0] = b, i[1] = (u16)(b + 1), i[2] = (u16)(b + 2), i[3] = (u16)(b + 1), i[4] = (u16)(b + 3), i[5] = (u16)(b + 2);
+    }
+    pica_cache_flush(m_quadIdx, k_shdraw_quads * 6 * 2);
+    return true;
+}
+
+bool ContextImplPica::fullShadowReady(u32 id, const Tex &t) const
+{
+    const u16 sw = pot(t.tw), sh = pot(t.th), cols = t.tw / 8, rows = t.th / 8;
+    for (const Shadow &x : m_shadows) {
+        if (x.owner == id && x.tw == sw && x.th == sh && x.bpp == t.bpp && x.gen == t.gen && x.src == t.data) {
+            for (u32 i = 0; i < x.nv; i++)
+                if (x.v[i].c0 == 0 && x.v[i].c1 >= cols && x.v[i].r0 == 0 && x.v[i].r1 >= rows)
+                    return true;
+            return false;
+        }
+    }
+    return false;
+}
+
+void ContextImplPica::flushRectBatch()
+{
+    if (!m_rbCount)
+        return;
+    const u32 count = m_rbCount;
+    const u32 nv = count * 4;
+    m_rbCount = 0;
+    pica_reserve(4096, nv * sizeof(GVtx) + 256);
+    GVtx *v = static_cast<GVtx *>(pica_frame_alloc(nv * sizeof(GVtx), 16));
+    if (!v) {
+        m_rbVerts.clear();
+        return;
+    }
+    memcpy(v, m_rbVerts.data(), nv * sizeof(GVtx));
+    m_rbVerts.clear();
+    noteCoverage(v, nv);
+    noteDrawnRows(v, nv);
+    turnVertices(v, nv);
+    pica_vertex_buffer(v);
+    pica_draw_elements(GPU_TRIANGLES, m_quadIdx, count * 6);
+}
+
 void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 {
+    flushRectBatch();
     DrawTimer timer;
     /* Render-state groups, not assumed scene objects: compare models, blended
      * geometry, primitive-depth passes and decals with the opt-in profiler. */
@@ -5028,6 +5117,59 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     if (!p.vertices || !p.verticesCount || m_kind == Kind::Noop || skipDraw())
         return;
     const bool special = m_kind != Kind::Combiner;
+    const u32 mode = u32(p.mode);
+    if (m_rbCount) {
+        bool match = p.verticesCount == 4 && mode == DM_TRIANGLE_STRIP && !special && m_rbCount < 256 &&
+                     m_drawFbo == m_rbKey.drawFbo && m_program == m_rbKey.prog &&
+                     m_unit[0] == m_rbKey.unit0 && m_unit[1] == m_rbKey.unit1 &&
+                     m_enBlend == m_rbKey.enBlend && m_enDepth == m_rbKey.enDepth &&
+                     m_depthWrite == m_rbKey.depthWrite && m_depthFunc == m_rbKey.depthFunc &&
+                     m_enScissor == m_rbKey.enScissor && m_enPolyOffset == m_rbKey.enPolyOffset &&
+                     gDP.otherMode._u64 == m_rbKey.otherMode &&
+                     m_blendColor == m_rbKey.blendColor &&
+                     memcmp(m_blend, m_rbKey.blend, sizeof(m_blend)) == 0 &&
+                     memcmp(m_sc, m_rbKey.sc, sizeof(m_sc)) == 0 &&
+                     memcmp(m_vp, m_rbKey.vp, sizeof(m_vp)) == 0;
+        if (match) {
+            const Tex *t0 = m_rbKey.usesTex0 ? tex(m_unit[0]) : nullptr;
+            const Tex *t1 = m_rbKey.usesTex1 ? tex(m_unit[1]) : nullptr;
+            if ((t0 && t0->gen != m_rbKey.gen0) || (t1 && t1->gen != m_rbKey.gen1))
+                match = false;
+        }
+        if (match) {
+            const f32 curCol[16] = {
+                gDP.primColor.r, gDP.primColor.g, gDP.primColor.b, gDP.primColor.a,
+                gDP.envColor.r, gDP.envColor.g, gDP.envColor.b, gDP.envColor.a,
+                gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a,
+                gDP.blendColor.r, gDP.blendColor.g, gDP.blendColor.b, gDP.blendColor.a
+            };
+            if (memcmp(curCol, m_rbKey.colors, sizeof(curCol)) != 0)
+                match = false;
+        }
+        if (match) {
+            const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
+            const u8 rc[4] = {to_u8(gDP.rectColor.r), to_u8(gDP.rectColor.g), to_u8(gDP.rectColor.b), to_u8(gDP.rectColor.a)};
+            GVtx q[4];
+            for (u32 i = 0; i < 4; i++) {
+                const RectVertex &s = p.vertices[i];
+                GVtx &o = q[i];
+                const float w = s.w;
+                o.x = (s.x + m_rbKey.offset * w) * invHalfDim - w;
+                o.y = (s.y + m_rbKey.offset * w) * invHalfDim - w;
+                o.z = m_rbKey.vpzSet ? -(s.z * m_rbKey.vpzA + w * m_rbKey.vpzB) : -0.5f * (s.z + w);
+                o.w = w;
+                memcpy(o.c, rc, 4);
+                o.s0 = (s.s0 + 0.0001f) * m_rbKey.ss0; o.t0 = (s.t0 + 0.0001f) * m_rbKey.st0;
+                o.s1 = (s.s1 + 0.0001f) * m_rbKey.ss1; o.t1 = (s.t1 + 0.0001f) * m_rbKey.st1;
+            }
+            clipRect(q, 4);
+            m_rbVerts.insert(m_rbVerts.end(), q, q + 4);
+            m_rbCount++;
+            ctr64_gfx_stats[ST_RECT]++;
+            return;
+        }
+        flushRectBatch();
+    }
     if (m_drawFbo != 0) {
         const Tex *dc = tex(drawFbo().color);
         if (dc && dc->th_full) { /* the rows it reaches (materialize) */
@@ -5095,11 +5237,6 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     if (!combined)
         return;
     ctr64_gfx_stats[ST_RECT]++;
-    pica_reserve(4096, p.verticesCount * sizeof(GVtx) + 256);
-
-    GVtx *v = static_cast<GVtx *>(pica_frame_alloc(p.verticesCount * sizeof(GVtx), 16));
-    if (!v)
-        return;
 
     /* Texture coordinates are normalized to the logical texture size; scale them into storage. */
     float ss0 = 1.0f, st0 = 1.0f, ss1 = 1.0f, st1 = 1.0f;
@@ -5137,16 +5274,86 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     const bool native = config.frameBufferEmulation.nativeResFactor == 1 && config.video.multisampling == 0;
     const float offset = (config.generalEmulation.enableInaccurateTextureCoordinates == 0 && native) ? 0.5f : 0.0f;
     const u8 rc[4] = {to_u8(gDP.rectColor.r), to_u8(gDP.rectColor.g), to_u8(gDP.rectColor.b), to_u8(gDP.rectColor.a)};
-
     const ViewportZ vpz;
+    const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
+
+    /* Batch consecutive identical-state 4-vertex N64 rects (e.g. Mario Tennis 128-rect grid,
+     * HUD/scoreboard strips) into one indexed draw call when there is no render-target feedback. */
+    if (p.verticesCount == 4 && mode == DM_TRIANGLE_STRIP && !special && !draw_log() && !pica_gputime &&
+        !m_tileClamp[0] && !m_tileClamp[1] && !m_tileClamp[2] && !m_tileClamp[3] && ensureQuadIdx()) {
+        const u32 drawCol = m_drawFbo ? drawFbo().color : TEX_WINDOW_COLOR;
+        const Tex *t0 = usesTex0 ? tex(m_unit[0]) : nullptr;
+        const Tex *t1 = usesTex1 ? tex(m_unit[1]) : nullptr;
+        const bool feedback = (usesTex0 && m_unit[0] == drawCol) || (usesTex1 && m_unit[1] == drawCol);
+        const bool shOk = (!t0 || !needs_shadow(*t0) || fullShadowReady(m_unit[0], *t0)) &&
+                          (!t1 || !needs_shadow(*t1) || fullShadowReady(m_unit[1], *t1));
+        if (!feedback && shOk) {
+            m_rbKey.drawFbo = m_drawFbo;
+            m_rbKey.unit0 = m_unit[0];
+            m_rbKey.unit1 = m_unit[1];
+            m_rbKey.gen0 = t0 ? t0->gen : 0;
+            m_rbKey.gen1 = t1 ? t1->gen : 0;
+            m_rbKey.prog = m_program;
+            m_rbKey.otherMode = gDP.otherMode._u64;
+            memcpy(m_rbKey.blend, m_blend, sizeof(m_blend));
+            m_rbKey.blendColor = m_blendColor;
+            m_rbKey.depthFunc = m_depthFunc;
+            memcpy(m_rbKey.sc, m_sc, sizeof(m_sc));
+            memcpy(m_rbKey.vp, m_vp, sizeof(m_vp));
+            const f32 curCol[16] = {
+                gDP.primColor.r, gDP.primColor.g, gDP.primColor.b, gDP.primColor.a,
+                gDP.envColor.r, gDP.envColor.g, gDP.envColor.b, gDP.envColor.a,
+                gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a,
+                gDP.blendColor.r, gDP.blendColor.g, gDP.blendColor.b, gDP.blendColor.a
+            };
+            memcpy(m_rbKey.colors, curCol, sizeof(curCol));
+            m_rbKey.enBlend = m_enBlend;
+            m_rbKey.enDepth = m_enDepth;
+            m_rbKey.depthWrite = m_depthWrite;
+            m_rbKey.enScissor = m_enScissor;
+            m_rbKey.enPolyOffset = m_enPolyOffset;
+            m_rbKey.usesTex0 = usesTex0;
+            m_rbKey.usesTex1 = usesTex1;
+            m_rbKey.ss0 = ss0; m_rbKey.st0 = st0;
+            m_rbKey.ss1 = ss1; m_rbKey.st1 = st1;
+            m_rbKey.offset = offset;
+            m_rbKey.vpzSet = vpz.set;
+            m_rbKey.vpzA = vpz.a;
+            m_rbKey.vpzB = vpz.b;
+            GVtx q[4];
+            for (u32 i = 0; i < 4; i++) {
+                const RectVertex &s = p.vertices[i];
+                GVtx &o = q[i];
+                const float w = s.w;
+                o.x = (s.x + offset * w) * invHalfDim - w;
+                o.y = (s.y + offset * w) * invHalfDim - w;
+                o.z = vpz.set ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w);
+                o.w = w;
+                memcpy(o.c, rc, 4);
+                o.s0 = (s.s0 + 0.0001f) * ss0; o.t0 = (s.t0 + 0.0001f) * st0;
+                o.s1 = (s.s1 + 0.0001f) * ss1; o.t1 = (s.t1 + 0.0001f) * st1;
+            }
+            clipRect(q, 4);
+            m_rbVerts.clear();
+            m_rbVerts.insert(m_rbVerts.end(), q, q + 4);
+            m_rbCount = 1;
+            return;
+        }
+    }
+
+    pica_reserve(4096, p.verticesCount * sizeof(GVtx) + 256);
+    GVtx *v = static_cast<GVtx *>(pica_frame_alloc(p.verticesCount * sizeof(GVtx), 16));
+    if (!v)
+        return;
+
     for (u32 i = 0; i < p.verticesCount; i++) {
         const RectVertex &s = p.vertices[i];
         GVtx &o = v[i];
         float x = s.x, y = s.y, w = s.w;
         if (!special) {
             /* N64 pixel space through the 640x640 virtual viewport (VertexShaderEnd) */
-            x = (x + offset * w - 0.5f * SCREEN_SIZE_DIM * w) / (0.5f * SCREEN_SIZE_DIM);
-            y = (y + offset * w - 0.5f * SCREEN_SIZE_DIM * w) / (0.5f * SCREEN_SIZE_DIM);
+            x = (x + offset * w) * invHalfDim - w;
+            y = (y + offset * w) * invHalfDim - w;
         }
         o.x = x;
         o.y = y;
@@ -5165,7 +5372,6 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
         noteCoverage(v, p.verticesCount);
     noteDrawnRows(v, p.verticesCount);
     u32 count = p.verticesCount;
-    const u32 mode = u32(p.mode);
     GPU_Primitive_t prim = mode == DM_TRIANGLES ? GPU_TRIANGLES : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLE_STRIP;
     if (!special)
         if (GVtx *clamped = clamp_tile(v, count, nullptr, 0, prim, m_tileClamp, m_tileLo, m_tileHi, false)) {
@@ -5451,6 +5657,7 @@ void ContextImplPica::redrawWindow()
 
 void ContextImplPica::present()
 {
+    flushRectBatch();
     m_previewSourceAspect = -1;
     struct PresentTimer {
         unsigned long long t0 = svcGetSystemTick();
@@ -5525,6 +5732,7 @@ void ContextImplPica::present()
  * Windows reference build whether or not this VI presented. */
 void ContextImplPica::endVI()
 {
+    flushRectBatch();
     const u32 vi = ++ctr64_video_frames;
     g_swap_count = vi + 1;
     if (m_zPassMode && ++m_zPassAge > 4) /* the second pass comes in the same game frame */
@@ -5764,6 +5972,7 @@ AsyncReadback::~AsyncReadback()
 const u8 *ContextImplPica::readTextureAsync(CachedTexture *ct, s32 x0, s32 y0, u32 w, u32 h, AsyncReadback &a,
                                             std::vector<u8> &out)
 {
+    flushRectBatch();
     CTR64_PROF(19);
     Tex *t = ct ? tex(u32(ct->name)) : nullptr;
     if (t && t->th_full)
@@ -5801,6 +6010,7 @@ const u8 *ContextImplPica::readTextureAsync(CachedTexture *ct, s32 x0, s32 y0, u
 
 const u8 *ContextImplPica::readTexture(CachedTexture *ct, s32 x0, s32 y0, u32 w, u32 h, std::vector<u8> &out)
 {
+    flushRectBatch();
     CTR64_PROF(19);
     CRUMB("gfx: readTexture");
     ctr64_fb_copies++;
@@ -5920,6 +6130,7 @@ static inline u32 n64_z(u32 v) /* 24 bit depth -> the N64 16 bit format (GLideN6
 
 bool ContextImplPica::depthToRdram(u32 fbo, u32 w, u32 h, u32 sc, u32 key, u16 *dst)
 {
+    flushRectBatch();
     CTR64_PROF(19);
     DepthJob &j = g_depth_job;
     bool wrote = false;
