@@ -91,7 +91,7 @@ unsigned ctr64_gfx_dp_forced;               /* stats.log: lost full syncs raised
 static LightLock g_lock;
 /* Waits re-check their condition this often: a wakeup between cores was seen to get lost
  * (Azahar, SM64 with the audio thread: the CPU slept on with the task long done) */
-#define WAKE_RECHECK_NS 1000000LL
+#define WAKE_RECHECK_NS 250000LL
 static CondVar g_changed;
 static Thread g_thread;
 static bool g_running;
@@ -306,12 +306,16 @@ void ctr64_gfx_debug(FILE *f)
 /* waits until `done` (a completion counter) reaches `target` */
 static void wait_for(volatile unsigned *done, unsigned target)
 {
-    if ((int)(*done - target) >= 0)
+    if ((int)(__atomic_load_n(done, __ATOMIC_ACQUIRE) - target) >= 0)
         return;
+    for (int s = 0; s < 64; s++) {
+        if ((int)(__atomic_load_n(done, __ATOMIC_ACQUIRE) - target) >= 0)
+            return;
+    }
     const u64 t0 = svcGetSystemTick();
     ctr64_cpu_waiting = 10 + g_wait_why;
     LightLock_Lock(&g_lock);
-    while ((int)(*done - target) < 0)
+    while ((int)(__atomic_load_n(done, __ATOMIC_ACQUIRE) - target) < 0)
         CondVar_WaitTimeout(&g_changed, &g_lock, WAKE_RECHECK_NS);
     LightLock_Unlock(&g_lock);
     ctr64_cpu_waiting = 0;

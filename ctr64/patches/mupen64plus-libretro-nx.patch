@@ -1,8 +1,78 @@
 diff --git a/GLideN64/src/3DMath.cpp b/GLideN64/src/3DMath.cpp
-index fb12ba5..9101045 100644
+index fb12ba5..aed520f 100644
 --- a/GLideN64/src/3DMath.cpp
 +++ b/GLideN64/src/3DMath.cpp
-@@ -80,10 +80,10 @@ End:
+@@ -3,6 +3,50 @@
+ 
+ void MultMatrix(float m0[4][4], float m1[4][4], float dest[4][4])
+ {
++#ifdef __3DS__
++	const float *pm0 = &m0[0][0];
++	const float *pm1 = &m1[0][0];
++	float *pd = &dest[0][0];
++	unsigned int fpscr_old, fpscr_vec;
++	__asm__ volatile (
++		"vldmia %[m0], {s16-s31}\n\t"
++		"vmrs %[old], fpscr\n\t"
++		"bic %[vec], %[old], #0x370000\n\t"
++		"orr %[vec], %[vec], #0x030000\n\t"
++		"vmsr fpscr, %[vec]\n\t"
++		"vldmia %[m1]!, {s0-s3}\n\t"
++		"vmul.f32 s8, s16, s0\n\t"
++		"vmla.f32 s8, s20, s1\n\t"
++		"vmla.f32 s8, s24, s2\n\t"
++		"vmla.f32 s8, s28, s3\n\t"
++		"vstmia %[dst]!, {s8-s11}\n\t"
++		"vldmia %[m1]!, {s0-s3}\n\t"
++		"vmul.f32 s8, s16, s0\n\t"
++		"vmla.f32 s8, s20, s1\n\t"
++		"vmla.f32 s8, s24, s2\n\t"
++		"vmla.f32 s8, s28, s3\n\t"
++		"vstmia %[dst]!, {s8-s11}\n\t"
++		"vldmia %[m1]!, {s0-s3}\n\t"
++		"vmul.f32 s8, s16, s0\n\t"
++		"vmla.f32 s8, s20, s1\n\t"
++		"vmla.f32 s8, s24, s2\n\t"
++		"vmla.f32 s8, s28, s3\n\t"
++		"vstmia %[dst]!, {s8-s11}\n\t"
++		"vldmia %[m1]!, {s0-s3}\n\t"
++		"vmul.f32 s8, s16, s0\n\t"
++		"vmla.f32 s8, s20, s1\n\t"
++		"vmla.f32 s8, s24, s2\n\t"
++		"vmla.f32 s8, s28, s3\n\t"
++		"vstmia %[dst]!, {s8-s11}\n\t"
++		"vmsr fpscr, %[old]\n\t"
++		: [m1] "+r" (pm1), [dst] "+r" (pd), [old] "=&r" (fpscr_old), [vec] "=&r" (fpscr_vec)
++		: [m0] "r" (pm0)
++		: "s0", "s1", "s2", "s3", "s8", "s9", "s10", "s11",
++		  "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23",
++		  "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31",
++		  "memory"
++	);
++#else
+ 	int i;
+ 	for (i = 0; i < 4; i++)
+ 	{
+@@ -11,13 +55,18 @@ void MultMatrix(float m0[4][4], float m1[4][4], float dest[4][4])
+ 		dest[2][i] = m0[0][i]*m1[2][0] + m0[1][i]*m1[2][1] + m0[2][i]*m1[2][2] + m0[3][i]*m1[2][3];
+ 		dest[3][i] = m0[3][i]*m1[3][3] + m0[2][i]*m1[3][2] + m0[1][i]*m1[3][1] + m0[0][i]*m1[3][0];
+ 	}
++#endif
+ }
+ 
+ void MultMatrix2(float m0[4][4], float m1[4][4])
+ {
++#ifdef __3DS__
++	MultMatrix(m0, m1, m0);
++#else
+ 	float dst[4][4];
+ 	MultMatrix(m0, m1, dst);
+ 	memcpy( m0, dst, sizeof(float) * 16 );
++#endif
+ }
+ 
+ void TransformVectorNormalize(float vec[3], float mtx[4][4])
+@@ -80,10 +129,10 @@ End:
  
  	len = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
  	if (len != 0.0f)	{
