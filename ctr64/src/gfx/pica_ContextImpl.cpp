@@ -3840,10 +3840,8 @@ static inline bool guard_out(const float pl[GB_PLANES][3], const GVtx &g)
         return true;
     return g.x > pl[0][2] * w || g.x < -pl[1][2] * w || g.y > pl[2][2] * w || g.y < -pl[3][2] * w;
 }
-GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes, const s32 vp[4])
+GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes, const float pl[GB_PLANES][3])
 {
-    float pl[GB_PLANES][3];
-    guard_planes(vp, pl);
     auto dist = [&](int k, const float *p) { return guard_dist(pl, k, p); };
     const u32 ntri = (nidx ? nidx : count) / 3;
     auto vidx = [&](u32 i) -> u32 {
@@ -3851,12 +3849,6 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
             return i;
         return bytes ? static_cast<const u8 *>(elements)[i] : static_cast<const u16 *>(elements)[i];
     };
-    /* quick test: any vertex outside the band? */
-    bool any = false;
-    for (u32 i = 0; i < count && !any; i++)
-        any = guard_out(pl, v[i]);
-    if (!any)
-        return nullptr;
     /* Clip into cached scratch and allocate only the exact emitted vertices from the linear pool. */
     static std::vector<GVtx> guard_buf;
     guard_buf.clear();
@@ -3869,6 +3861,9 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
             guard_buf.push_back(c);
             continue;
         }
+        if ((a.w < GB_W && b.w < GB_W && c.w < GB_W) ||
+            (a.w > GB_WFAR && b.w > GB_WFAR && c.w > GB_WFAR))
+            continue;
         ClipV poly[2][9];
         int m = 3, cur = 0;
         poly[0][0] = to_clip(a);
@@ -3877,13 +3872,18 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
         bool clipped = false;
         for (int k = 0; k < GB_PLANES && m >= 3; k++) {
             float d[9];
-            bool out_any = false;
+            bool out_any = false, in_any = false;
             for (int i = 0; i < m; i++) {
                 d[i] = dist(k, poly[cur][i].p);
                 out_any |= d[i] < 0.0f;
+                in_any |= d[i] >= 0.0f;
             }
             if (!out_any)
                 continue;
+            if (!in_any) {
+                m = 0;
+                break;
+            }
             clipped = true;
             int m2 = 0;
             for (int i = 0; i < m && m2 < 9; i++) {
@@ -3938,8 +3938,8 @@ static GVtx *clamp_tile(GVtx *v, u32 &count, const u16 *idx, u32 nidx, GPU_Primi
                        const bool active[4], const float lo[4], const float hi[4], bool fog_alpha)
 {
     bool needed = false;
-    for (u32 i = 0; i < (nidx ? nidx : count) && !needed; ++i) {
-        const float *st = &v[idx ? idx[i] : i].s0;
+    for (u32 i = 0; i < count && !needed; ++i) {
+        const float *st = &v[i].s0;
         for (int k = 0; k < 4; ++k)
             needed |= active[k] && (st[k] < lo[k] || st[k] > hi[k]);
     }
@@ -4142,7 +4142,7 @@ void ContextImplPica::trimShadows(u32 id, Tex &c)
 
 void ContextImplPica::noteCoverage(const GVtx *v, u32 n)
 {
-    if (m_drawFbo == 0)
+    if (m_drawFbo == 0 || g_settings.frameskip == 0)
         return;
     /* a draw sampling a frame buffer (Jet Force Gemini's round view, motion blur) composes an
      * image drawn earlier: skipping the next frame would leave that source empty */
@@ -4592,21 +4592,25 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             std::fill(m_idxUsed.begin(), m_idxUsed.end(), 0u);
             m_idxGen = 1;
         }
+        compactIdx = static_cast<u16 *>(pica_frame_alloc(p.elementsCount * 2, 16));
+        if (!compactIdx)
+            return;
         const u16 *e = static_cast<const u16 *>(p.elements);
         for (u32 i = 0; i < p.elementsCount; i++) {
             const u16 idx = e[i];
             if (m_idxUsed[idx] != m_idxGen) {
                 m_idxUsed[idx] = m_idxGen;
-                m_idxRemap[idx] = u16(compactCount);
+                const u16 mapped = u16(compactCount);
+                m_idxRemap[idx] = mapped;
                 m_idxOrder[compactCount++] = idx;
+                compactIdx[i] = mapped;
+            } else {
+                compactIdx[i] = m_idxRemap[idx];
             }
         }
         v = static_cast<GVtx *>(pica_frame_alloc(compactCount * sizeof(GVtx), 16));
-        compactIdx = static_cast<u16 *>(pica_frame_alloc(p.elementsCount * 2, 16));
-        if (!v || !compactIdx)
+        if (!v)
             return;
-        for (u32 i = 0; i < p.elementsCount; i++)
-            compactIdx[i] = m_idxRemap[e[i]];
     } else if (expand) {
         pica_reserve(4096, p.elementsCount * sizeof(GVtx) + 256);
         if (m_idxScratch.size() < p.verticesCount) {
@@ -4722,16 +4726,16 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 
     vtx_scope.end();
     bool guardAny = false;
+    float guardPl[GB_PLANES][3];
     if (mode == DM_TRIANGLES && !g_noguard) {
-        float pl[GB_PLANES][3];
-        guard_planes(m_vp, pl);
+        guard_planes(m_vp, guardPl);
         if (compact) {
             for (u32 i = 0; i < compactCount && !guardAny; i++)
-                guardAny = guard_out(pl, v[i]);
+                guardAny = guard_out(guardPl, v[i]);
         } else {
             for (u32 i = 0; i < p.verticesCount && !guardAny; i++)
                 if (!expand || m_idxUsed[i] == m_idxGen)
-                    guardAny = guard_out(pl, v[i]);
+                    guardAny = guard_out(guardPl, v[i]);
         }
         if (guardAny) {
             const u32 nv = compact ? compactCount : p.verticesCount;
@@ -4766,7 +4770,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         CTR64_PROF(35);
         CRUMB("gfx: tri guard");
         const u32 n_idx = (elementsCount && elements) ? elementsCount : 0;
-        if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, m_vp)) {
+        if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, guardPl)) {
             idxPool = nullptr;
             v = c;
             elements = nullptr;
@@ -5108,7 +5112,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     DrawTimer timer;
     CRUMB("gfx: drawRects");
     /* a fill or rectangle over the whole N64 frame buffer redraws it (frameskip.c) */
-    if (p.vertices && p.verticesCount && m_kind == Kind::Combiner && m_drawFbo != 0 && !ctr64_frame_cleared) {
+    if (g_settings.frameskip != 0 && p.vertices && p.verticesCount && m_kind == Kind::Combiner && m_drawFbo != 0 && !ctr64_frame_cleared) {
         if (Tex *c = tex(drawFbo().color)) {
             float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
             for (u32 i = 0; i < p.verticesCount; i++) {
