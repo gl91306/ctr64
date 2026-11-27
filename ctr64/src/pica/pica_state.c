@@ -665,9 +665,11 @@ void pica_draw_elements(GPU_Primitive_t prim, const u16 *indices, u32 count)
     GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
     GPUCMD_AddMaskedWrite(GPUREG_PRIMITIVE_CONFIG, 0x8, 0);
     u32 maxi = 0;
-    for (u32 i = 0; i < count; i++)
-        if (indices[i] > maxi)
-            maxi = indices[i];
+    if (pica_gpucheck) {
+        for (u32 i = 0; i < count; i++)
+            if (indices[i] > maxi)
+                maxi = indices[i];
+    }
     note_draw(prim, count, off, maxi);
 }
 

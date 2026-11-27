@@ -1218,22 +1218,22 @@ public:
 private:
     Tex *tex(u32 id)
     {
-        /* a few lookups per draw, mostly of the same ids: the last two found are kept (map nodes
-         * do not move; m_tex.erase/clear forget them) */
-        if (id == m_texHit[0].id && id)
-            return m_texHit[0].t;
-        if (id == m_texHit[1].id && id)
-            return m_texHit[1].t;
+        /* direct-mapped cache of map node pointers (nodes do not move; m_tex.erase/clear call forgetTexHits) */
+        if (!id)
+            return nullptr;
+        TexHit &h = m_texHit[id & 63u];
+        if (h.id == id)
+            return h.t;
         auto it = m_tex.find(id);
         if (it == m_tex.end())
             return nullptr;
-        m_texHit[1] = m_texHit[0];
-        m_texHit[0] = TexHit{id, &it->second};
-        return &it->second;
+        h.id = id;
+        h.t = &it->second;
+        return h.t;
     }
     struct TexHit { u32 id; Tex *t; };
-    TexHit m_texHit[2] = {{0, nullptr}, {0, nullptr}};
-    void forgetTexHits() { m_texHit[0] = m_texHit[1] = TexHit{0, nullptr}; }
+    TexHit m_texHit[64] = {};
+    void forgetTexHits() { memset(m_texHit, 0, sizeof(m_texHit)); }
     Fbo &drawFbo() { return m_drawFbo == 0 ? m_window : m_fbo[m_drawFbo]; }
     /* The window is stored the way round the LCD is (240x400, turned by 90 degrees), so the display
      * transfer reads it as it is: no draw of it into a screen target first. Draws into it are
@@ -2884,6 +2884,13 @@ void ContextImplPica::materialize(Fbo &f, int use)
     if (use == USE_DRAW && !g_fb16 && !g_shadow_heavy) {
         Tex *c = tex(f.color), *d = tex(f.depth);
         if (c && c->data && c->vram && !c->th_full && (!d || (d->data && d->vram))) {
+            const u32 now = pica_frame_number();
+            c->draw_frame = now;
+            c->ndraw++;
+            if (d) {
+                d->draw_frame = now;
+                d->ndraw++;
+            }
             if (m_drawTop > c->rows_used)
                 c->rows_used = m_drawTop;
             return;
