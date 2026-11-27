@@ -540,7 +540,7 @@ index 05a62e5..c6ec8ad 100644
  }
 +#endif
 diff --git a/GLideN64/src/Combiner.cpp b/GLideN64/src/Combiner.cpp
-index 7cadc5e..2635d31 100644
+index 7cadc5e..b32b9b3 100644
 --- a/GLideN64/src/Combiner.cpp
 +++ b/GLideN64/src/Combiner.cpp
 @@ -1,3 +1,4 @@
@@ -548,7 +548,40 @@ index 7cadc5e..2635d31 100644
  #include <fstream>
  #include <functional>
  #include <cstring>
-@@ -276,6 +277,7 @@ graphics::CombinerProgram * Combiner_Compile(CombinerKey key)
+@@ -90,6 +91,12 @@ CombinerInfo & CombinerInfo::get()
+ 	return info;
+ }
+ 
++#ifdef __3DS__
++struct Ctr64CmbSlot { u64 mux; CombinerProgram *prog; };
++static Ctr64CmbSlot g_ctr64_cmb_cache[64];
++static inline void ctr64_cmb_cache_clear() { memset(g_ctr64_cmb_cache, 0, sizeof(g_ctr64_cmb_cache)); }
++#endif
++
+ void CombinerInfo::init()
+ {
+ 	gfxContext.resetCombinerProgramBuilder();
+@@ -100,6 +107,9 @@ void CombinerInfo::init()
+ 		for (auto cur = m_combiners.begin(); cur != m_combiners.end(); ++cur)
+ 			delete cur->second;
+ 		m_combiners.clear();
++#ifdef __3DS__
++		ctr64_cmb_cache_clear();
++#endif
+ 	}
+ 
+ 	if (m_combiners.empty()) {
+@@ -132,6 +142,9 @@ void CombinerInfo::destroy()
+ 	for (auto cur = m_combiners.begin(); cur != m_combiners.end(); ++cur)
+ 		delete cur->second;
+ 	m_combiners.clear();
++#ifdef __3DS__
++	ctr64_cmb_cache_clear();
++#endif
+ }
+ 
+ static
+@@ -276,6 +289,7 @@ graphics::CombinerProgram * Combiner_Compile(CombinerKey key)
  
  void CombinerInfo::update()
  {
@@ -556,6 +589,33 @@ index 7cadc5e..2635d31 100644
  	// TODO: find, why gDP.changed & CHANGED_COMBINE not always works (e.g. Mario Tennis).
  //	if (gDP.changed & CHANGED_COMBINE) {
  		if (gDP.otherMode.cycleType == G_CYC_COPY)
+@@ -295,6 +309,15 @@ void CombinerInfo::setCombine(u64 _mux )
+ 		m_bChanged = false;
+ 		return;
+ 	}
++#ifdef __3DS__
++	const u64 kmux = key.getMux();
++	Ctr64CmbSlot &slot = g_ctr64_cmb_cache[(static_cast<u32>(kmux) ^ static_cast<u32>(kmux >> 32)) & 63u];
++	if (slot.prog != nullptr && slot.mux == kmux) {
++		m_pCurrent = slot.prog;
++		m_bChanged = true;
++		return;
++	}
++#endif
+ 	auto iter = m_combiners.find(key);
+ 	if (iter != m_combiners.end()) {
+ 		m_pCurrent = iter->second;
+@@ -303,6 +326,10 @@ void CombinerInfo::setCombine(u64 _mux )
+ 		m_pCurrent->update(true);
+ 		m_combiners[m_pCurrent->getKey()] = m_pCurrent;
+ 	}
++#ifdef __3DS__
++	slot.mux = kmux;
++	slot.prog = m_pCurrent;
++#endif
+ 	m_bChanged = true;
+ }
+ 
 diff --git a/GLideN64/src/CommonPluginAPI.cpp b/GLideN64/src/CommonPluginAPI.cpp
 index 5dd846b..38e2130 100644
 --- a/GLideN64/src/CommonPluginAPI.cpp
@@ -2928,7 +2988,7 @@ index e62ff60..aa89a0b 100644
  
  private:
 diff --git a/GLideN64/src/Textures.cpp b/GLideN64/src/Textures.cpp
-index abfdaa3..b6f28d2 100644
+index abfdaa3..7eb265a 100644
 --- a/GLideN64/src/Textures.cpp
 +++ b/GLideN64/src/Textures.cpp
 @@ -1,3 +1,4 @@
@@ -2952,7 +3012,7 @@ index abfdaa3..b6f28d2 100644
 +/* ctr64: 8-entry MRU direct cache in front of m_lruTextureLocations (skips unordered_map
 + * modulo/bucket chase + list::splice on hot textures). Cleared on any eviction or cache clear. */
 +struct Ctr64TexMru { u64 crc; CachedTexture *tex; };
-+static Ctr64TexMru g_ctr64_tex_mru[64];
++static Ctr64TexMru g_ctr64_tex_mru[256];
 +static inline void ctr64_tex_mru_clear() { memset(g_ctr64_tex_mru, 0, sizeof(g_ctr64_tex_mru)); }
 +#endif
 +
@@ -3345,7 +3405,7 @@ index abfdaa3..b6f28d2 100644
  
 +#ifdef __3DS__
 +	{
-+		const Ctr64TexMru &slot = g_ctr64_tex_mru[static_cast<u32>(crc) & 63u];
++		const Ctr64TexMru &slot = g_ctr64_tex_mru[static_cast<u32>(crc) & 255u];
 +		CachedTexture *mt = slot.tex;
 +		if (mt != nullptr && slot.crc == crc && mt->width == sizes.width && mt->height == sizes.height) {
 +			activateTexture(_t, mt);
@@ -3363,7 +3423,7 @@ index abfdaa3..b6f28d2 100644
  			assert(currentTex.size == pTile->size);
  
 +#ifdef __3DS__
-+			Ctr64TexMru &slot = g_ctr64_tex_mru[static_cast<u32>(crc) & 63u];
++			Ctr64TexMru &slot = g_ctr64_tex_mru[static_cast<u32>(crc) & 255u];
 +			slot.crc = crc;
 +			slot.tex = &currentTex;
 +#endif
@@ -3969,7 +4029,7 @@ index adf9d4a..6cee35d 100644
  		FrameBuffer_CopyToRDRAM(gDP.colorImage.address, config.frameBufferEmulation.copyToRDRAM == Config::ctSync);
  
 diff --git a/GLideN64/src/gSP.cpp b/GLideN64/src/gSP.cpp
-index d6662d9..16098c5 100644
+index d6662d9..edf6dc4 100644
 --- a/GLideN64/src/gSP.cpp
 +++ b/GLideN64/src/gSP.cpp
 @@ -1,3 +1,4 @@
@@ -4106,9 +4166,9 @@ index d6662d9..16098c5 100644
 +{
 +	if (gSP.changed & CHANGED_MATRIX)
 +		_gSPCombineMatrices();
-+	f32 m[4][4];
-+	memcpy(m, gSP.matrix.combined, sizeof(m));
++	const f32 (*m)[4] = gSP.matrix.combined;
 +	const f32 scale = dwnd().getAdjustScale();
++	const bool hasScale = (scale != 1.0f);
 +	if ((gSP.geometryMode & G_LIGHTING) == 0) {
 +		for (; vi < end; ++vi, ++orgVtx) {
 +			SPVertex &vtx = spVtx[vi];
@@ -4126,7 +4186,7 @@ index d6662d9..16098c5 100644
 +			const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +			vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
 +			u8 clip = 0;
-+			const f32 scaledX = x * scale;
++			const f32 scaledX = hasScale ? x * scale : x;
 +			if (scaledX > +w) clip |= CLIP_POSX;
 +			if (scaledX < -w) clip |= CLIP_NEGX;
 +			if (y > +w) clip |= CLIP_POSY;

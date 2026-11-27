@@ -5069,10 +5069,12 @@ GVtx *ContextImplPica::applyPolyOffset(GVtx *v, u32 &count, const u16 *idx, u32 
         const float ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
         const float bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
         const float det = ax * by - ay * bx;
-        if (fabsf(det) < 1e-6f)
+        const float adet = fabsf(det);
+        if (adet < 1e-6f)
             return 0.0f;
-        const float dzdx = fabsf((az * by - ay * bz) / det);
-        const float dzdy = fabsf((ax * bz - az * bx) / det);
+        const float invDet = 1.0f / adet;
+        const float dzdx = fabsf(az * by - ay * bz) * invDet;
+        const float dzdy = fabsf(ax * bz - az * bx) * invDet;
         float m = dzdx > dzdy ? dzdx : dzdy;
         if (m > 0.01f) /* edge-on triangles: keep the offset bounded */
             m = 0.01f;
