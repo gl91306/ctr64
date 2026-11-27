@@ -5107,31 +5107,30 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[0];
     const bool usesTex1 = !special && m_program &&
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1];
-    if (usesTex0)
-        if (Tex *t = tex(m_unit[0]))
-            if (t->tw) { ss0 = (float)t->w / sample_w(*t); st0 = (float)t->h / sample_h(*t); }
-    if (usesTex1)
-        if (Tex *t = tex(m_unit[1]))
-            if (t->tw) { ss1 = (float)t->w / sample_w(*t); st1 = (float)t->h / sample_h(*t); }
     /* N64 texture rectangles: coordinates come normalised by GLideN64's cache scale, which is
      * 1/pow2(width) with a wrap mask (MK64's title: 320-texel strips, mask 512), so texel u is at
      * u * scale; normalise by the storage size as for triangles (texture_xforms) */
-    if (!special && (usesTex0 || usesTex1)) {
+    if (usesTex0 || usesTex1) {
         TextureCache &cache = textureCache();
         for (u32 u = 0; u < 2; u++) {
             if (!(u ? usesTex1 : usesTex0))
                 continue;
-            const CachedTexture *ct = cache.current[u];
             Tex *t = tex(m_unit[u]);
-            if (!ct || !t || !t->tw || ct->scaleS <= 0.0f || ct->scaleT <= 0.0f || t->w != ct->width)
+            if (!t || !t->tw)
                 continue;
-            if (ct->frameBufferTexture != CachedTexture::fbNone) { /* see texture_xforms */
-                (u ? ss1 : ss0) = float(ct->width) / sample_w(*t);
-                (u ? st1 : st0) = float(ct->height) / sample_h(*t);
-                continue;
+            const CachedTexture *ct = !special ? cache.current[u] : nullptr;
+            if (ct && ct->scaleS > 0.0f && ct->scaleT > 0.0f && t->w == ct->width) {
+                if (ct->frameBufferTexture != CachedTexture::fbNone) { /* see texture_xforms */
+                    (u ? ss1 : ss0) = float(ct->width) / sample_w(*t);
+                    (u ? st1 : st0) = float(ct->height) / sample_h(*t);
+                } else {
+                    (u ? ss1 : ss0) = 1.0f / (ct->scaleS * sample_w(*t));
+                    (u ? st1 : st0) = 1.0f / (ct->scaleT * sample_h(*t));
+                }
+            } else {
+                (u ? ss1 : ss0) = (float)t->w / sample_w(*t);
+                (u ? st1 : st0) = (float)t->h / sample_h(*t);
             }
-            (u ? ss1 : ss0) = 1.0f / (ct->scaleS * sample_w(*t));
-            (u ? st1 : st0) = 1.0f / (ct->scaleT * sample_h(*t));
         }
     }
 
