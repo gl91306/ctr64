@@ -158,6 +158,7 @@ typedef struct {
 } PicaTev;
 
 void pica_tev_default(PicaTev *tev);          /* pass-through of PREVIOUS */
+void pica_tev_default_tail(int from_stage);   /* set stages from_stage..5 to default */
 void pica_tev(int stage, const PicaTev *tev);
 /* Combiner buffer: bit i of each mask makes stage i+1 (1..4) write its output into the buffer.
  * buffer_color is the buffer's initial value (0xAABBGGRR), usable as an extra constant. */

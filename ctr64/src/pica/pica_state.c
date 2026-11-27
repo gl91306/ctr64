@@ -28,6 +28,7 @@ static struct {
 
     u32 tev[6][5];
     bool tev_valid[6];
+    bool tev_default[6];
     u32 tev_buffer[2];
     bool tev_buffer_valid;
 
@@ -373,9 +374,34 @@ void pica_tev(int stage, const PicaTev *t)
         return;
     memcpy(S.tev[stage], r, sizeof(r));
     S.tev_valid[stage] = true;
+    S.tev_default[stage] = false;
     /* Stages 4 and 5 live after the fog registers. */
     int slot = stage < 4 ? stage : stage + 2;
     GPUCMD_AddIncrementalWrites(GPUREG_TEXENV0_SOURCE + slot * 8, r, 5);
+}
+
+void pica_tev_default_tail(int from_stage)
+{
+    static const u32 def_r[5] = {
+        GPU_TEVSOURCES(GPU_PREVIOUS, 0, 0) | ((u32)GPU_TEVSOURCES(GPU_PREVIOUS, 0, 0) << 16),
+        0,
+        GPU_REPLACE | ((u32)GPU_REPLACE << 16),
+        0xFFFFFFFFu,
+        0
+    };
+    for (int stage = from_stage; stage < 6; stage++) {
+        if (S.tev_default[stage])
+            continue;
+        if (S.tev_valid[stage] && !memcmp(def_r, S.tev[stage], sizeof(def_r))) {
+            S.tev_default[stage] = true;
+            continue;
+        }
+        memcpy(S.tev[stage], def_r, sizeof(def_r));
+        S.tev_valid[stage] = true;
+        S.tev_default[stage] = true;
+        int slot = stage < 4 ? stage : stage + 2;
+        GPUCMD_AddIncrementalWrites(GPUREG_TEXENV0_SOURCE + slot * 8, def_r, 5);
+    }
 }
 
 void pica_tev_buffer(u8 rgb_mask, u8 alpha_mask, u32 buffer_color)

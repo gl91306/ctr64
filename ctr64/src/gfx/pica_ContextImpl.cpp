@@ -2881,6 +2881,14 @@ void ContextImplPica::convert16(u32 id)
 
 void ContextImplPica::materialize(Fbo &f, int use)
 {
+    if (use == USE_DRAW && !g_fb16 && !g_shadow_heavy) {
+        Tex *c = tex(f.color), *d = tex(f.depth);
+        if (c && c->data && c->vram && !c->th_full && (!d || (d->data && d->vram))) {
+            if (m_drawTop > c->rows_used)
+                c->rows_used = m_drawTop;
+            return;
+        }
+    }
     if (g_fb16 && use == USE_DRAW)
         convert16(f.color);
     /* Short storage: a target like those made and deleted within a frame after a few draws gets
@@ -3806,13 +3814,18 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
         any = guard_out(pl, v[i]);
     if (!any)
         return nullptr;
-    /* worst case: a triangle clipped by 6 planes is a polygon of 9 vertices = 7 triangles */
-    GVtx *out = static_cast<GVtx *>(pica_frame_alloc(ntri * 21 * sizeof(GVtx), 16));
-    if (!out)
-        return nullptr;
-    u32 n = 0;
+    /* Clip into cached scratch and allocate only the exact emitted vertices from the linear pool. */
+    static std::vector<GVtx> guard_buf;
+    guard_buf.clear();
+    guard_buf.reserve(ntri * 3 + 32);
     for (u32 t = 0; t < ntri; t++) {
         const GVtx &a = v[vidx(t * 3)], &b = v[vidx(t * 3 + 1)], &c = v[vidx(t * 3 + 2)];
+        if (!guard_out(pl, a) && !guard_out(pl, b) && !guard_out(pl, c)) {
+            guard_buf.push_back(a);
+            guard_buf.push_back(b);
+            guard_buf.push_back(c);
+            continue;
+        }
         ClipV poly[2][9];
         int m = 3, cur = 0;
         poly[0][0] = to_clip(a);
@@ -3849,17 +3862,26 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
             cur ^= 1;
         }
         if (!clipped) {
-            out[n++] = a;
-            out[n++] = b;
-            out[n++] = c;
+            guard_buf.push_back(a);
+            guard_buf.push_back(b);
+            guard_buf.push_back(c);
             continue;
         }
         for (int i = 1; i + 1 < m; i++) {
-            out[n++] = from_clip(poly[cur][0]);
-            out[n++] = from_clip(poly[cur][i]);
-            out[n++] = from_clip(poly[cur][i + 1]);
+            guard_buf.push_back(from_clip(poly[cur][0]));
+            guard_buf.push_back(from_clip(poly[cur][i]));
+            guard_buf.push_back(from_clip(poly[cur][i + 1]));
         }
     }
+    const u32 n = (u32)guard_buf.size();
+    if (!n) {
+        count = 0;
+        return v; /* non-null with count==0: caller drops the draw */
+    }
+    GVtx *out = static_cast<GVtx *>(pica_frame_alloc(n * sizeof(GVtx), 16));
+    if (!out)
+        return nullptr;
+    memcpy(out, guard_buf.data(), n * sizeof(GVtx));
     count = n;
     return out;
 }
@@ -3891,9 +3913,34 @@ static GVtx *clamp_tile(GVtx *v, u32 &count, const u16 *idx, u32 nidx, GPU_Primi
         if (prim == GPU_TRIANGLES) { vi[0] = t*3; vi[1] = t*3+1; vi[2] = t*3+2; }
         else if (prim == GPU_TRIANGLE_FAN) { vi[0] = 0; vi[1] = t+1; vi[2] = t+2; }
         else { vi[0] = t; vi[1] = t+1; vi[2] = t+2; if (t & 1) std::swap(vi[0], vi[1]); }
+        GVtx tv[3] = { v[idx ? idx[vi[0]] : vi[0]], v[idx ? idx[vi[1]] : vi[1]], v[idx ? idx[vi[2]] : vi[2]] };
+        bool crosses = false, out_any = false;
+        for (int k = 0; k < 4; ++k) {
+            if (!active[k]) continue;
+            const float a = (&tv[0].s0)[k], b = (&tv[1].s0)[k], c = (&tv[2].s0)[k];
+            const float mn = std::min(a, std::min(b, c)), mx = std::max(a, std::max(b, c));
+            if (mn < lo[k] || mx > hi[k]) {
+                out_any = true;
+                if ((mn < lo[k] && mx > lo[k]) || (mn < hi[k] && mx > hi[k])) {
+                    crosses = true;
+                    break;
+                }
+            }
+        }
+        if (!crosses) {
+            if (out_any) {
+                for (int j = 0; j < 3; ++j)
+                    for (int k = 0; k < 4; ++k)
+                        if (active[k]) (&tv[j].s0)[k] = std::max(lo[k], std::min(hi[k], (&tv[j].s0)[k]));
+            }
+            output.push_back(tv[0]);
+            output.push_back(tv[1]);
+            output.push_back(tv[2]);
+            continue;
+        }
         Poly triangle;
         triangle.n = 3;
-        for (int j = 0; j < 3; ++j) triangle.v[j] = to_clip(v[idx ? idx[vi[j]] : vi[j]]);
+        for (int j = 0; j < 3; ++j) triangle.v[j] = to_clip(tv[j]);
         pieces.clear(); pieces.push_back(triangle);
         for (int k = 0; k < 4; ++k) {
             if (!active[k]) continue;
@@ -4366,8 +4413,8 @@ bool ContextImplPica::setupCombiner(bool rect)
     }
     for (int i = 0; i < used_stages; i++)
         pica_tev(i, &tev[i]);
-    for (int i = used_stages; i < pica_cmb::MAX_STAGES; i++)
-        pica_tev(i, &k_def);
+    if (used_stages < pica_cmb::MAX_STAGES)
+        pica_tev_default_tail(used_stages);
     pica_tev_buffer(buf_rgb, buf_a, buf_color);
     pica_alpha_test(alpha_test, alpha_greater ? GPU_GREATER : GPU_GEQUAL, alpha_ref);
     return true;
