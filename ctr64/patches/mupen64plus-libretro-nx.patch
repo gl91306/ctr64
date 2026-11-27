@@ -2484,7 +2484,7 @@ index e62ff60..aa89a0b 100644
  
  private:
 diff --git a/GLideN64/src/Textures.cpp b/GLideN64/src/Textures.cpp
-index abfdaa3..32ea371 100644
+index abfdaa3..9903c9b 100644
 --- a/GLideN64/src/Textures.cpp
 +++ b/GLideN64/src/Textures.cpp
 @@ -1,3 +1,4 @@
@@ -2500,7 +2500,23 @@ index abfdaa3..32ea371 100644
  #include "GBI.h"
  #include "RSP.h"
  #include "RDP.h"
-@@ -809,12 +811,49 @@ void TextureCache::_checkCacheSize()
+@@ -802,6 +804,15 @@ void TextureCache::_checkHdTexLimit()
+ 	}
+ }
+ 
++#ifdef __3DS__
++/* ctr64: 8-entry MRU direct cache in front of m_lruTextureLocations (skips unordered_map
++ * modulo/bucket chase + list::splice on hot textures). Cleared on any eviction or cache clear. */
++struct Ctr64TexMru { u64 crc; CachedTexture *tex; };
++static Ctr64TexMru g_ctr64_tex_mru[8];
++static u32 g_ctr64_tex_mru_next;
++static inline void ctr64_tex_mru_clear() { memset(g_ctr64_tex_mru, 0, sizeof(g_ctr64_tex_mru)); }
++#endif
++
+ void TextureCache::_checkCacheSize()
+ {
+ 	size_t m_maxCacheSize = MaxTxCacheSize;
+@@ -809,11 +820,52 @@ void TextureCache::_checkCacheSize()
  		CachedTexture& clsTex = m_textures.back();
  		if (clsTex.bHDTexture)
  			m_hdTexCacheSize -= clsTex.textureBytes;
@@ -2508,9 +2524,12 @@ index abfdaa3..32ea371 100644
  		gfxContext.deleteTexture(clsTex.name);
  		m_lruTextureLocations.erase(clsTex.crc);
  		m_textures.pop_back();
- 	}
- }
- 
++#ifdef __3DS__
++		ctr64_tex_mru_clear();
++#endif
++	}
++}
++
 +#ifdef __3DS__
 +/* ctr64: the cache is limited by count only, and the 3DS's GPU memory is small: a game that
 + * uploads many large images (Command & Conquer's 320x240 screens) fills it and then every new
@@ -2532,7 +2551,8 @@ index abfdaa3..32ea371 100644
 +		gfxContext.deleteTexture(it->name);
 +		m_lruTextureLocations.erase(it->crc);
 +		m_textures.erase(it);
-+	}
++		ctr64_tex_mru_clear();
+ 	}
 +	return freed;
 +}
 +
@@ -2544,13 +2564,12 @@ index abfdaa3..32ea371 100644
 +	 * there but in pieces, between them */
 +	freed += depthBufferList().evictOld(ctr64_frame_now(), 30);
 +	return freed;
-+}
+ }
 +#endif
-+
+ 
  CachedTexture * TextureCache::_addTexture(u64 _crc64)
  {
- 	if (m_curUnpackAlignment == 0)
-@@ -911,8 +950,11 @@ void _calcTileSizes(u32 _t, TileSizes & _sizes, gDPTile * _pLoadTile)
+@@ -911,8 +963,11 @@ void _calcTileSizes(u32 _t, TileSizes & _sizes, gDPTile * _pLoadTile)
  		const TextureLoadParameters & loadParams =
  			ImageFormat::get().tlp[gDP.otherMode.textureLUT][pTile->size][pTile->format];
  
@@ -2564,7 +2583,7 @@ index abfdaa3..32ea371 100644
  
  		int mask_width = (pTile->masks == 0) ? (tile_width) : (1 << pTile->masks);
  		int mask_height = (pTile->maskt == 0) ? (tile_height) : (1 << pTile->maskt);
-@@ -945,6 +987,18 @@ void _calcTileSizes(u32 _t, TileSizes & _sizes, gDPTile * _pLoadTile)
+@@ -945,6 +1000,18 @@ void _calcTileSizes(u32 _t, TileSizes & _sizes, gDPTile * _pLoadTile)
  					pTile->maskt == 0) ?
  					_sizes.clampHeight :
  					height;
@@ -2583,7 +2602,7 @@ index abfdaa3..32ea371 100644
  }
  
  void TextureCache::_updateCachedTexture(const GHQTexInfo & _info, CachedTexture *_pTexture, u16 widthOrg, u16 heightOrg)
-@@ -1058,6 +1112,14 @@ void TextureCache::_loadBackground(CachedTexture *pTexture)
+@@ -1058,6 +1125,14 @@ void TextureCache::_loadBackground(CachedTexture *pTexture)
  	pSwapped = (u8*)malloc(numBytes);
  	if (pSwapped == nullptr)
  		return;
@@ -2598,7 +2617,7 @@ index abfdaa3..32ea371 100644
  	UnswapCopyWrap(RDRAM, gSP.bgImage.address, pSwapped, 0, RDRAMSize, numBytes);
  	pDest = (u32*)malloc(pTexture->textureBytes);
  	if (pDest == nullptr) {
-@@ -1070,6 +1132,35 @@ void TextureCache::_loadBackground(CachedTexture *pTexture)
+@@ -1070,6 +1145,35 @@ void TextureCache::_loadBackground(CachedTexture *pTexture)
  	clampTClamp = pTexture->height - 1;
  
  	j = 0;
@@ -2634,7 +2653,7 @@ index abfdaa3..32ea371 100644
  	for (y = 0; y < pTexture->height; y++) {
  		ty = min(y, (u32)clampTClamp);
  
-@@ -1358,6 +1449,44 @@ void TextureCache::_getTextureDestData(CachedTexture& tmptex,
+@@ -1358,6 +1462,44 @@ void TextureCache::_getTextureDestData(CachedTexture& tmptex,
  	} else {
  		j = 0;
  		const u32 tMemMask = gDP.otherMode.textureLUT == G_TT_NONE ? 0x1FF : 0xFF;
@@ -2679,7 +2698,7 @@ index abfdaa3..32ea371 100644
  		for (y = 0; y < tmptex.height; ++y) {
  			ty = min(y, clampTClamp) & maskTMask;
  
-@@ -1373,6 +1502,7 @@ void TextureCache::_getTextureDestData(CachedTexture& tmptex,
+@@ -1373,6 +1515,7 @@ void TextureCache::_getTextureDestData(CachedTexture& tmptex,
  					((u16*)pDest)[j++] = GetTexel(tmemOffset, tx, i, tmptex.palette);
  			}
  		}
@@ -2687,7 +2706,7 @@ index abfdaa3..32ea371 100644
  	}
  }
  
-@@ -1399,6 +1529,7 @@ void doubleTexture(T* pTex, u32 width, u32 height)
+@@ -1399,6 +1542,7 @@ void doubleTexture(T* pTex, u32 width, u32 height)
  
  void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
  {
@@ -2695,7 +2714,7 @@ index abfdaa3..32ea371 100644
  	u64 ricecrc = 0;
  	u64 strongcrc = 0;
  	if (_loadHiresTexture(_tile, _pTexture, ricecrc, strongcrc))
-@@ -1480,7 +1611,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
+@@ -1480,7 +1624,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
  				const u16 texHeight = tmptex.height;
  				tmptex.width = mipTile.lrs - mipTile.uls + 1;
  				tmptex.height = mipTile.lrt - mipTile.ult + 1;
@@ -2704,7 +2723,7 @@ index abfdaa3..32ea371 100644
  				if (sizeShift == 2)
  					doubleTexture<u32>(m_tempTextureHolder.data(), tmptex.width, tmptex.height);
  				else
-@@ -1488,7 +1619,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
+@@ -1488,7 +1632,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
  				tmptex.width = texWidth;
  				tmptex.height = texHeight;
  			} else {
@@ -2713,7 +2732,7 @@ index abfdaa3..32ea371 100644
  			}
  		}
  
-@@ -1606,6 +1737,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
+@@ -1606,6 +1750,7 @@ void TextureCache::_loadFast(u32 _tile, CachedTexture *_pTexture)
  
  void TextureCache::_loadAccurate(u32 _tile, CachedTexture *_pTexture)
  {
@@ -2721,7 +2740,7 @@ index abfdaa3..32ea371 100644
  	u64 ricecrc = 0;
  	u64 strongcrc = 0;
  	if (_loadHiresTexture(_tile, _pTexture, ricecrc, strongcrc))
-@@ -1736,7 +1868,10 @@ void TextureCache::_loadAccurate(u32 _tile, CachedTexture *_pTexture)
+@@ -1736,7 +1881,10 @@ void TextureCache::_loadAccurate(u32 _tile, CachedTexture *_pTexture)
  	else
  	{
  		getLoadParams(tmptex.format, tmptex.size);
@@ -2733,7 +2752,7 @@ index abfdaa3..32ea371 100644
  
  		if ((config.generalEmulation.hacks&hack_LoadDepthTextures) != 0 && gDP.colorImage.address == gDP.depthImageAddress) {
  			_loadDepthTexture(_pTexture, (u16*)m_tempTextureHolder.data());
-@@ -1835,6 +1970,9 @@ struct TextureParams
+@@ -1835,6 +1983,9 @@ struct TextureParams
  	u32 flags;
  };
  
@@ -2743,7 +2762,7 @@ index abfdaa3..32ea371 100644
  static
  u64 _calculateCRC(u32 _t, const TextureParams & _params, u32 _bytes)
  {
-@@ -1853,13 +1991,69 @@ u64 _calculateCRC(u32 _t, const TextureParams & _params, u32 _bytes)
+@@ -1853,13 +2004,79 @@ u64 _calculateCRC(u32 _t, const TextureParams & _params, u32 _bytes)
  	if (!rgba32 && (tileTmemInBytes + _bytes > maxBytes))
  		_bytes = maxBytes - tileTmemInBytes;
  	u64 crc = UINT64_MAX;
@@ -2779,13 +2798,19 @@ index abfdaa3..32ea371 100644
  		src = (u64*)&TMEM[(gSP.textureTile[_t]->tmem + 256) & 0x1FF];
  		crc = CRC_Calculate(crc, src, _bytes);
  	}
+-
 +#endif
- 
++
 +#ifdef __3DS__
-+	/* ctr64: the small items in one hash call (each call has a fixed cost of two XXH32 runs);
-+	 * the key only indexes the in-memory cache. Tagged so that items cannot run together. */
-+	u32 tail[8];
-+	u32 n = 0;
++	/* ctr64: inline 64-bit mix of small tail metadata (avoids a full CRC_Calculate call on every hit). */
++	u32 ha = static_cast<u32>(crc);
++	u32 hb = static_cast<u32>(crc >> 32);
++	auto mix = [&](u32 v) {
++		ha = ((ha ^ v) * 0x9E3779B1U);
++		ha = (ha << 13) | (ha >> 19);
++		hb = ((hb + v) * 0x85EBCA77U);
++		hb = (hb << 11) | (hb >> 21);
++	};
 +	if (gDP.otherMode.textureLUT != G_TT_NONE || gSP.textureTile[_t]->format == G_IM_FMT_CI) {
 +		u64 pal = 0;
 +		bool usePal = true;
@@ -2796,24 +2821,29 @@ index abfdaa3..32ea371 100644
 +		else
 +			usePal = false;
 +		if (usePal) {
-+			tail[n++] = 1;
-+			tail[n++] = static_cast<u32>(pal);
-+			tail[n++] = static_cast<u32>(pal >> 32);
++			mix(1u);
++			mix(static_cast<u32>(pal));
++			mix(static_cast<u32>(pal >> 32));
 +		}
 +	}
 +	if (config.generalEmulation.enableLOD != 0 && gSP.texture.level > 1 && _t > 0) {
-+		tail[n++] = 2;
-+		tail[n++] = gSP.texture.level;
++		mix(2u);
++		mix(gSP.texture.level);
 +	}
 +	static_assert(sizeof(_params) == 8, "TextureParams");
-+	memcpy(&tail[n], &_params, sizeof(_params));
-+	n += 2;
-+	crc = CRC_Calculate(crc, tail, n * 4);
++	u32 p0, p1;
++	memcpy(&p0, &_params, 4);
++	memcpy(&p1, reinterpret_cast<const u8 *>(&_params) + 4, 4);
++	mix(p0);
++	mix(p1);
++	ha ^= ha >> 15; ha *= 0x85EBCA77U; ha ^= ha >> 13; ha *= 0xC2B2AE3DU; ha ^= ha >> 16;
++	hb ^= hb >> 15; hb *= 0x85EBCA77U; hb ^= hb >> 13; hb *= 0xC2B2AE3DU; hb ^= hb >> 16;
++	crc = (static_cast<u64>(hb) << 32) | ha;
 +#else
  	if (gDP.otherMode.textureLUT != G_TT_NONE || gSP.textureTile[_t]->format == G_IM_FMT_CI) {
  		if (gSP.textureTile[_t]->size == G_IM_SIZ_4b)
  			crc = CRC_Calculate( crc, &gDP.paletteCRC16[gSP.textureTile[_t]->palette], sizeof(u64) );
-@@ -1871,6 +2065,7 @@ u64 _calculateCRC(u32 _t, const TextureParams & _params, u32 _bytes)
+@@ -1871,6 +2088,7 @@ u64 _calculateCRC(u32 _t, const TextureParams & _params, u32 _bytes)
  		crc = CRC_Calculate(crc, &gSP.texture.level, 4);
  
  	crc = CRC_Calculate(crc, &_params, sizeof(_params));
@@ -2821,7 +2851,7 @@ index abfdaa3..32ea371 100644
  
  	return crc;
  }
-@@ -1960,6 +2155,14 @@ void TextureCache::activateMSDummy(u32 _t)
+@@ -1960,6 +2178,14 @@ void TextureCache::activateMSDummy(u32 _t)
  
  void TextureCache::_updateBackground()
  {
@@ -2836,7 +2866,17 @@ index abfdaa3..32ea371 100644
  	u32 numBytes = gSP.bgImage.width * gSP.bgImage.height << gSP.bgImage.size >> 1;
  	u64 crc;
  
-@@ -2063,6 +2266,7 @@ void TextureCache::toggleDumpTex()
+@@ -2046,6 +2272,9 @@ void TextureCache::clear()
+ 	m_textures.clear();
+ 	m_lruTextureLocations.clear();
+ 	m_hdTexCacheSize = 0u;
++#ifdef __3DS__
++	ctr64_tex_mru_clear();
++#endif
+ }
+ 
+ void TextureCache::toggleDumpTex()
+@@ -2063,6 +2292,7 @@ void TextureCache::toggleDumpTex()
  
  void TextureCache::update(u32 _t)
  {
@@ -2844,7 +2884,7 @@ index abfdaa3..32ea371 100644
  	const gDPTile * pTile = gSP.textureTile[_t];
  	switch (pTile->textureMode) {
  	case TEXTUREMODE_BGIMAGE:
-@@ -2110,7 +2314,11 @@ void TextureCache::update(u32 _t)
+@@ -2110,13 +2340,28 @@ void TextureCache::update(u32 _t)
  	params.width = sizes.width;
  	params.height = sizes.height;
  
@@ -2857,7 +2897,36 @@ index abfdaa3..32ea371 100644
  
  	if (current[_t] != nullptr && current[_t]->crc == crc) {
  		activateTexture(_t, current[_t]);
-@@ -2135,7 +2343,10 @@ void TextureCache::update(u32 _t)
+ 		return;
+ 	}
+ 
++#ifdef __3DS__
++	for (int m = 0; m < 8; ++m) {
++		CachedTexture *mt = g_ctr64_tex_mru[m].tex;
++		if (mt != nullptr && g_ctr64_tex_mru[m].crc == crc && mt->width == sizes.width && mt->height == sizes.height) {
++			activateTexture(_t, mt);
++			m_hits++;
++			return;
++		}
++	}
++#endif
++
+ 	Texture_Locations::iterator locations_iter = m_lruTextureLocations.find(crc);
+ 	if (locations_iter != m_lruTextureLocations.end()) {
+ 		Textures::iterator iter = locations_iter->second;
+@@ -2128,6 +2373,11 @@ void TextureCache::update(u32 _t)
+ 			assert(currentTex.format == pTile->format);
+ 			assert(currentTex.size == pTile->size);
+ 
++#ifdef __3DS__
++			Ctr64TexMru &slot = g_ctr64_tex_mru[g_ctr64_tex_mru_next++ & 7];
++			slot.crc = crc;
++			slot.tex = &currentTex;
++#endif
+ 			activateTexture(_t, &currentTex);
+ 			m_hits++;
+ 			return;
+@@ -2135,9 +2385,15 @@ void TextureCache::update(u32 _t)
  
  		if (currentTex.bHDTexture)
  			m_hdTexCacheSize -= currentTex.textureBytes;
@@ -2868,7 +2937,12 @@ index abfdaa3..32ea371 100644
 +		}
  		m_lruTextureLocations.erase(locations_iter);
  		m_textures.erase(iter);
++#ifdef __3DS__
++		ctr64_tex_mru_clear();
++#endif
  	}
+ 
+ 	m_misses++;
 diff --git a/GLideN64/src/Textures.h b/GLideN64/src/Textures.h
 index 9a2b8ab..338a90a 100644
 --- a/GLideN64/src/Textures.h

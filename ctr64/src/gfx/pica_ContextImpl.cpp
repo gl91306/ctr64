@@ -2476,6 +2476,29 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->dirty = true;
                 t->gen++;
                 return;
+            } else if ((p.x & 7) == 0 && (p.width & 7) == 0 && (p.y & 7) == 0 && (p.height & 7) == 0 &&
+                       p.x + p.width <= t->tw && p.y + p.height <= t->th) {
+                /* Tile-aligned sub-rect (e.g. 320x240 RDRAMtoColorBuffer into 640x512 texture when not in flight):
+                 * write tile rows directly with write_full, skipping m_scratch/fetch_all_fast/fits_all/writeTexels. */
+                Ctr64ProfScope write_scope(39);
+                const u32 r_lo = t->th - (p.y + p.height);
+                const u32 tr0 = r_lo >> 3, ntr = p.height >> 3;
+                const u32 tx0 = p.x >> 3;
+                const u32 row_bytes = (u32)(t->tw >> 3) * 256u;
+                u8 *base = static_cast<u8 *>(t->data) + tr0 * row_bytes + tx0 * 256u;
+                for (u32 r = 0; r < ntr; r++) {
+                    Tex strip = *t;
+                    strip.tw = (u16)p.width;
+                    strip.th = 8;
+                    strip.data = base + r * row_bytes;
+                    const u32 gl_y = (ntr - 1 - r) * 8;
+                    write_full<GPU_RGBA8, true, u32>(strip, src32 + (size_t)gl_y * p.width, p.width, 8, p.width);
+                }
+                t->drawn = t->ever = true;
+                pica_cache_flush(base, (ntr - 1) * row_bytes + (p.width >> 3) * 256u);
+                t->dirty = true;
+                t->gen++;
+                return;
             }
         }
     }
@@ -4477,10 +4500,6 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
 
     vtx_scope.end();
-    /* Any vertex outside the guard band? Tested here on the converted vertices (each once):
-     * the band's planes are linear in clip space, and every vertex made below (index expansion,
-     * shade subdivision: points between two vertices with w > 0) lies inside when these do, so
-     * guard_clip need not look at the many more vertices drawn. */
     bool guardAny = false;
     if (mode == DM_TRIANGLES && !g_noguard) {
         float pl[GB_PLANES][3];
@@ -4493,7 +4512,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
                 if (!expand || m_idxUsed[i] == m_idxGen)
                     guardAny = guard_out(pl, v[i]);
         }
-        if (guardAny) { /* stats.log: draws cut at the far w limit (GB_WFAR) */
+        if (guardAny) {
             const u32 nv = compact ? compactCount : p.verticesCount;
             for (u32 i = 0; i < nv; i++)
                 if ((!expand || m_idxUsed[i] == m_idxGen) && v[i].w > GB_WFAR) {
