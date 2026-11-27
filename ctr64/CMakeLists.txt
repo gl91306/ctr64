@@ -54,6 +54,8 @@ set_source_files_properties(src/rom_stream.c PROPERTIES INCLUDE_DIRECTORIES
   ${CMAKE_SOURCE_DIR}/third_party/mupen64plus-libretro-nx/mupen64plus-core/subprojects/md5)
 # libctru's own struct layouts (1-byte enums); see src/ctru_abi.c
 set_source_files_properties(src/ctru_abi.c PROPERTIES COMPILE_OPTIONS -fshort-enums)
+set_source_files_properties(src/pica/pica.c src/pica/pica_state.c src/gfx_async.c src/audio_async.c
+  PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fomit-frame-pointer")
 target_compile_options(ctr64 PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
 target_link_libraries(ctr64 PRIVATE ctr64_shaders_bin ctr64_gliden64 ctr64_core ctr64_gliden64 stdc++
   curl mbedtls mbedx509 mbedcrypto png z) # box art downloads (src/boxart.c): devkitPro 3ds-curl, 3ds-mbedtls

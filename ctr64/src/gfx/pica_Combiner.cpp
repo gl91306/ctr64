@@ -523,6 +523,50 @@ void compile(u64 mux, u32 cycle_type, Program &out)
             out.lossy = true;
         }
     }
+    {
+        bool complex_prim = false;
+        auto scan_gci = [&](u8 g, bool plain_in) {
+            switch (g) {
+            case G_GCI_PRIMITIVE:
+            case G_GCI_PRIMITIVE_ALPHA:
+                out.used_colors |= 1u;
+                if (!plain_in)
+                    complex_prim = true;
+                break;
+            case G_GCI_ENVIRONMENT:
+            case G_GCI_ENV_ALPHA:
+                out.used_colors |= 2u;
+                break;
+            case G_GCI_PRIM_LOD_FRAC:
+                out.used_colors |= 4u;
+                break;
+            case G_GCI_CENTER:
+            case G_GCI_SCALE:
+            case G_GCI_K4:
+            case G_GCI_K5:
+                out.used_colors |= 8u;
+                break;
+            default:
+                break;
+            }
+        };
+        auto scan_kref = [&](const KRef &k) {
+            if (k.op == KRef::K_NONE)
+                return;
+            const bool plain = (k.op == KRef::K_IN);
+            scan_gci(k.g1, plain);
+            if (!plain) {
+                scan_gci(k.g2, false);
+                scan_gci(k.g3, false);
+                scan_gci(k.g4, false);
+            }
+        };
+        for (int i = 0; i < out.n; i++) {
+            scan_kref(out.st[i].k_rgb);
+            scan_kref(out.st[i].k_a);
+        }
+        out.prim_vtx_ok = !out.uses_shade && (out.used_colors & 1u) != 0 && !complex_prim;
+    }
     log_program(mux, cycle_type, cc, ac, ncycles, out);
 }
 

@@ -284,7 +284,7 @@ bool g_fullshadow; /* dev switch fullshadow.txt: shadow copies take every row (s
 bool g_noalpha1;   /* dev switch noalpha1.txt: alpha compare on the output alpha (setupCombiner) */
 bool g_noshdraw;   /* dev switch noshdraw.txt: shadow copies by the transfer engine only (shadowDraw) */
 bool g_shcheck;    /* dev switch shcheck.txt (Azahar): each shadow draw checked against a transfer copy */
-extern char g_shdraw_report[48]; /* shadowDrawTest result, for stats.log */
+extern char g_shdraw_report[64]; /* shadowDrawTest result, for stats.log */
 bool g_shazflush;  /* dev switch shazflush.txt (Azahar): source rows written back before a shadow draw */
 bool g_shflip;     /* dev switch shflip.txt: shadow draws with the texture rows the other way round */
 bool g_nodrawnrows; /* dev switch nodrawnrows.txt: a draw makes its target's shadows stale (noteDrawnRows) */
@@ -1336,11 +1336,15 @@ private:
         u32 blend[4], blendColor, depthFunc;
         s32 sc[4], vp[4];
         f32 colors[16]; /* prim, env, fog, blendColor */
+        f32 primLod;
+        u8 colMask;     /* bit 0: prim, 1: env, 2: fog, 3: blendColor, 4: primLod */
+        bool primVtx;   /* PRIM/PRIM_ALPHA routed via GVtx::c (GPU_PRIMARY_COLOR) */
         bool enBlend, enDepth, depthWrite, enScissor, enPolyOffset, usesTex0, usesTex1;
         float ss0, st0, ss1, st1, bs0, bt0, bs1, bt1, offset;
         bool vpzSet;
         float vpzA, vpzB;
     };
+    bool m_rectPrimVtx = false;
     RectBatchKey m_rbKey{};
     GVtx m_rbVerts[256 * 4];
     u32 m_rbCount = 0;
@@ -3360,17 +3364,18 @@ void *ContextImplPica::shadowOf(u32 id, Tex &t, bool &copied, TileRect need, con
  * pica_state_save/restore put them back for the draw being set up. RGBA8 only. Dev switches:
  * noshdraw.txt off; shcheck.txt compares each with a transfer copy (shcheck.log); shflip.txt. */
 static const u32 k_shdraw_quads = 4096;
-static const u32 k_shdraw_max_bytes = 192 * 1024; /* larger copies: by transfer */
+static const u32 k_shdraw_max_bytes = 384 * 1024; /* 1x framebuffers stay in-cmdlist; 2x AA (~1.5 MB) stays transfer */
 
-char g_shdraw_report[48] = "";
+char g_shdraw_report[64] = "";
 
-/* Before the first shadow draw: one of a 768x64 texture of known texels (written by the CPU, so
- * Azahar reads it from memory too), whole and a part of it, read back and compared word for word;
- * rows the other way round (shflip) if not. Shadow draws stay off unless one passes. stats.log
- * "frame buffer storage". Returns 2 passed, 3 failed. */
+/* Before the first shadow draw: one of a 384x64 texture of known texels into a 512x64 shadow
+ * (real PICA200 hardware rejects 1024-wide render targets and writes 0 pixels, whereas sw <= 512
+ * covers all 1x N64 framebuffers cleanly), whole and a part of it, read back and compared word
+ * for word; rows the other way round (shflip) if not. Shadow draws stay off unless one passes.
+ * stats.log "frame buffer storage". Returns 2 passed, 3 failed. */
 int ContextImplPica::shadowDrawTest()
 {
-    const u16 tw = 768, th = 64, sw = 1024;
+    const u16 tw = 384, th = 64, sw = 512;
     const u32 sbytes = (u32)tw * th * 4, dbytes = (u32)sw * th * 4;
     /* where the game's textures go too: the linear heap, else the New 3DS reserve (Banjo-Tooie
      * with anti-aliasing: the linear heap had no 450 KB left) */
@@ -3397,7 +3402,7 @@ int ContextImplPica::shadowDrawTest()
             g_shflip = flip ? !keep_flip : keep_flip;
             bad = 0;
             for (int part = 0; part < 2; part++) {
-                const TileRect need = part ? TileRect{10, 40, 3, 6} : TileRect{0, 96, 0, 8};
+                const TileRect need = part ? TileRect{6, 30, 3, 6} : TileRect{0, 48, 0, 8};
                 memset(dst, 0, dbytes);
                 pica_cache_flush(dst, dbytes);
                 if (!shadowDraw(dst, sw, tt, need)) {
@@ -3458,7 +3463,7 @@ int ContextImplPica::shadowDrawTest()
 bool ContextImplPica::shadowDraw(void *dst, u16 sw, const Tex &t, TileRect need, u16 th16)
 {
     const u32 bpp = t.bpp;
-    if (g_noshdraw || (t.fmt != GPU_RGBA8 && t.fmt != GPU_RGBA5551) || !m_shader.vertexShader || sw > 1024 || t.th > 1024)
+    if (g_noshdraw || (t.fmt != GPU_RGBA8 && t.fmt != GPU_RGBA5551) || !m_shader.vertexShader || sw > 512 || t.th > 1024)
         return false;
     /* the test needs ~450 KB of linear memory at once: Banjo-Tooie had none free at its first
      * copy, and the draws stayed off for the session (82 transfer jobs a second). Without the
@@ -3576,7 +3581,7 @@ bool ContextImplPica::shadowDraw(void *dst, u16 sw, const Tex &t, TileRect need,
     rt.color_fmt = th16 || t.fmt == GPU_RGBA5551 ? GPU_RB_RGBA5551 : GPU_RB_RGBA8;
     pica_bind_target(&rt); /* flushes what the draws so far left in the framebuffer cache */
     pica_viewport(0, 0, sw, sh);
-    pica_scissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    pica_scissor(GPU_SCISSOR_NORMAL, 0, 0, sw, sh);
     pica_depth_test(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     pica_depth_map(-1.0f, 0.0f);
     pica_cull(GPU_CULL_NONE);
@@ -4320,7 +4325,7 @@ bool ContextImplPica::setupCombiner(bool rect)
     m_tileClamp[0] = m_tileClamp[1] = m_tileClamp[2] = m_tileClamp[3] = false;
     CRUMB("gfx: setupCombiner");
     m_shadowBound[0] = m_shadowBound[1] = nullptr;
-    (void)rect;
+    m_rectPrimVtx = false;
     static PicaTev k_def;
     static bool k_def_init = false;
     if (!k_def_init) {
@@ -4353,19 +4358,50 @@ bool ContextImplPica::setupCombiner(bool rect)
         break;
     default: {
         const pica_cmb::Program &pr = static_cast<const PicaCombinerProgram *>(m_program)->tev();
+        const u32 cycle0 = gDP.otherMode.cycleType;
+        const bool fog0 = config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1;
+        /* For G_TEXRECT draws (no per-vertex shade, no fog), route PRIM/PRIM_ALPHA through
+         * GPU_PRIMARY_COLOR (GVtx::c) so consecutive G_SETPRIMCOLOR changes stay inside RectBatch. */
+        const bool usePrimVtx = rect && pr.prim_vtx_ok && cycle0 != G_CYC_FILL && !fog0;
+        m_rectPrimVtx = usePrimVtx;
         int n = pr.n;
         for (int i = 0; i < n; i++) {
             const pica_cmb::Stage &s = pr.st[i];
             PicaTev &t = tev[i];
-            t.src_rgb = GPU_TEVSOURCES(s.src_rgb[0], s.src_rgb[1], s.src_rgb[2]);
-            t.src_alpha = GPU_TEVSOURCES(s.src_a[0], s.src_a[1], s.src_a[2]);
-            t.op_rgb = GPU_TEVOPERANDS(s.op_rgb[0], s.op_rgb[1], s.op_rgb[2]);
-            t.op_alpha = GPU_TEVOPERANDS(s.op_a[0], s.op_a[1], s.op_a[2]);
+            u8 srgb[3] = {s.src_rgb[0], s.src_rgb[1], s.src_rgb[2]};
+            u8 orgb[3] = {s.op_rgb[0], s.op_rgb[1], s.op_rgb[2]};
+            u8 sa[3] = {s.src_a[0], s.src_a[1], s.src_a[2]};
+            u8 oa[3] = {s.op_a[0], s.op_a[1], s.op_a[2]};
+            pica_cmb::KRef krgb = s.k_rgb, ka = s.k_a;
+            if (usePrimVtx) {
+                if (krgb.op == pica_cmb::KRef::K_IN &&
+                    (krgb.g1 == G_GCI_PRIMITIVE || krgb.g1 == G_GCI_PRIMITIVE_ALPHA)) {
+                    const u8 baseOp = krgb.g1 == G_GCI_PRIMITIVE_ALPHA ? GPU_TEVOP_RGB_SRC_ALPHA : GPU_TEVOP_RGB_SRC_COLOR;
+                    for (int k = 0; k < 3; k++) {
+                        if (srgb[k] == GPU_CONSTANT) {
+                            srgb[k] = GPU_PRIMARY_COLOR;
+                            orgb[k] = (u8)(baseOp | (orgb[k] & 1));
+                        }
+                    }
+                    krgb = pica_cmb::KRef();
+                }
+                if (ka.op == pica_cmb::KRef::K_IN && ka.g1 == G_GCI_PRIMITIVE_ALPHA) {
+                    for (int k = 0; k < 3; k++) {
+                        if (sa[k] == GPU_CONSTANT)
+                            sa[k] = GPU_PRIMARY_COLOR;
+                    }
+                    ka = pica_cmb::KRef();
+                }
+            }
+            t.src_rgb = GPU_TEVSOURCES(srgb[0], srgb[1], srgb[2]);
+            t.src_alpha = GPU_TEVSOURCES(sa[0], sa[1], sa[2]);
+            t.op_rgb = GPU_TEVOPERANDS(orgb[0], orgb[1], orgb[2]);
+            t.op_alpha = GPU_TEVOPERANDS(oa[0], oa[1], oa[2]);
             t.func_rgb = s.func_rgb;
             t.func_alpha = s.func_a;
             t.scale_rgb = s.scale_rgb;
             t.scale_alpha = s.scale_a;
-            t.color = pica_cmb::constant(s.k_rgb, s.k_a);
+            t.color = pica_cmb::constant(krgb, ka);
         }
         /* GLSL backend's uFbMonochrome mode 1: an 8-bit frame buffer sampled as a texture reads
          * its red channel into all four (vec4(name.r)), alpha included. Blast Corps renders its
@@ -4883,12 +4919,12 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
  * fog factor, which GL interpolates perspective-correctly, in clip space.
  * Along an edge with w ratio r the two weights differ by at most (r - 1) / (2 (r + 1)), so the
  * shade error is bounded by that times the largest channel difference between the vertices. */
-const float k_shade_max_error = 1.5f; /* colour levels (of 255) */
-const int k_shade_max_depth = 4;
+const float k_shade_max_error = 4.0f; /* colour levels (of 255; tighter than 5-bit N64 RGB5551) */
+const int k_shade_max_depth = 3;
 /* A piece this small on screen (pixels of the render target, both directions) is not split: the
  * shade error inside it is a level or two over a few pixels. Without it every floor triangle of
  * Donkey Kong 64's intro went to 256 pieces (HW: 1 M triangles/s, 60-70 ms/frame, 25% speed). */
-const float k_shade_min_px = 16.0f;
+const float k_shade_min_px = 24.0f;
 /* at most this many triangles a frame come out of the subdivision; past it draws go as they are */
 const u32 k_shade_frame_budget = 6000;
 
@@ -5174,19 +5210,30 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             if ((t0 && t0->gen != m_rbKey.gen0) || (t1 && t1->gen != m_rbKey.gen1))
                 match = false;
         }
-        if (match) {
-            const f32 curCol[16] = {
-                gDP.primColor.r, gDP.primColor.g, gDP.primColor.b, gDP.primColor.a,
-                gDP.envColor.r, gDP.envColor.g, gDP.envColor.b, gDP.envColor.a,
-                gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a,
-                gDP.blendColor.r, gDP.blendColor.g, gDP.blendColor.b, gDP.blendColor.a
-            };
-            if (memcmp(curCol, m_rbKey.colors, sizeof(curCol)) != 0)
+        if (match && m_rbKey.colMask) {
+            if ((m_rbKey.colMask & 1u) &&
+                (gDP.primColor.r != m_rbKey.colors[0] || gDP.primColor.g != m_rbKey.colors[1] ||
+                 gDP.primColor.b != m_rbKey.colors[2] || gDP.primColor.a != m_rbKey.colors[3]))
+                match = false;
+            if (match && (m_rbKey.colMask & 2u) &&
+                (gDP.envColor.r != m_rbKey.colors[4] || gDP.envColor.g != m_rbKey.colors[5] ||
+                 gDP.envColor.b != m_rbKey.colors[6] || gDP.envColor.a != m_rbKey.colors[7]))
+                match = false;
+            if (match && (m_rbKey.colMask & 4u) &&
+                (gDP.fogColor.r != m_rbKey.colors[8] || gDP.fogColor.g != m_rbKey.colors[9] ||
+                 gDP.fogColor.b != m_rbKey.colors[10] || gDP.fogColor.a != m_rbKey.colors[11]))
+                match = false;
+            if (match && (m_rbKey.colMask & 8u) &&
+                (gDP.blendColor.r != m_rbKey.colors[12] || gDP.blendColor.g != m_rbKey.colors[13] ||
+                 gDP.blendColor.b != m_rbKey.colors[14] || gDP.blendColor.a != m_rbKey.colors[15]))
+                match = false;
+            if (match && (m_rbKey.colMask & 16u) && gDP.primColor.l != m_rbKey.primLod)
                 match = false;
         }
         if (match) {
             const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
-            const u8 rc[4] = {to_u8(gDP.rectColor.r), to_u8(gDP.rectColor.g), to_u8(gDP.rectColor.b), to_u8(gDP.rectColor.a)};
+            const gDPInfo::Color &vc = m_rbKey.primVtx ? gDP.primColor : gDP.rectColor;
+            const u8 rc[4] = {to_u8(vc.r), to_u8(vc.g), to_u8(vc.b), to_u8(vc.a)};
             GVtx *q = m_rbVerts + m_rbCount * 4;
             for (u32 i = 0; i < 4; i++) {
                 const RectVertex &s = p.vertices[i];
@@ -5328,14 +5375,17 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
 
     const bool native = config.frameBufferEmulation.nativeResFactor == 1 && config.video.multisampling == 0;
     const float offset = (config.generalEmulation.enableInaccurateTextureCoordinates == 0 && native) ? 0.5f : 0.0f;
-    const u8 rc[4] = {to_u8(gDP.rectColor.r), to_u8(gDP.rectColor.g), to_u8(gDP.rectColor.b), to_u8(gDP.rectColor.a)};
+    const gDPInfo::Color &vc = (!special && m_rectPrimVtx) ? gDP.primColor : gDP.rectColor;
+    const u8 rc[4] = {to_u8(vc.r), to_u8(vc.g), to_u8(vc.b), to_u8(vc.a)};
     const ViewportZ vpz;
     const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
 
     /* Batch consecutive identical-state 4-vertex N64 rects (e.g. Mario Tennis 128-rect grid,
      * HUD/scoreboard strips) into one indexed draw call when there is no render-target feedback. */
+    const pica_cmb::Program *cmbPr = (!special && m_program) ? &static_cast<const PicaCombinerProgram *>(m_program)->tev() : nullptr;
     if (p.verticesCount == 4 && mode == DM_TRIANGLE_STRIP && !special && !draw_log() && !pica_gputime &&
-        !m_tileClamp[0] && !m_tileClamp[1] && !m_tileClamp[2] && !m_tileClamp[3] && ensureQuadIdx()) {
+        !m_tileClamp[0] && !m_tileClamp[1] && !m_tileClamp[2] && !m_tileClamp[3] &&
+        (!cmbPr || !(cmbPr->used_colors & 8u)) && ensureQuadIdx()) {
         const u32 drawCol = m_drawFbo ? drawFbo().color : TEX_WINDOW_COLOR;
         const Tex *t0 = usesTex0 ? tex(m_unit[0]) : nullptr;
         const Tex *t1 = usesTex1 ? tex(m_unit[1]) : nullptr;
@@ -5362,6 +5412,17 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 gDP.blendColor.r, gDP.blendColor.g, gDP.blendColor.b, gDP.blendColor.a
             };
             memcpy(m_rbKey.colors, curCol, sizeof(curCol));
+            m_rbKey.primLod = gDP.primColor.l;
+            m_rbKey.primVtx = m_rectPrimVtx;
+            u8 cmask = 0;
+            if (cmbPr) {
+                if ((cmbPr->used_colors & 1u) && !m_rectPrimVtx) cmask |= 1u;
+                if (cmbPr->used_colors & 2u) cmask |= 2u;
+                if (cmbPr->used_colors & 4u) cmask |= 16u;
+            }
+            if (config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1) cmask |= 4u;
+            if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD) cmask |= 8u;
+            m_rbKey.colMask = cmask;
             m_rbKey.enBlend = m_enBlend;
             m_rbKey.enDepth = m_enDepth;
             m_rbKey.depthWrite = m_depthWrite;

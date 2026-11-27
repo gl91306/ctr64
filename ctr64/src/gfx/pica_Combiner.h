@@ -47,6 +47,10 @@ struct Program {
     bool uses_half = false; /* texture unit 2 must sample the constant 0.5 texture */
     bool uses_shade = false;
     bool lossy = false; /* something had to be approximated (diagnostics) */
+    /* bit 0: primColor, bit 1: envColor, bit 2: primLod, bit 3: key/convert (for RectBatch) */
+    u8 used_colors = 0;
+    /* true when !uses_shade and every PRIM/PRIM_ALPHA ref is a plain K_IN (can route via vertex color in RectBatch) */
+    bool prim_vtx_ok = false;
     /* 2-cycle: first stage of cycle 2 (-1: one cycle), and whether cycle 2 computes an alpha
      * other than cycle 1's. GLideN64's alpha compare tests cycle 1's alpha (alpha1), the PICA's
      * the TEV output: setupCombiner passes alpha1 through cycle 2 when that matters. */
