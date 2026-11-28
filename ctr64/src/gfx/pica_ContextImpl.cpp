@@ -1254,15 +1254,33 @@ private:
     bool turned() const { return m_winRot && m_drawFbo == 0; }
     void turnVertices(GVtx *v, u32 n) const
     {
-        if (m_remapViewport) {
+        if (m_remapViewport && turned()) {
+            const float m0 = m_viewportMap[0], m1 = m_viewportMap[1], m2 = m_viewportMap[2], m3 = m_viewportMap[3];
             for (u32 i = 0; i < n; i++) {
-                v[i].x = v[i].x * m_viewportMap[0] + v[i].w * m_viewportMap[2];
-                v[i].y = v[i].y * m_viewportMap[1] + v[i].w * m_viewportMap[3];
+                if ((i & 1) == 0)
+                    __builtin_prefetch(&v[i + 2], 1, 0);
+                const float nx = v[i].x * m0 + v[i].w * m2;
+                const float ny = v[i].y * m1 + v[i].w * m3;
+                v[i].x = ny;
+                v[i].y = -nx;
             }
+            return;
+        }
+        if (m_remapViewport) {
+            const float m0 = m_viewportMap[0], m1 = m_viewportMap[1], m2 = m_viewportMap[2], m3 = m_viewportMap[3];
+            for (u32 i = 0; i < n; i++) {
+                if ((i & 1) == 0)
+                    __builtin_prefetch(&v[i + 2], 1, 0);
+                v[i].x = v[i].x * m0 + v[i].w * m2;
+                v[i].y = v[i].y * m1 + v[i].w * m3;
+            }
+            return;
         }
         if (!turned())
             return;
         for (u32 i = 0; i < n; i++) {
+            if ((i & 1) == 0)
+                __builtin_prefetch(&v[i + 2], 1, 0);
             const float x = v[i].x;
             v[i].x = v[i].y;
             v[i].y = -x;
@@ -4981,17 +4999,18 @@ inline bool shade_needs_split(const GVtx &a, const GVtx &b, const GVtx &c, bool 
     }
     if (ca == cb && cb == cc)
         return false;
+    const float lo = std::min(a.w, std::min(b.w, c.w)), hi = std::max(a.w, std::max(b.w, c.w));
+    if (lo <= 0.0f)
+        return false;
+    const float wdiff = hi - lo, wthr = 2.0f * k_shade_max_error * (hi + lo);
+    if (255.0f * wdiff <= wthr)
+        return false;
     int dc = 0;
     for (int k = 0, n = fog_alpha ? 3 : 4; k < n; k++) {
         const int mn = std::min(a.c[k], std::min(b.c[k], c.c[k])), mx = std::max(a.c[k], std::max(b.c[k], c.c[k]));
         dc = std::max(dc, mx - mn);
     }
-    if (dc == 0)
-        return false;
-    const float lo = std::min(a.w, std::min(b.w, c.w)), hi = std::max(a.w, std::max(b.w, c.w));
-    if (lo <= 0.0f)
-        return false;
-    if (dc * (hi - lo) <= 2.0f * k_shade_max_error * (hi + lo))
+    if (dc == 0 || dc * wdiff <= wthr)
         return false;
     /* Division-free screen-extent test: max(|xi/wi - xj/wj|) > min_x <=> any edge has
      * |xi*wj - xj*wi| > min_x * wi * wj (all w > 0). */
@@ -5061,6 +5080,10 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
     std::vector<u16> &oi = m_shadeIdx;
     ov.clear();
     oi.clear();
+    if (ov.capacity() < n * 4)
+        ov.reserve(n * 4);
+    if (oi.capacity() < nv3 * 4)
+        oi.reserve(nv3 * 4);
     if (in) {
         ov.assign(v, v + n);
         for (u32 i = 0; i + 2 < nv3; i += 3) {
