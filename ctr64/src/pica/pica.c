@@ -529,6 +529,11 @@ static void gamma_update(void)
     LightLock_Unlock(&g_gamma_lock);
 }
 
+bool pica_lcd_gamma_on(void)
+{
+    return g_gamma_want;
+}
+
 void pica_lcd_gamma(bool on)
 {
     if (g_gamma_off < 0) {

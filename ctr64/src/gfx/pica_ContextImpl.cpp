@@ -2807,6 +2807,11 @@ void ContextImplPica::addFrameBufferRenderTarget(const Context::FrameBufferRende
 {
     flushRectBatch();
     CRUMB("gfx: addFrameBufferRenderTarget");
+    /* GL's glFramebufferTexture2D path binds the frame buffer first, and GLideN64 counts on it: a
+     * new buffer whose RDRAM is all zero is not copied in (RDRAMtoColorBuffer returns before its
+     * bind), so the draws that follow went to the previous buffer. Pokemon Puzzle League drew its
+     * tube frame into the main screen, then copied the empty new buffer over every frame. */
+    bindFramebuffer(p.bufferTarget, p.bufferHandle);
     u32 id = u32(p.bufferHandle);
     Fbo *f = id == 0 ? &m_window : (m_fbo.count(id) ? &m_fbo[id] : nullptr);
     if (!f)
@@ -3744,6 +3749,21 @@ int fog_usage()
     return usage;
 }
 
+/* Legacy blending mixes the fog colour in the shader (GLideN64's ShaderLegacyBlender). On the
+ * RDP the fog colour only reaches a pixel when the blender selects it (P or M = G_BL_CLR_FOG; in
+ * 1-cycle mode only the first cycle's muxes count). G_FOG alone only puts the fog factor into
+ * shade alpha: Iggy's Reckin' Balls draws its track with G_FOG on and a blender without fog
+ * (IN*0 + IN*1, then IN*IN_A + MEM*1MA), so mixing on G_FOG alone painted it fog green. */
+bool legacy_fog_mix()
+{
+    if (config.generalEmulation.enableLegacyBlending == 0 || fog_usage() != 1)
+        return false;
+    const auto &om = gDP.otherMode;
+    if (om.c1_m1a == 3 || om.c1_m2a == 3)
+        return true;
+    return om.cycleType == G_CYC_2CYCLE && (om.c2_m1a == 3 || om.c2_m2a == 3);
+}
+
 /* Development aid: sdmc:/3ds/ctr64/drawlog.txt holds "from [to]" swap numbers; every draw of those
  * frames is
  * written to sdmc:/3ds/ctr64/drawlog.log with its combiner, state and window-space bounding box. */
@@ -3800,8 +3820,20 @@ void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVt
     const CachedTexture *t0 = textureCache().current[0];
     fprintf(f, "  z %g w %g clamp %d non %d zbuf %d\n", (double)v[0].z, (double)v[0].w, g_ctx ? (int)g_ctx->getClampMode() : -1, (int)GBI.isNoN(),
             (int)((gSP.geometryMode & G_ZBUFFER) != 0));
-    fprintf(f, "  ci %08x zi %08x t0 %08x fb %d\n", (unsigned)gDP.colorImage.address, (unsigned)gDP.depthImageAddress,
-            t0 ? (unsigned)t0->address : 0u, t0 ? (int)t0->frameBufferTexture : -1);
+    const FrameBuffer *cur = frameBufferList().getCurrent();
+    fprintf(f, "  ci %08x w %u siz %u cur %08x curfbo %u zi %08x t0 %08x fb %d texmode %u bg %08x %ux%u fmt %u siz %u\n",
+            (unsigned)gDP.colorImage.address, (unsigned)gDP.colorImage.width, (unsigned)gDP.colorImage.size,
+            cur ? (unsigned)cur->m_startAddress : 0u, cur ? (unsigned)u32(cur->m_FBO) : 0u,
+            (unsigned)gDP.depthImageAddress, t0 ? (unsigned)t0->address : 0u, t0 ? (int)t0->frameBufferTexture : -1,
+            (unsigned)gDP.tiles[0].textureMode, (unsigned)gSP.bgImage.address, (unsigned)gSP.bgImage.width,
+            (unsigned)gSP.bgImage.height, (unsigned)gSP.bgImage.format, (unsigned)gSP.bgImage.size);
+    if (fog_usage()) {
+        fprintf(f, "  fogcolor %.2f,%.2f,%.2f,%.2f mul %g off %g | shade", gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b,
+                gDP.fogColor.a, (double)gSP.fog.multiplierf, (double)gSP.fog.offsetf);
+        for (u32 i = 0; i < n && i < 8; i++)
+            fprintf(f, " %u,%u,%u,%u", v[i].c[0], v[i].c[1], v[i].c[2], v[i].c[3]);
+        fprintf(f, "\n");
+    }
     if (t0 && gSP.textureTile[0]) {
         const gDPTile *tl = gSP.textureTile[0];
         float s0 = 1e9f, s1 = -1e9f, q0 = 1e9f, q1 = -1e9f;
@@ -4392,7 +4424,7 @@ bool ContextImplPica::setupCombiner(bool rect)
     default: {
         const pica_cmb::Program &pr = static_cast<const PicaCombinerProgram *>(m_program)->tev();
         const u32 cycle0 = gDP.otherMode.cycleType;
-        const bool fog0 = config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1;
+        const bool fog0 = legacy_fog_mix();
         /* For G_TEXRECT draws (no per-vertex shade, no fog), route PRIM/PRIM_ALPHA through
          * GPU_PRIMARY_COLOR (GVtx::c) so consecutive G_SETPRIMCOLOR changes stay inside RectBatch. */
         const bool usePrimVtx = rect && pr.prim_vtx_ok && cycle0 != G_CYC_FILL && !fog0;
@@ -4478,7 +4510,7 @@ bool ContextImplPica::setupCombiner(bool rect)
         /* Fragment-shader tail of the GLSL backend (legacy blending): coverage as alpha, fog. */
         const u32 cycle = gDP.otherMode.cycleType;
         const bool cvg_alpha = cycle <= G_CYC_2CYCLE && gDP.otherMode.alphaCvgSel && !gDP.otherMode.cvgXAlpha;
-        const bool fog = config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1;
+        const bool fog = legacy_fog_mix();
         if ((cvg_alpha || fog) && n < pica_cmb::MAX_STAGES) {
             PicaTev &t = tev[n++];
             t = k_def;
@@ -5461,7 +5493,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 if (cmbPr->used_colors & 2u) cmask |= 2u;
                 if (cmbPr->used_colors & 4u) cmask |= 16u;
             }
-            if (config.generalEmulation.enableLegacyBlending != 0 && fog_usage() == 1) cmask |= 4u;
+            if (legacy_fog_mix()) cmask |= 4u;
             if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD) cmask |= 8u;
             m_rbKey.colMask = cmask;
             m_rbKey.enBlend = m_enBlend;
@@ -5738,7 +5770,20 @@ static bool dump_wanted(u32 swap)
     return false;
 }
 
-static void write_tga(const Tex &t0, const char *path, bool is_turned = false)
+/* The VI gamma (sqrt) that the top LCD colour table applies when a game turns it on (Star Fox 64):
+ * frame dumps get it too, so they show what the screen shows. */
+static void apply_dump_gamma(u8 *p, unsigned pixels, unsigned bpp)
+{
+    static u8 lut[256];
+    if (!lut[255])
+        for (int i = 0; i < 256; i++)
+            lut[i] = (u8)lroundf(255.0f * sqrtf(i / 255.0f));
+    for (unsigned i = 0; i < pixels; i++, p += bpp) {
+        p[0] = lut[p[0]]; p[1] = lut[p[1]]; p[2] = lut[p[2]];
+    }
+}
+
+static void write_tga(const Tex &t0, const char *path, bool is_turned = false, bool gamma = false)
 {
     if (!t0.data || t0.depth)
         return;
@@ -5780,6 +5825,8 @@ static void write_tga(const Tex &t0, const char *path, bool is_turned = false)
             u32 v = load_texel(t, is_turned ? gl_index(y, t.th - 1 - x, t.tw, t.th) : gl_index(x, y, t.tw, t.th));
             d[0] = v >> 8; d[1] = v >> 16; d[2] = v >> 24; d[3] = v; /* BGRA */
         }
+    if (gamma)
+        apply_dump_gamma(buf + 18, (unsigned)t.w * t.h, 4);
     CRUMB("dump: hand over");
     if (!prof_write_file(path, buf, size))
         free(buf);
@@ -5901,13 +5948,15 @@ void ContextImplPica::endVI()
         pica_wait_idle();
         char path[64];
         snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u.tga", (unsigned)vi);
-        write_tga(*c, path, m_winRot);
+        write_tga(*c, path, m_winRot, pica_lcd_gamma_on());
         { /* the top screen buffer transferred last, as the LCD shows it (BGR8, 240x400 columns):
            * frame_<n>_top.raw; tools/remote ctr64remote.py lcd_png converts it */
             unsigned bytes = 0;
             if (const void *top = pica_top_latest(&bytes)) {
                 if (u8 *b = static_cast<u8 *>(malloc(bytes))) {
                     memcpy(b, top, bytes);
+                    if (pica_lcd_gamma_on())
+                        apply_dump_gamma(b, bytes / 3, 3);
                     snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u_top.raw", (unsigned)vi);
                     if (!prof_write_file(path, b, bytes))
                         free(b);

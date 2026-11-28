@@ -40,6 +40,8 @@ bool pica_init(void);
 void pica_exit(void);
 /* the N64 VI's gamma on the top screen (the LCD's colour lookup table) */
 void pica_lcd_gamma(bool on);
+/* whether the top LCD applies the N64 VI gamma (frame dumps apply it too, to match the screen) */
+bool pica_lcd_gamma_on(void);
 /* Blocks until the GPU has finished everything queued (e.g. before freeing GPU memory). */
 void pica_wait_idle(void);
 
