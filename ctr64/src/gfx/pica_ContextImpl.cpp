@@ -6041,14 +6041,20 @@ static const u8 *convert_read(const u32 *lin, const ReadJob &j, std::vector<u8> 
             const u32 *src = lin + (size_t)(j.th - 1 - j.y0 - y - j.s0) * j.tw + j.x0;
             u16 *dst = reinterpret_cast<u16 *>(&out[(size_t)y * w * 2]);
             if (j.pm_blue)
-                for (u32 x = 0; x < j.ww; x++)
+                for (u32 x = 0; x < j.ww; x++) {
+                    if ((x & 7) == 0)
+                        __builtin_prefetch(src + x + 16, 0, 0);
                     dst[x] = to_rgba5551<true>(src[x]);
+                }
             else {
                 u32 x = 0;
                 if ((reinterpret_cast<uintptr_t>(dst) & 3) == 0) /* two pixels per word store */
-                    for (; x + 2 <= j.ww; x += 2)
+                    for (; x + 2 <= j.ww; x += 2) {
+                        if ((x & 7) == 0)
+                            __builtin_prefetch(src + x + 16, 0, 0);
                         *reinterpret_cast<u32 *>(dst + x) =
                             to_rgba5551<false>(src[x]) | ((u32)to_rgba5551<false>(src[x + 1]) << 16);
+                    }
                 for (; x < j.ww; x++)
                     dst[x] = to_rgba5551<false>(src[x]);
             }
@@ -6061,8 +6067,11 @@ static const u8 *convert_read(const u32 *lin, const ReadJob &j, std::vector<u8> 
     for (u32 y = 0; y < j.hh; y++) {
         const u32 *src = lin + (size_t)(j.th - 1 - j.y0 - y - j.s0) * j.tw + j.x0;
         u32 *dst = reinterpret_cast<u32 *>(&out[(size_t)y * w * 4]);
-        for (u32 x = 0; x < j.ww; x++)
+        for (u32 x = 0; x < j.ww; x++) {
+            if ((x & 7) == 0)
+                __builtin_prefetch(src + x + 16, 0, 0);
             dst[x] = __builtin_bswap32(src[x]); /* 0xRRGGBBAA -> bytes R, G, B, A */
+        }
         std::fill(dst + j.ww, dst + w, 0u);
     }
     std::fill(out.begin() + (size_t)j.hh * w * 4, out.end(), 0);

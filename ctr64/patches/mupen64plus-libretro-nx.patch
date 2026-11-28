@@ -3611,10 +3611,10 @@ index cc9f988..d4ae779 100644
  	if (*REG.VI_ORIGIN != VI.lastOrigin) {
  		VI_UpdateSize();
 diff --git a/GLideN64/src/convert.cpp b/GLideN64/src/convert.cpp
-index 137c33d..9294bbb 100644
+index 137c33d..eb31e8b 100644
 --- a/GLideN64/src/convert.cpp
 +++ b/GLideN64/src/convert.cpp
-@@ -120,6 +120,36 @@ void UnswapCopyWrap(const u8 *src, u32 srcIdx, u8 *dest, u32 destIdx, u32 destMa
+@@ -120,6 +120,38 @@ void UnswapCopyWrap(const u8 *src, u32 srcIdx, u8 *dest, u32 destIdx, u32 destMa
  
  	// copy dwords
  	int numDWords = numBytes >> 2;
@@ -3632,6 +3632,8 @@ index 137c33d..9294bbb 100644
 +			u32 *d = d32 + (at >> 2);
 +			u32 k = 0;
 +			for (; k + 4 <= run; k += 4) {
++				if ((k & 7) == 0)
++					__builtin_prefetch(s32 + k + 16, 0, 0);
 +				const u32 a = s32[k], b = s32[k + 1], c = s32[k + 2], e = s32[k + 3];
 +				d[k] = __builtin_bswap32(a);
 +				d[k + 1] = __builtin_bswap32(b);
@@ -4135,15 +4137,17 @@ index adf9d4a..5f9aebb 100644
  		FrameBuffer_CopyToRDRAM(gDP.colorImage.address, config.frameBufferEmulation.copyToRDRAM == Config::ctSync);
  
 diff --git a/GLideN64/src/gSP.cpp b/GLideN64/src/gSP.cpp
-index d6662d9..20fcb14 100644
+index d6662d9..93ccb0c 100644
 --- a/GLideN64/src/gSP.cpp
 +++ b/GLideN64/src/gSP.cpp
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,6 @@
 +#include "Ctr64Prof.h"
  #include <math.h>
++#include <stddef.h>
  #include <stdio.h>
  #include <string.h>
-@@ -31,10 +32,22 @@ using namespace graphics;
+ #include <assert.h>
+@@ -31,10 +33,22 @@ using namespace graphics;
  #endif
  
  static bool g_ConkerUcode;
@@ -4166,7 +4170,7 @@ index d6662d9..20fcb14 100644
  		dwnd().getDrawer().drawTriangles();
  		return;
  	}
-@@ -44,7 +57,19 @@ void gSPFlushTriangles()
+@@ -44,7 +58,19 @@ void gSPFlushTriangles()
  		(RSP.nextCmd != G_TRI2) &&
  		(RSP.nextCmd != G_TRIX) &&
  		(RSP.nextCmd != G_QUAD)
@@ -4186,7 +4190,7 @@ index d6662d9..20fcb14 100644
  		dwnd().getDrawer().drawTriangles();
  		DebugMsg(DEBUG_NORMAL, "Triangles flushed;\n");
  	}
-@@ -510,6 +535,31 @@ void gSPLightVertexStandard(u32 v, SPVertex * spVtx)
+@@ -510,6 +536,31 @@ void gSPLightVertexStandard(u32 v, SPVertex * spVtx)
  {
  #ifndef __NEON_OPT
  	if (!isHWLightingAllowed()) {
@@ -4218,7 +4222,7 @@ index d6662d9..20fcb14 100644
  		for(int j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[v+j];
  			const bool useFirstColor = ((v + j) & 1) == 0;
-@@ -526,6 +576,7 @@ void gSPLightVertexStandard(u32 v, SPVertex * spVtx)
+@@ -526,6 +577,7 @@ void gSPLightVertexStandard(u32 v, SPVertex * spVtx)
  			vtx.g = min(1.0f, vtx.g);
  			vtx.b = min(1.0f, vtx.b);
  		}
@@ -4226,7 +4230,7 @@ index d6662d9..20fcb14 100644
  	} else {
  		for(int j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[v+j];
-@@ -941,6 +992,7 @@ template <u32 VNUM>
+@@ -941,6 +993,7 @@ template <u32 VNUM>
  u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  {
  	const u32 end = n - (n%VNUM) + v0;
@@ -4234,7 +4238,7 @@ index d6662d9..20fcb14 100644
  	for (; vi < end; vi += VNUM) {
  		for(u32 j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[vi+j];
-@@ -955,7 +1007,7 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -955,7 +1008,7 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  				vtx.nx = _FIXED2FLOATCOLOR(orgVtx->normal.x, 7);
  				vtx.ny = _FIXED2FLOATCOLOR(orgVtx->normal.y, 7);
  				vtx.nz = _FIXED2FLOATCOLOR(orgVtx->normal.z, 7);
@@ -4243,7 +4247,7 @@ index d6662d9..20fcb14 100644
  					vtx.r = orgVtx->normal.x;
  					vtx.g = orgVtx->normal.y;
  					vtx.b = orgVtx->normal.z;
-@@ -974,8 +1026,281 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -974,8 +1027,351 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  	return vi;
  }
  
@@ -4268,19 +4272,72 @@ index d6662d9..20fcb14 100644
 +		gSP.numLights < 12;
 +}
 +
++#ifdef __3DS__
++static void ctr64_vfp_transform_batch(const Vertex *orgVtx, SPVertex *spVtx, const f32 m[4][4], u32 count)
++{
++	if (!count)
++		return;
++	static_assert(offsetof(SPVertex, x) == 0 && offsetof(SPVertex, w) == 12, "SPVertex xyzw");
++	const f32 *pm = &m[0][0];
++	unsigned int fpscr_old, fpscr_vec;
++	int tx, ty, tz;
++	__asm__ volatile (
++		"vldmia %[m], {s16-s31}\n\t"
++		"vmrs %[old], fpscr\n\t"
++		"bic %[vec], %[old], #0x370000\n\t"
++		"orr %[vec], %[vec], #0x030000\n\t"
++		"vmsr fpscr, %[vec]\n\t"
++		"1:\n\t"
++		"pld [%[org], #64]\n\t"
++		"ldrsh %[tx], [%[org], #%c[ox]]\n\t"
++		"ldrsh %[ty], [%[org], #%c[oy]]\n\t"
++		"ldrsh %[tz], [%[org], #%c[oz]]\n\t"
++		"vmov s0, %[tx]\n\t"
++		"vmov s1, %[ty]\n\t"
++		"vmov s2, %[tz]\n\t"
++		"vcvt.f32.s32 s0, s0\n\t"
++		"vcvt.f32.s32 s1, s1\n\t"
++		"vcvt.f32.s32 s2, s2\n\t"
++		"vmov.f32 s8, s28\n\t"
++		"vmla.f32 s8, s16, s0\n\t"
++		"vmla.f32 s8, s20, s1\n\t"
++		"vmla.f32 s8, s24, s2\n\t"
++		"vstmia %[sp], {s8-s11}\n\t"
++		"add %[org], %[org], #%c[ovsz]\n\t"
++		"add %[sp], %[sp], #%c[spsz]\n\t"
++		"subs %[cnt], %[cnt], #1\n\t"
++		"bne 1b\n\t"
++		"vmsr fpscr, %[old]\n\t"
++		: [org] "+r" (orgVtx), [sp] "+r" (spVtx), [cnt] "+r" (count),
++		  [old] "=&r" (fpscr_old), [vec] "=&r" (fpscr_vec),
++		  [tx] "=&r" (tx), [ty] "=&r" (ty), [tz] "=&r" (tz)
++		: [m] "r" (pm),
++		  [ox] "i" (offsetof(Vertex, x)), [oy] "i" (offsetof(Vertex, y)), [oz] "i" (offsetof(Vertex, z)),
++		  [ovsz] "i" (sizeof(Vertex)), [spsz] "i" (sizeof(SPVertex))
++		: "cc", "memory",
++		  "s0", "s1", "s2", "s8", "s9", "s10", "s11",
++		  "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23",
++		  "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31"
++	);
++}
++#endif
++
 +static void ctr64_std_vertices(const Vertex *orgVtx, SPVertex *spVtx, u32 vi, u32 end)
 +{
 +	if (gSP.changed & CHANGED_MATRIX)
 +		_gSPCombineMatrices();
++#ifdef __3DS__
++	ctr64_vfp_transform_batch(orgVtx, &spVtx[vi], gSP.matrix.combined, end - vi);
++#else
 +	f32 m[4][4];
 +	memcpy(m, gSP.matrix.combined, sizeof(m));
++#endif
 +	const f32 scale = dwnd().getAdjustScale();
 +	const bool hasScale = (scale != 1.0f);
 +	if ((gSP.geometryMode & G_LIGHTING) == 0) {
 +		for (; vi < end; ++vi, ++orgVtx) {
 +			if ((vi & 1) == 0) __builtin_prefetch(orgVtx + 4, 0, 0);
 +			SPVertex &vtx = spVtx[vi];
-+			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
 +			vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
 +			vtx.r = _FIXED2FLOATCOLOR(orgVtx->color.r, 8);
@@ -4288,11 +4345,16 @@ index d6662d9..20fcb14 100644
 +			vtx.b = _FIXED2FLOATCOLOR(orgVtx->color.b, 8);
 +			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
 +			vtx.modify = 0;
++#ifndef __3DS__
++			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
 +			const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
 +			const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
 +			const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +			vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++#else
++			const f32 x = vtx.x, y = vtx.y, w = vtx.w;
++#endif
 +			u8 clip = 0;
 +			const f32 scaledX = hasScale ? x * scale : x;
 +			if (scaledX > +w) clip |= CLIP_POSX;
@@ -4318,16 +4380,20 @@ index d6662d9..20fcb14 100644
 +		for (; vi < end; ++vi, ++orgVtx) {
 +			if ((vi & 1) == 0) __builtin_prefetch(orgVtx + 4, 0, 0);
 +			SPVertex &vtx = spVtx[vi];
-+			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
 +			vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
 +			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
 +			vtx.modify = 0;
++#ifndef __3DS__
++			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
 +			const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
 +			const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
 +			const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +			vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++#else
++			const f32 x = vtx.x, y = vtx.y, w = vtx.w;
++#endif
 +			u8 clip = 0;
 +			const f32 scaledX = hasScale ? x * scale : x;
 +			if (scaledX > +w) clip |= CLIP_POSX;
@@ -4371,16 +4437,20 @@ index d6662d9..20fcb14 100644
 +		for (; vi < end; ++vi, ++orgVtx) {
 +			if ((vi & 1) == 0) __builtin_prefetch(orgVtx + 4, 0, 0);
 +			SPVertex &vtx = spVtx[vi];
-+			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
 +			vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
 +			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
 +			vtx.modify = 0;
++#ifndef __3DS__
++			const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +			const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
 +			const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
 +			const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
 +			const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +			vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++#else
++			const f32 x = vtx.x, y = vtx.y, w = vtx.w;
++#endif
 +			u8 clip = 0;
 +			const f32 scaledX = hasScale ? x * scale : x;
 +			if (scaledX > +w) clip |= CLIP_POSX;
@@ -4426,7 +4496,6 @@ index d6662d9..20fcb14 100644
 +	for (; vi < end; ++vi, ++orgVtx) {
 +		if ((vi & 1) == 0) __builtin_prefetch(orgVtx + 4, 0, 0);
 +		SPVertex &vtx = spVtx[vi];
-+		const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +		vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
 +		vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
 +		const f32 nx = static_cast<f32>(orgVtx->normal.x);
@@ -4434,11 +4503,16 @@ index d6662d9..20fcb14 100644
 +		const f32 nz = static_cast<f32>(orgVtx->normal.z);
 +		vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
 +		vtx.modify = 0;
++#ifndef __3DS__
++		const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +		const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
 +		const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
 +		const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
 +		const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +		vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++#else
++		const f32 x = vtx.x, y = vtx.y, w = vtx.w;
++#endif
 +		u8 clip = 0;
 +		const f32 scaledX = hasScale ? x * scale : x;
 +		if (scaledX > +w) clip |= CLIP_POSX;
@@ -4525,7 +4599,7 @@ index d6662d9..20fcb14 100644
  	DebugMsg(DEBUG_NORMAL, "gSPVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1002,6 +1327,12 @@ void gSPVertex(u32 a, u32 n, u32 v0)
+@@ -1002,6 +1398,12 @@ void gSPVertex(u32 a, u32 n, u32 v0)
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -4538,7 +4612,7 @@ index d6662d9..20fcb14 100644
  	u32 i = gSPLoadVertexData<VEC_OPT>(vertex, spVtx, v0, v0, n);
  	if (i < n + v0)
  		gSPLoadVertexData<1>(vertex + (i - v0), spVtx, v0, i, n);
-@@ -1011,6 +1342,7 @@ template <u32 VNUM>
+@@ -1011,6 +1413,7 @@ template <u32 VNUM>
  u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  {
  	const u32 end = n - (n%VNUM) + v0;
@@ -4546,7 +4620,7 @@ index d6662d9..20fcb14 100644
  	for (; vi < end; vi += VNUM) {
  		for(u32 j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[vi+j];
-@@ -1025,7 +1357,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1025,7 +1428,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  				vtx.nx = _FIXED2FLOATCOLOR((s8)color[3], 7);
  				vtx.ny = _FIXED2FLOATCOLOR((s8)color[2], 7);
  				vtx.nz = _FIXED2FLOATCOLOR((s8)color[1], 7);
@@ -4555,7 +4629,7 @@ index d6662d9..20fcb14 100644
  					vtx.r = (s8)color[3];
  					vtx.g = (s8)color[2];
  					vtx.b = (s8)color[1];
-@@ -1046,6 +1378,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1046,6 +1449,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  
  void gSPCIVertex( u32 a, u32 n, u32 v0 )
  {
@@ -4563,7 +4637,7 @@ index d6662d9..20fcb14 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCIVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1101,6 +1434,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
+@@ -1101,6 +1505,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  
  void gSPDMAVertex( u32 a, u32 n, u32 v0 )
  {
@@ -4571,7 +4645,7 @@ index d6662d9..20fcb14 100644
  	DebugMsg(DEBUG_NORMAL, "gSPDMAVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1150,8 +1484,292 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1150,8 +1555,300 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  	return vi;
  }
  
@@ -4716,8 +4790,12 @@ index d6662d9..20fcb14 100644
 +{
 +	if (gSP.changed & CHANGED_MATRIX)
 +		_gSPCombineMatrices();
++#ifdef __3DS__
++	ctr64_vfp_transform_batch(orgVtx, &spVtx[vi], gSP.matrix.combined, end - vi);
++#else
 +	f32 m[4][4];
 +	memcpy(m, gSP.matrix.combined, sizeof(m));
++#endif
 +	const f32 scale = dwnd().getAdjustScale();
 +	const bool hasScale = (scale != 1.0f);
 +	const bool lighting = (gSP.geometryMode & G_LIGHTING) != 0;
@@ -4751,7 +4829,6 @@ index d6662d9..20fcb14 100644
 +		if ((vi & 1) == 0) __builtin_prefetch(orgVtx + 4, 0, 0);
 +		SPVertex &vtx = spVtx[vi];
 +		/* gSPLoadCBFDVertexData */
-+		const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +		vtx.s = _FIXED2FLOAT(orgVtx->s, 5);
 +		vtx.t = _FIXED2FLOAT(orgVtx->t, 5);
 +		const s16 flag = orgVtx->flag;
@@ -4770,11 +4847,16 @@ index d6662d9..20fcb14 100644
 +		vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
 +		/* gSPProcessVertex: transform, clip codes */
 +		vtx.modify = 0;
++#ifndef __3DS__
++		const f32 x0 = orgVtx->x, y0 = orgVtx->y, z0 = orgVtx->z;
 +		const f32 x = x0 * m[0][0] + y0 * m[1][0] + z0 * m[2][0] + m[3][0];
 +		const f32 y = x0 * m[0][1] + y0 * m[1][1] + z0 * m[2][1] + m[3][1];
 +		const f32 z = x0 * m[0][2] + y0 * m[1][2] + z0 * m[2][2] + m[3][2];
 +		const f32 w = x0 * m[0][3] + y0 * m[1][3] + z0 * m[2][3] + m[3][3];
 +		vtx.x = x; vtx.y = y; vtx.z = z; vtx.w = w;
++#else
++		const f32 x = vtx.x, y = vtx.y, w = vtx.w;
++#endif
 +		u8 clip = 0;
 +		const f32 scaledX = hasScale ? x * scale : x;
 +		if (scaledX > +w) clip |= CLIP_POSX;
@@ -4864,7 +4946,7 @@ index d6662d9..20fcb14 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCBFDVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1176,6 +1794,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
+@@ -1176,6 +1873,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -4878,7 +4960,7 @@ index d6662d9..20fcb14 100644
  	u32 i = gSPLoadCBFDVertexData<VEC_OPT>(vertex, spVtx, v0, v0, n);
  	if (i < n + v0)
  		gSPLoadCBFDVertexData<1>(vertex + (i - v0), spVtx, v0, i, n);
-@@ -1229,6 +1854,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
+@@ -1229,6 +1933,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
  
  void gSPF3DAMVertex(u32 a, u32 n, u32 v0)
  {
@@ -4886,7 +4968,7 @@ index d6662d9..20fcb14 100644
  	DebugMsg(DEBUG_NORMAL, "gSPF3DAMVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1393,6 +2019,12 @@ void gSPDisplayList( u32 dl )
+@@ -1393,6 +2098,12 @@ void gSPDisplayList( u32 dl )
  	}
  }
  
@@ -4899,7 +4981,7 @@ index d6662d9..20fcb14 100644
  void gSPBranchList( u32 dl )
  {
  	u32 address = RSP_SegmentToPhysical( dl );
-@@ -1406,6 +2038,11 @@ void gSPBranchList( u32 dl )
+@@ -1406,6 +2117,11 @@ void gSPBranchList( u32 dl )
  	DebugMsg(DEBUG_NORMAL, "gSPBranchList( 0x%08X ) nopush\n", dl );
  
  	if (address == (RSP.PC[RSP.PCi] - 8)) {
@@ -4911,7 +4993,7 @@ index d6662d9..20fcb14 100644
  		RSP.infloop = true;
  		RSP.PC[RSP.PCi] -= 8;
  		RSP.halt = true;
-@@ -1690,8 +2327,18 @@ void gSPInsertMatrix( u32 where, u32 num )
+@@ -1690,8 +2406,18 @@ void gSPInsertMatrix( u32 where, u32 num )
  void gSPModifyVertex( u32 _vtx, u32 _where, u32 _val )
  {
  	GraphicsDrawer & drawer = dwnd().getDrawer();
@@ -4930,7 +5012,7 @@ index d6662d9..20fcb14 100644
  	switch (_where) {
  		case G_MWO_POINT_RGBA:
  			vtx0.r = _FIXED2FLOATCOLOR(_SHIFTR( _val, 24, 8 ),8);
-@@ -2035,7 +2682,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
+@@ -2035,7 +2761,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
  			gDP.tiles[0].frameBufferAddress = pBuffer->m_startAddress;
  			gDP.tiles[0].textureMode = TEXTUREMODE_FRAMEBUFFER_BG;
  			gDP.tiles[0].loadType = LOADTYPE_TILE;
@@ -4939,7 +5021,7 @@ index d6662d9..20fcb14 100644
  		}
  	}
  }
-@@ -2065,18 +2712,18 @@ void gSPSprite2DBase(u32 _base)
+@@ -2065,18 +2791,18 @@ void gSPSprite2DBase(u32 _base)
  	gSPTexture( 1.0f, 1.0f, 0, 0, TRUE );
  	gDP.otherMode.texturePersp = 1;
  
