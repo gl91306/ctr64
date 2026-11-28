@@ -708,6 +708,13 @@ void pica_state_restore(void)
         GPUCMD_AddWrite(GPUREG_VIEWPORT_XY, Ssave.viewport[4]);
     }
     memcpy(S.viewport, Ssave.viewport, sizeof(S.viewport));
+    /* the arguments too: pica_viewport compares those first, and left at the slipped-in draw's
+     * they skipped the next shadow draw's viewport (it drew with the game's: shadow draw test
+     * failed on hardware, 2026-11-27) */
+    S.vp_x = Ssave.vp_x;
+    S.vp_y = Ssave.vp_y;
+    S.vp_w = Ssave.vp_w;
+    S.vp_h = Ssave.vp_h;
     S.viewport_valid = Ssave.viewport_valid;
     if (Ssave.scissor_valid && (!S.scissor_valid || memcmp(S.scissor, Ssave.scissor, sizeof(S.scissor))))
         GPUCMD_AddIncrementalWrites(GPUREG_SCISSORTEST_MODE, Ssave.scissor, 3);
