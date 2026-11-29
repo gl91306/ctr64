@@ -363,9 +363,15 @@ inline u32 sample_w(const Tex &t)
 {
     return needs_shadow(t) ? pot(t.tw) : t.tw;
 }
+/* The rows of a shadow copy: exact (multiples of 8) where the GPU samples such heights
+ * (video_npot_h_ok), else a power of two with the unused rows first */
+inline u16 shadow_rows(u32 th)
+{
+    return video_npot_h_ok ? (u16)((th + 7) & ~7u) : (u16)pot(th);
+}
 inline u32 sample_h(const Tex &t)
 {
-    return needs_shadow(t) ? pot(t.th) : t.th;
+    return needs_shadow(t) ? shadow_rows(t.th) : t.th;
 }
 
 /* GL source texel -> 0xRRGGBBAA */
@@ -3249,7 +3255,7 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
             return;
         }
         pica_texture(unit, sh, video_npot_ok ? t->tw : pot(t->tw),
-                     video_npot_ok ? t->th : pot(t->th), t->fmt, param);
+                     video_npot_ok ? t->th : shadow_rows(t->th), t->fmt, param);
     } else {
         pica_texture(unit, t->data, t->tw, t->th, t->fmt, param);
     }
@@ -3279,7 +3285,7 @@ static const unsigned k_shadows_per_size = 3;
 
 void *ContextImplPica::shadowOf(u32 id, Tex &t, bool &copied, TileRect need, const void *avoid)
 {
-    const u16 sw = pot(t.tw), sh = pot(t.th);
+    const u16 sw = pot(t.tw), sh = shadow_rows(t.th);
     Shadow *s = nullptr, *lru = nullptr;
     unsigned nsize = 0;
     for (Shadow &x : m_shadows) {
@@ -3552,7 +3558,7 @@ bool ContextImplPica::shadowDraw(void *dst, u16 sw, const Tex &t, TileRect need,
     if (!v)
         return false;
 
-    const u16 sh = th16 ? th16 : pot(t.th); /* the shadow's rows: storage row r of the source is its row r + sh - th */
+    const u16 sh = th16 ? th16 : shadow_rows(t.th); /* the shadow's rows: storage row r of the source is its row r + sh - th */
     const float sx = 2.0f / sw, sy = 2.0f / sh;
     u32 q = 0;
     for (u32 r = need.r0; r < need.r1; r++) {
@@ -4604,7 +4610,7 @@ bool ContextImplPica::ensureQuadIdx()
 
 bool ContextImplPica::fullShadowReady(u32 id, const Tex &t) const
 {
-    const u16 sw = pot(t.tw), sh = pot(t.th), cols = t.tw / 8, rows = t.th / 8;
+    const u16 sw = pot(t.tw), sh = shadow_rows(t.th), cols = t.tw / 8, rows = t.th / 8;
     for (const Shadow &x : m_shadows) {
         if (x.owner == id && x.tw == sw && x.th == sh && x.bpp == t.bpp && x.gen == t.gen && x.src == t.data) {
             for (u32 i = 0; i < x.nv; i++)

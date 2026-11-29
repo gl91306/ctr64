@@ -75,6 +75,7 @@ void video_present_target(const PicaTarget *t);
 /* start-up check: can the GPU sample non-power-of-two widths (frame buffer textures) */
 void video_npot_selftest(void);
 extern bool video_npot_ok;
+extern bool video_npot_h_ok; /* heights: multiples of 8 sample fine (shadow copies keep exact rows) */
 extern char video_npot_report[96];
 
 #ifdef __cplusplus

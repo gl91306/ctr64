@@ -7,6 +7,7 @@
 #include "border.h"
 #include "ctr64_shaders_shbin.h"
 #include "ctru_abi.h"
+#include "settings.h"
 
 static const PicaAttrib k_layout[] = {
     {GPU_FLOAT, 3},
@@ -25,7 +26,7 @@ static struct {
 static bool game_bottom;
 static bool g_wide_supported = true;
 static bool g_wide;
-static u32 *g_scan_tex[2];
+static u32 *g_scan_tex[2 * SCANDIR_COUNT]; /* [level - 1][direction] */
 
 bool video_init(void)
 {
@@ -95,7 +96,7 @@ void video_set_game_screen(bool bottom)
 
 void video_exit(void)
 {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 2 * SCANDIR_COUNT; i++) {
         if (g_scan_tex[i]) {
             linearFree(g_scan_tex[i]);
             g_scan_tex[i] = NULL;
@@ -249,26 +250,21 @@ void video_clear_draw(const PicaTarget *t, u32 rgba)
  * every texel must show up, and nothing else. A wrong row pitch repeats or misses texels.
  * Dev switch nonpot.txt: off. Result in core.log (video_npot_report). */
 bool video_npot_ok;
+bool video_npot_h_ok;
 char video_npot_report[96] = "non-power-of-two texture self-test not run";
 
-void video_npot_selftest(void)
+/* One probe: a TW x TH texture of known texels (stored ALLOC_W wide, room for a pot pitch) drawn
+ * over the top screen; every texel must show up, and nothing else. 1 ok, 0 not, -1 no memory. */
+static int npot_probe(u32 TW, u32 TH, u32 ALLOC_W, u32 ALLOC_H)
 {
-    enum { TW = 96, TH = 32, ALLOC_W = 128 };
-    FILE *off = fopen("sdmc:/3ds/ctr64/nonpot.txt", "r");
-    if (off) {
-        fclose(off);
-        snprintf(video_npot_report, sizeof(video_npot_report), "non-power-of-two textures: off (nonpot.txt)");
-        return;
-    }
+    int ok = -1;
     const u32 scr_bytes = 240 * 400 * 4;
-    u32 *tex = linearMemAlign(ALLOC_W * TH * 4, 128); /* room for a pot pitch: reads stay inside */
+    u32 *tex = linearMemAlign(ALLOC_W * ALLOC_H * 4, 128); /* reads past TW x TH stay inside */
     u32 *scr = linearMemAlign(scr_bytes, 128);
     u8 *seen = malloc(TW * TH);
-    if (!tex || !scr || !seen) {
-        snprintf(video_npot_report, sizeof(video_npot_report), "non-power-of-two self-test: no memory");
+    if (!tex || !scr || !seen)
         goto done;
-    }
-    memset(tex, 0, ALLOC_W * TH * 4);
+    memset(tex, 0, ALLOC_W * ALLOC_H * 4);
     memset(seen, 0, TW * TH);
     for (u32 y = 0; y < TH; y++)
         for (u32 x = 0; x < TW; x++) {
@@ -277,7 +273,7 @@ void video_npot_selftest(void)
                 m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
             tex[((y >> 3) * (TW >> 3) + (x >> 3)) * 64 + m] = pica_rgba8((u8)x, (u8)y, 0x80, 0xFF);
         }
-    pica_cache_flush(tex, ALLOC_W * TH * 4);
+    pica_cache_flush(tex, ALLOC_W * ALLOC_H * 4);
     pica_frame_begin();
     draw_screen_quad(tex, TW, TH, GPU_RGBA8, TW, TH, false, false, 0, 384);
     pica_copy_from_vram(scr, V.screen.color, scr_bytes);
@@ -302,16 +298,37 @@ void video_npot_selftest(void)
             distinct++;
         }
     }
-    video_npot_ok = bad == 0 && distinct == TW * TH && texels >= 240 * 384 * 9 / 10;
-    snprintf(video_npot_report, sizeof(video_npot_report),
-             "non-power-of-two textures: %s (%lu/%u texels seen, %lu wrong pixels)",
-             video_npot_ok ? "usable" : "not usable", (unsigned long)distinct, TW * TH, (unsigned long)bad);
+    /* the quad covers 384x240 pixels: each texel is seen, most pixels show one */
+    ok = bad == 0 && distinct == TW * TH && texels >= 240 * 384 * 9 / 10;
 done:
     free(seen);
     if (scr)
         linearFree(scr);
     if (tex)
         linearFree(tex);
+    return ok;
+}
+
+/* Start-up check: can the GPU sample textures whose width (and, separately, height) is not a
+ * power of two? Frame buffer textures at such widths are otherwise sampled through power-of-two
+ * shadow copies, a power of two tall unless heights pass too (a New 3DS: neither passes, so PAL
+ * games' 640x584 frames need 1024x1024 shadows, see ctr64_mem_prepare). Dev switch nonpot.txt:
+ * both off. */
+void video_npot_selftest(void)
+{
+    FILE *off = fopen("sdmc:/3ds/ctr64/nonpot.txt", "r");
+    if (off) {
+        fclose(off);
+        snprintf(video_npot_report, sizeof(video_npot_report), "non-power-of-two textures: off (nonpot.txt)");
+        return;
+    }
+    const int w = npot_probe(96, 32, 128, 32);
+    const int h = npot_probe(32, 96, 32, 128);
+    video_npot_ok = w > 0;
+    video_npot_h_ok = h > 0;
+    snprintf(video_npot_report, sizeof(video_npot_report),
+             "non-power-of-two textures: widths %s, heights %s", w < 0 ? "no memory" : w ? "usable" : "not usable",
+             h < 0 ? "no memory" : h ? "usable" : "not usable");
 }
 
 void video_draw_to_screen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
@@ -372,20 +389,22 @@ void video_draw_borders(const PicaTarget *t)
     }
 }
 
-static u32 *scanline_texture(int level)
+static u32 *scanline_texture(int level, int dir)
 {
-    const int idx = level - 1;
-    if (idx < 0 || idx > 1)
+    if (level < 1 || level > 2 || dir < 0 || dir >= SCANDIR_COUNT)
         return NULL;
+    const int idx = (level - 1) * SCANDIR_COUNT + dir;
     if (g_scan_tex[idx])
         return g_scan_tex[idx];
     u32 *tex = linearMemAlign(8 * 8 * 4, 128);
     if (!tex)
         return NULL;
-    const u8 alpha = idx == 0 ? 64 : 128;
+    const u8 alpha = level == 1 ? 64 : 128;
     for (u32 y = 0; y < 8; y++) {
-        const u32 c = (y & 1) ? pica_rgba8(0, 0, 0, alpha) : pica_rgba8(0, 0, 0, 0);
         for (u32 x = 0; x < 8; x++) {
+            /* texel (x, y) covers screen column x and row y (one texel per screen pixel) */
+            const bool dark = dir == SCANDIR_HORIZONTAL ? (y & 1) : dir == SCANDIR_VERTICAL ? (x & 1) : ((x | y) & 1);
+            const u32 c = dark ? pica_rgba8(0, 0, 0, alpha) : pica_rgba8(0, 0, 0, 0);
             u32 m = 0;
             for (int b = 0; b < 3; b++)
                 m |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
@@ -402,7 +421,7 @@ void video_draw_scanlines(const PicaTarget *t, int level)
 {
     if (level <= 0 || level > 2)
         return;
-    u32 *tex = scanline_texture(level);
+    u32 *tex = scanline_texture(level, g_settings.scanline_dir);
     if (!tex)
         return;
     PicaTev tev;
@@ -430,7 +449,8 @@ void video_draw_scanlines(const PicaTarget *t, int level)
         pica_tev(i, &tev);
     const float w = (float)video_width();
     if (video_batch_begin(&b, 6)) {
-        video_batch_quad4(&b, 0, 0, w, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, 0, 1.0f, 30.0f);
+        /* the 8x8 pattern repeats every 8 screen pixels in both directions */
+        video_batch_quad4(&b, 0, 0, w, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, 0, w / 8.0f, 30.0f);
         video_batch_draw(&b);
     }
     pica_blend_off();

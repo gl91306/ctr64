@@ -286,6 +286,8 @@ void settings_load(const char *path)
             s->screen_filter = clampi(atoi(v), 0, FILTER_COUNT - 1);
         else if (!strcmp(k, "scanlines"))
             s->scanlines = clampi(atoi(v), 0, SCANLINES_COUNT - 1);
+        else if (!strcmp(k, "scanline_dir"))
+            s->scanline_dir = clampi(atoi(v), 0, SCANDIR_COUNT - 1);
         else if (!strcmp(k, "bottom_game"))
             s->bottom_game = atoi(v) != 0;
         else if (!strcmp(k, "aspect"))
@@ -319,11 +321,11 @@ bool settings_save(const char *path)
     const Settings *s = &shared;
     fprintf(f, "volume=%d\naudio=%d\nframeskip=%d\nspeed_limit=%d\nthreaded_video=%d\nthreaded_audio=%d\n"
             "debug_info=%d\nfb_copy=%d\nfb_emulation=%d\nremember_blocks=%d\nfast_compile=%d\n"
-            "anti_aliasing=%d\nwide_mode=%d\nscreen_filter=%d\nscanlines=%d\naspect=%d\nborders=%d\n"
+            "anti_aliasing=%d\nwide_mode=%d\nscreen_filter=%d\nscanlines=%d\nscanline_dir=%d\naspect=%d\nborders=%d\n"
             "profiler=%d\ndark_mode=%d\nbottom_screen=%d\nbottom_game=%d\nvertical_carousel=%d\n", s->volume,
             s->audio, s->frameskip, s->speed_limit, s->threaded_video, s->threaded_audio, s->debug_info, s->fb_copy,
             s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->wide_mode, s->screen_filter,
-            s->scanlines, s->aspect, s->border, s->profiler, s->dark_mode, s->bottom_screen, s->bottom_game,
+            s->scanlines, s->scanline_dir, s->aspect, s->border, s->profiler, s->dark_mode, s->bottom_screen, s->bottom_game,
             s->vertical_carousel);
     Controls c;
     ctrl_get(&c, s);

@@ -190,7 +190,12 @@ void ctr64_mem_prepare(long rom_bytes, const char *game_id)
     for (unsigned i = 0; i < sizeof(heap_hungry) / sizeof(heap_hungry[0]); i++)
         if (game_id && !strncmp(game_id, heap_hungry[i], 3))
             hungry = true;
-    const bool want = ctr64_setting_aa && ctr64_setting_fb_emulation && rom_bytes <= XRES_ROM_MAX && !hungry;
+    /* PAL games draw up to 288 lines: their 640x584 frame buffers are sampled through 1024x1024
+     * shadow copies (4 MB, the GPU samples power-of-two sizes only), more than the linear heap
+     * has left. Without the reserve Pokemon Stadium (Germany) drew its menus but showed black
+     * (HW 2026-11-28). The country code is the 4th character of the game id. */
+    const bool pal = game_id && game_id[3] && strchr("DFHILPSUWXY", game_id[3]);
+    const bool want = ((ctr64_setting_aa && ctr64_setting_fb_emulation) || pal) && rom_bytes <= XRES_ROM_MAX && !hungry;
     g_aa_excluded = rom_bytes > XRES_ROM_MAX || hungry;
     u32 addr;
 
@@ -411,15 +416,32 @@ void ctr64_time_mark(const char *what)
     if (g_timing_len < sizeof(g_timing) - 96)
         g_timing_len += snprintf(g_timing + g_timing_len, sizeof(g_timing) - g_timing_len, "%7.0f ms  %llu  %s\n",
                                  (double)(now - t0) * 1000.0 / SYSCLOCK_ARM11, (unsigned long long)osGetTime(), what);
+    /* Startup log for reports of crashes while starting: each step reaches the SD card at once.
+     * Always on in the big-memory CIA (178 MB mode on a New 3DS, the one with startup crash reports),
+     * off in the normal one; test builds (CTR64_STARTLOG) also print each step on the bottom screen.
+     * Not written once a game draws ("first frame", "2 s of game"): an SD write there stalls it. */
+    static int start_log = -1;
+    if (start_log < 0) {
 #ifdef CTR64_STARTLOG
-    /* test builds for reports of hangs while starting: each step reaches the SD card and the
-     * bottom screen at once */
-    FILE *f = fopen("sdmc:/ctr64_start.txt", "a");
-    if (f) {
-        fprintf(f, "%7.0f ms  %s  (ctr64 %s, app memory %lu KB)\n", (double)(now - t0) * 1000.0 / SYSCLOCK_ARM11,
-                what, CTR64_VERSION, (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
-        fclose(f);
+        start_log = 1;
+#else
+        start_log = osGetMemRegionSize(MEMREGION_APPLICATION) > 150u * 1024 * 1024;
+#endif
     }
+    if (start_log && strcmp(what, "first frame") && strcmp(what, "2 s of game")) {
+        const bool first = !strcmp(what, "start");
+        if (first) {
+            mkdir("sdmc:/3ds", 0777);
+            mkdir(DATA_DIR, 0777);
+        }
+        FILE *f = fopen(DATA_DIR "/start.log", first ? "w" : "a"); /* one launch per file */
+        if (f) {
+            fprintf(f, "%7.0f ms  %s  (ctr64 %s, app memory %lu KB)\n", (double)(now - t0) * 1000.0 / SYSCLOCK_ARM11,
+                    what, CTR64_VERSION, (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) / 1024));
+            fclose(f);
+        }
+    }
+#ifdef CTR64_STARTLOG
     if (strcmp(what, "start"))
         printf("%s\n", what);
 #endif
@@ -1272,6 +1294,7 @@ int main(void)
     }
     settings_load(SETTINGS_PATH); /* the theme for the game list (loaded again for the game) */
     ui_set_dark(g_settings.dark_mode);
+    ctr64_time_mark("settings loaded");
     /* development: remote test mode (remote.txt): the PC sends files and starts tests */
     bool remote_restart = false;
     if (choice != ROM_BROWSER_PICKED && !gpu_test && remote_wanted(DATA_DIR)) {
@@ -1281,8 +1304,10 @@ int main(void)
         else if (ra == REMOTE_RELAUNCH)
             remote_restart = true;
     }
-    if (choice != ROM_BROWSER_PICKED && !remote_restart)
+    if (choice != ROM_BROWSER_PICKED && !remote_restart) {
+        ctr64_time_mark("game list opens");
         choice = gpu_test ? ROM_BROWSER_GPU_TEST : rom_browser_pick(ROM_DIR, rom, sizeof(rom));
+    }
 
     if (choice == ROM_BROWSER_GPU_TEST) {
         gpu_test_run();

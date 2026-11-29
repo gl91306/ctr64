@@ -224,7 +224,7 @@ typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
 
 enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
 enum { A_VOLUME, A_SOUND, A_COUNT };
-enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
+enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
        V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
 #define PAD_N ((int)(sizeof(k_n64pad_hot) / sizeof(k_n64pad_hot[0])))
 #define PAD_STICK -1
@@ -411,6 +411,13 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
         static const char *const sl[] = {"Off", "Light", "Strong"};
         *label = "Scanlines";
         snprintf(v, vn, "%s", sl[g_settings.scanlines]);
+        break;
+    }
+    case V_SCANLINE_DIR: {
+        static const char *const sd[] = {"Horizontal", "Vertical", "Grid"};
+        *label = "Scanline direction";
+        snprintf(v, vn, "%s", sd[g_settings.scanline_dir]);
+        *dim = g_settings.scanlines == SCANLINES_OFF;
         break;
     }
     case V_GAME_SCREEN:
@@ -976,6 +983,10 @@ static bool change(int i, int dir)
             s->screen_filter = (s->screen_filter + (dir ? dir : 1) + FILTER_COUNT) % FILTER_COUNT;
         } else if (i == V_SCANLINES) {
             s->scanlines = (s->scanlines + (dir ? dir : 1) + SCANLINES_COUNT) % SCANLINES_COUNT;
+        } else if (i == V_SCANLINE_DIR) {
+            if (s->scanlines == SCANLINES_OFF)
+                return false;
+            s->scanline_dir = (s->scanline_dir + (dir ? dir : 1) + SCANDIR_COUNT) % SCANDIR_COUNT;
         } else if (i == V_GAME_SCREEN) {
             s->bottom_game = !s->bottom_game;
             if (s->bottom_game) s->aspect = ASPECT_43;

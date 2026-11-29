@@ -25,6 +25,8 @@ enum { BORDER_OFF, BORDER_ART, BORDER_CONSOLE, BORDER_COUNT };
 enum { FILTER_SMOOTH, FILTER_SHARP, FILTER_COUNT };
 /* GPU scanline overlay (video.c) */
 enum { SCANLINES_OFF, SCANLINES_LIGHT, SCANLINES_STRONG, SCANLINES_COUNT };
+/* which lines the overlay darkens: every other screen row, column, or both (a pixel grid) */
+enum { SCANDIR_HORIZONTAL, SCANDIR_VERTICAL, SCANDIR_GRID, SCANDIR_COUNT };
 /* Menu LCD while a game runs: the menu card and speed, black, or the backlight off. */
 enum { BOTTOM_MENU, BOTTOM_BLANK, BOTTOM_OFF, BOTTOM_COUNT };
 
@@ -45,6 +47,7 @@ typedef struct {
     bool wide_mode;    /* 800x240 top LCD mode (all models except Old 2DS; applies when a game starts) */
     int screen_filter; /* FILTER_*: final presentation filter (Smooth / Sharp, live) */
     int scanlines;     /* SCANLINES_*: GPU scanline overlay (Off / Light / Strong, live) */
+    int scanline_dir;  /* SCANDIR_*: Horizontal / Vertical / Grid (live) */
     bool bottom_game; /* game on bottom LCD (switches immediately from the menu) */
     int aspect;        /* ASPECT_*: 4:3, stretched to 5:3, widescreen hack (live layout; new geometry on resume) */
     int border;        /* BORDER_*: the sides of the screen next to a 4:3 picture */
