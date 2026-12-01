@@ -12328,6 +12328,57 @@ index 35d3b90..5f0e3f7 100644
          }
      }
  }
+diff --git a/mupen64plus-core/src/device/rcp/ai/ai_controller.c b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
+index c494f5c..7bc49e5 100644
+--- a/mupen64plus-core/src/device/rcp/ai/ai_controller.c
++++ b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
+@@ -100,7 +100,14 @@ static void do_dma(struct ai_controller* ai, struct ai_dma* dma)
+ 
+ static void fifo_push(struct ai_controller* ai)
+ {
++#if defined(__3DS__)
++    /* ctr64: no ROM-database AiDmaModifier (Hey You, Pikachu! 88): it shortened every buffer to
++     * hide the gaps of the end-of-buffer interrupt, which the start-of-buffer interrupt (below)
++     * no longer leaves */
++    unsigned int duration = get_dma_duration(ai);
++#else
+     unsigned int duration = get_dma_duration(ai) * ai->dma_modifier;
++#endif
+ 
+     if (ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY)
+     {
+@@ -117,6 +124,13 @@ static void fifo_push(struct ai_controller* ai)
+         ai->regs[AI_STATUS_REG] |= AI_STATUS_BUSY;
+ 
+         do_dma(ai, &ai->fifo[0]);
++#if defined(__3DS__)
++        /* ctr64: as on the N64, the AI interrupt comes when a buffer starts playing (a FIFO slot
++         * is free again), not when it ends. A game that queues one buffer per interrupt (Hey You,
++         * Pikachu!: 184 samples each) otherwise left the AI idle for its whole interrupt latency,
++         * ~27% of the time: too little audio, the speed limiter at +1% and popping sound. */
++        raise_rcp_interrupt(ai->mi, MI_INTR_AI);
++#endif
+     }
+ }
+ 
+@@ -234,7 +248,17 @@ void ai_end_of_dma_event(void* opaque)
+         ai->last_read = 0;
+     }
+ 
++#if defined(__3DS__)
++    {
++        /* the queued buffer starts now: that is the interrupt (none when the FIFO runs empty) */
++        const int next = (ai->regs[AI_STATUS_REG] & AI_STATUS_FULL) != 0;
++        fifo_pop(ai);
++        if (next)
++            raise_rcp_interrupt(ai->mi, MI_INTR_AI);
++    }
++#else
+     fifo_pop(ai);
+     raise_rcp_interrupt(ai->mi, MI_INTR_AI);
++#endif
+ }
+ 
 diff --git a/mupen64plus-core/src/device/rcp/mi/mi_controller.c b/mupen64plus-core/src/device/rcp/mi/mi_controller.c
 index 05ecdd7..b9615c2 100644
 --- a/mupen64plus-core/src/device/rcp/mi/mi_controller.c

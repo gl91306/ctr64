@@ -42,7 +42,13 @@ Mario (Europe)** and big ROM hacks such as **Smash Remix**: no pauses while the 
 from the SD card. The only issue is that the 3DS restarts its system when ctr64 opens and closes (10-20 s), and
 on some New 3DS it stays on a black screen. If that happens to you go back to `ctr64.cia`.
 
- Old 3DS: use `ctr64.cia`.
+**Old 3DS: `ctr64.cia`, or `ctr64_o3ds_big.cia` for bigger games.** The second one asks the Old 3DS
+for its 96 MB mode instead of 80 MB, so more games fit in memory and fewer are read from the SD card
+while they run. To get that mode it restarts the 3DS into itself when it opens, and while it runs
+there is no HOME Menu to go back to; Exit restarts the 3DS back to the HOME Menu.
+It installs as a separate app (**ctr64 96MB**), so you can keep both. It is new and not widely
+tested on Old 3DS yet. If an Old 3DS
+shows a black screen at start, try `ctr64_o3ds_test.cia`.
 
 On an Old 3DS, opening and closing the CIA takes about 10-20 seconds: it asks for an extended memory
 mode (80 MB), and the 3DS has to restart its system to switch to it, once when ctr64 opens and again
@@ -108,7 +114,9 @@ pauses and opens the menu:
 - **Audio**: volume, sound on or off
 - **Video**: frameskip (Auto by default: it skips drawing only while the game runs behind),
   fps limit, anti-aliasing (New 3DS), game screen (Top or Bottom), screen shape (4:3, stretch,
-  widescreen), **side borders** (see below),
+  widescreen), **800px top screen** (on by default: the top screen's high-resolution mode, a
+  sharper picture; not on the Old 2DS), **scaling filter** (Smooth or Sharp), **scanlines** (Off,
+  Light or Strong; Horizontal, Vertical or Grid), **side borders** (see below),
   **dark mode**, **menu display in game** (Menu, Blank, or Off: the backlight goes off; any
   tap still opens the menu), frame buffer emulation and copy mode, and options for threads and
   compiling
