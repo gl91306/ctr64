@@ -7687,7 +7687,7 @@ index adcae2d..406095e 100644
      .inst 0xe7f001f0
      mov    pc, lr
 diff --git a/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c b/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
-index 1e8f261..64cc9b4 100644
+index 1e8f261..6306015 100644
 --- a/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
 +++ b/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
 @@ -55,7 +55,10 @@
@@ -8792,13 +8792,13 @@ index 1e8f261..64cc9b4 100644
 +  CTR64_JI_TOUCH(head);
 +#if defined(__3DS__)
 +  while(__sync_lock_test_and_set(&ctr64_ll_lock,1)) { }
-+  new_entry->next=*head;
+   new_entry->next=*head;
 +  __sync_synchronize(); /* the entry is complete before a reader can see it */
-+  *head=new_entry;
+   *head=new_entry;
 +  __sync_lock_release(&ctr64_ll_lock);
 +#else
-   new_entry->next=*head;
-   *head=new_entry;
++  new_entry->next=*head;
++  *head=new_entry;
 +#endif
    return new_entry;
  }
@@ -9022,9 +9022,9 @@ index 1e8f261..64cc9b4 100644
      head=head->next;
    }
 +  ctr64_dirty_stat[ctr64_seen==0?3:ctr64_seen==1?2:1]++; /* none / expiring / code changed */
-   return NULL;
- }
- 
++  return NULL;
++}
++
 +#if defined(__3DS__)
 +/* ctr64: interpret first, compile when hot. A block compile costs ~20k ARM instructions per MIPS
 + * instruction (0.7 ms a block on a New 3DS): entering an area compiled ~2800 blocks in a second
@@ -9413,9 +9413,9 @@ index 1e8f261..64cc9b4 100644
 +    return NULL;
 +  }
 +  if(ctr64_interp_wanted(vaddr)>0) return ctr64_interp_entry(vaddr);
-+  return NULL;
-+}
-+
+   return NULL;
+ }
+ 
 +/* Interprets from ctr64_interp_pc, block by block, until code that is compiled or should be;
 + * returns where to continue (called from ctr64_interp_stub, cycle count in memory). */
 +void *ctr64_interp_run(void)
@@ -11907,7 +11907,7 @@ index 1e8f261..64cc9b4 100644
    for(i=0;i<slen;i++)
    {
  #if ASSEM_DEBUG
-@@ -11633,6 +14132,13 @@ int new_recompile_block(int addr)
+@@ -11633,7 +14132,22 @@ int new_recompile_block(int addr)
          loop_preload(regmap_pre[i],regs[i].regmap_entry);
        }
        // branch target entry point
@@ -11919,9 +11919,18 @@ index 1e8f261..64cc9b4 100644
 +      }
 +#endif
        instr_addr[i]=(uintptr_t)out;
++#if defined(__3DS__)
++      /* ctr64: a JAL's host return address is "add rX,pc,#imm" (do_miniht_insert), which the linker points
++       * at the code after the delay slot; the immediate reaches 1020 bytes (set_jump_target). No literal
++       * pool may sit between them, so the pool is flushed (behind a jump) here, at the call's start, which
++       * may be an earlier call's return point, and not after the call. A pool after a JAL sent the return
++       * into the pool (BattleTanx: Global Assault, a 554-instruction setup function). */
++      if(itype[i]==UJUMP&&rt1[i]==31) literal_pool_jumpover(1024);
++#endif
        assem_debug("<->");
        // load regs
-@@ -11669,6 +14175,21 @@ int new_recompile_block(int addr)
+       if(regs[i].regmap_entry[HOST_CCREG]==CCREG&&regs[i].regmap[HOST_CCREG]!=CCREG)
+@@ -11669,6 +14183,21 @@ int new_recompile_block(int addr)
        if(itype[i]==STORE||itype[i]==STORELR||(opcode[i]&0x3b)==0x39)
          load_regs(regs[i].regmap_entry,regs[i].regmap,regs[i].was32,INVCP,INVCP);
        if(bt[i]) cop1_usable=0;
@@ -11943,7 +11952,20 @@ index 1e8f261..64cc9b4 100644
        // assemble
        switch(itype[i]) {
          case ALU:
-@@ -11727,6 +14248,11 @@ int new_recompile_block(int addr)
+@@ -11719,7 +14248,12 @@ int new_recompile_block(int addr)
+           pagespan_assemble(i,&regs[i]);break;
+       }
+       if(itype[i]==UJUMP||itype[i]==RJUMP||(source[i]>>16)==0x1000)
++      {
++#if defined(__3DS__)
++        if(!(itype[i]==UJUMP&&rt1[i]==31)) /* a JAL flushed it before (above) */
++#endif
+         literal_pool(1024);
++      }
+       else
+         literal_pool_jumpover(256);
+     }
+@@ -11727,6 +14261,11 @@ int new_recompile_block(int addr)
    //assert(itype[i-2]==UJUMP||itype[i-2]==RJUMP||(source[i-2]>>16)==0x1000);
    // If the block did not end with an unconditional branch,
    // add a jump to the next instruction.
@@ -11955,7 +11977,7 @@ index 1e8f261..64cc9b4 100644
    if(i>1) {
      if(itype[i-2]!=UJUMP&&itype[i-2]!=RJUMP&&(source[i-2]>>16)!=0x1000&&itype[i-1]!=SPAN) {
        assert(itype[i-1]!=UJUMP&&itype[i-1]!=CJUMP&&itype[i-1]!=SJUMP&&itype[i-1]!=RJUMP&&itype[i-1]!=FJUMP);
-@@ -11800,6 +14326,7 @@ int new_recompile_block(int addr)
+@@ -11800,6 +14339,7 @@ int new_recompile_block(int addr)
    }
  
    /* Pass 9 - Linker */
@@ -11963,7 +11985,7 @@ index 1e8f261..64cc9b4 100644
    for(i=0;i<linkcount;i++)
    {
      assem_debug("%8x -> %8x",link_addr[i][0],link_addr[i][1]);
-@@ -11867,12 +14394,17 @@ int new_recompile_block(int addr)
+@@ -11867,12 +14407,17 @@ int new_recompile_block(int addr)
            // Don't add new entries.  We'll insert the
            // ones that actually get used in check_addr().
            struct ll_entry **ht_bin=hash_table[((vaddr>>16)^vaddr)&0xFFFF];
@@ -11981,7 +12003,7 @@ index 1e8f261..64cc9b4 100644
          }
          else
          {
-@@ -11922,19 +14454,45 @@ int new_recompile_block(int addr)
+@@ -11922,19 +14467,45 @@ int new_recompile_block(int addr)
    for(i=start>>12;i<=(int)((start+slen*4-4)>>12);i++) {
      g_dev.r4300.cached_interp.invalid_code[i]=0;
      g_dev.r4300.new_dynarec_hot_state.memory_map[i]|=WRITE_PROTECT;
@@ -12027,7 +12049,7 @@ index 1e8f261..64cc9b4 100644
    while(expirep!=end)
    {
      int shift=TARGET_SIZE_2-3; // Divide into 8 blocks
-@@ -11983,5 +14541,7 @@ int new_recompile_block(int addr)
+@@ -11983,5 +14554,7 @@ int new_recompile_block(int addr)
      }
      expirep=(expirep+1)&65535;
    }
