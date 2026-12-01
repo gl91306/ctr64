@@ -2,8 +2,10 @@
  *
  * 1. Features, exactly as tools/vru/feats.py: pre-emphasis, 25 ms Hamming window every 10 ms,
  *    256-point FFT, 32 mel bands (80-3800 Hz), log, normalised over the utterance.
- * 2. A small convolutional phoneme model (tools/vru/train.py, ~180k weights built in from
- *    ctr64/data/vru_model.bin): every 20 ms, how likely each of 37 English phones (or a pause) is.
+ * 2. A small convolutional phoneme model built in from ctr64/data/vru_model.bin: every 20 ms, how
+ *    likely each of 37 English phones (or a pause) is. VRU1 files: tools/vru/train.py (~180k
+ *    weights); VRU2: tools/vru/colab/vru_train_v2.ipynb (more blocks, wider kernels,
+ *    squeeze-excitation; the sizes are in the file's header).
  * 3. Each word the game listens for becomes its phones (sound units through vru_units.h), and the
  *    best path through the model's output (CTC Viterbi) scores it; the deviance the VRU reports
  *    is how far that path falls below the best unconstrained one, per frame.
@@ -26,10 +28,19 @@ extern const unsigned char vru_model_data[], vru_model_end[]; /* vru_model.S */
 
 /* ---- model ---- */
 
+#define MAX_BLOCKS 16
+
+/* Two layouts (tools/vru export.py / colab vru_train_v2.ipynb):
+ *   VRU1: header 'VRU1', C, NOUT, NMEL (u32); 4 blocks, depthwise kernel 9, no squeeze-excitation
+ *   VRU2: header 'VRU2', C, NOUT, NMEL, blocks, kernel, SE width (u32, SE width 0 = none);
+ *         each block: dw.w [C][K], dw.b [C], pw.w [C][C], pw.b [C], then with SE
+ *         se1.w [S][C], se1.b [S], se2.w [C][S], se2.b [C] */
 static struct {
     bool ok, tried;
-    int C, NOUT;
-    const float *c1w, *c1b, *c2w, *c2b, *dww[4], *dwb[4], *pww[4], *pwb[4], *ow, *ob;
+    int C, NOUT, NB, K, S;
+    const float *c1w, *c1b, *c2w, *c2b, *ow, *ob;
+    const float *dww[MAX_BLOCKS], *dwb[MAX_BLOCKS], *pww[MAX_BLOCKS], *pwb[MAX_BLOCKS];
+    const float *s1w[MAX_BLOCKS], *s1b[MAX_BLOCKS], *s2w[MAX_BLOCKS], *s2b[MAX_BLOCKS];
 } M;
 
 static bool model_init(void)
@@ -39,26 +50,44 @@ static bool model_init(void)
     M.tried = true;
     const unsigned char *d = vru_model_data;
     const size_t size = (size_t)(vru_model_end - vru_model_data);
-    if (size < 16 || memcmp(d, "VRU1", 4))
+    unsigned u[6];
+    size_t head;
+    if (size >= 16 && !memcmp(d, "VRU1", 4)) {
+        memcpy(u, d + 4, 12);
+        u[3] = 4, u[4] = 9, u[5] = 0;
+        head = 16;
+    } else if (size >= 28 && !memcmp(d, "VRU2", 4)) {
+        memcpy(u, d + 4, 24);
+        head = 28;
+    } else {
         return false;
-    unsigned u[3];
-    memcpy(u, d + 4, 12);
+    }
     M.C = (int)u[0];
     M.NOUT = (int)u[1];
-    if (u[2] != NMEL || M.NOUT != VRU_NPHONES + 1)
+    M.NB = (int)u[3];
+    M.K = (int)u[4];
+    M.S = (int)u[5];
+    if (u[2] != NMEL || M.NOUT != VRU_NPHONES + 1 || M.NB < 1 || M.NB > MAX_BLOCKS || M.K < 1 || !(M.K & 1) ||
+        M.C < 1 || M.S < 0 || (M.S && (M.C > 256 || M.S > 64)))
         return false;
-    const float *p = (const float *)(d + 16), *end = (const float *)(d + size);
-    const int C = M.C;
+    const float *p = (const float *)(d + head), *end = (const float *)(d + size);
+    const int C = M.C, S = M.S;
 #define TAKE(dst, n) (dst = p, p += (n))
     TAKE(M.c1w, C * NMEL * 5);
     TAKE(M.c1b, C);
     TAKE(M.c2w, C * C * 5);
     TAKE(M.c2b, C);
-    for (int b = 0; b < 4; b++) {
-        TAKE(M.dww[b], C * 9);
+    for (int b = 0; b < M.NB; b++) {
+        TAKE(M.dww[b], C * M.K);
         TAKE(M.dwb[b], C);
         TAKE(M.pww[b], C * C);
         TAKE(M.pwb[b], C);
+        if (S) {
+            TAKE(M.s1w[b], S * C);
+            TAKE(M.s1b[b], S);
+            TAKE(M.s2w[b], C * S);
+            TAKE(M.s2b[b], C);
+        }
     }
     TAKE(M.ow, M.NOUT * C);
     TAKE(M.ob, M.NOUT);
@@ -231,15 +260,17 @@ static int run_net(const float *feat, int n, float **logp_out)
             x0[m * n + t] = feat[t * NMEL + m];
     conv(x0, NMEL, n, a, C, n, M.c1w, M.c1b, 5, 1, true);
     conv(a, C, n, b, C, T2, M.c2w, M.c2b, 5, 2, true);
-    for (int blk = 0; blk < 4; blk++) {
-        /* depthwise kernel 9 into a (as C x T2), pointwise into c, relu, residual into b */
+    const int K = M.K, half = M.K / 2;
+    for (int blk = 0; blk < M.NB; blk++) {
+        /* depthwise kernel K into a (as C x T2), pointwise into c, relu, squeeze-excitation (per
+         * channel gate from the time average), residual into b */
         for (int ch = 0; ch < C; ch++) {
-            const float *xi = b + ch * T2, *wk = M.dww[blk] + ch * 9;
+            const float *xi = b + ch * T2, *wk = M.dww[blk] + ch * K;
             float *yo = a + ch * T2;
             for (int t = 0; t < T2; t++) {
                 float s = M.dwb[blk][ch];
-                for (int j = 0; j < 9; j++) {
-                    const int tt = t + j - 4;
+                for (int j = 0; j < K; j++) {
+                    const int tt = t + j - half;
                     if (tt >= 0 && tt < T2)
                         s += wk[j] * xi[tt];
                 }
@@ -247,6 +278,30 @@ static int run_net(const float *feat, int n, float **logp_out)
             }
         }
         conv(a, C, T2, c, C, T2, M.pww[blk], M.pwb[blk], 1, 1, true);
+        if (M.S) {
+            float mean[256], hid[64];
+            const int S = M.S;
+            for (int ch = 0; ch < C; ch++) {
+                float s = 0;
+                for (int t = 0; t < T2; t++)
+                    s += c[ch * T2 + t];
+                mean[ch] = s / T2;
+            }
+            for (int k = 0; k < S; k++) {
+                float s = M.s1b[blk][k];
+                for (int ch = 0; ch < C; ch++)
+                    s += M.s1w[blk][k * C + ch] * mean[ch];
+                hid[k] = s > 0 ? s : 0;
+            }
+            for (int ch = 0; ch < C; ch++) {
+                float s = M.s2b[blk][ch];
+                for (int k = 0; k < S; k++)
+                    s += M.s2w[blk][ch * S + k] * hid[k];
+                const float g = 1.0f / (1.0f + expf(-s));
+                for (int t = 0; t < T2; t++)
+                    c[ch * T2 + t] *= g;
+            }
+        }
         for (int i = 0; i < C * T2; i++)
             b[i] += c[i];
     }

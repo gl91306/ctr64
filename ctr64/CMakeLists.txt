@@ -82,6 +82,21 @@ option(CTR64_STARTLOG "test build: each step of starting to sdmc:/ctr64_start.tx
 if(CTR64_STARTLOG)
   target_compile_definitions(ctr64 PRIVATE CTR64_STARTLOG=1)
 endif()
+# Old 3DS 96 MB build (ctr64_o3ds_big.cia, handover/scripts/rsf_o3big.rsf): reboots the console
+# into itself so the 96 MB memory layout applies (src/main.c o3big_*)
+option(CTR64_O3DS_BIG "Old 3DS 96 MB build" OFF)
+if(CTR64_O3DS_BIG)
+  target_compile_definitions(ctr64 PRIVATE CTR64_O3DS_BIG=1)
+endif()
+# test build: an Old 3DS on a New 3DS (src/o3ds_sim.c): the app sees an Old 3DS and never turns on
+# 804 MHz + L2 cache; with an rsf in the legacy memory layout (SystemModeExt: Legacy) it also
+# gets the Old 3DS's 80/96 MB (tools/remote/profsweep/o3ds_sim/)
+option(CTR64_SIM_O3DS "test build: behave as an Old 3DS on a New 3DS" OFF)
+if(CTR64_SIM_O3DS)
+  target_sources(ctr64 PRIVATE src/o3ds_sim.c)
+  target_link_options(ctr64 PRIVATE -Wl,--wrap=APT_CheckNew3DS -Wl,--wrap=osSetSpeedupEnable)
+  target_compile_definitions(ctr64 PRIVATE CTR64_SIM_O3DS=1)
+endif()
 if(CTR64_REMOTE)
   target_sources(ctr64 PRIVATE src/remote.c)
   target_sources(ctr64 PRIVATE src/gsp_diag.c)

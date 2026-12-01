@@ -178,10 +178,19 @@ extern bool ctr64_fb_is16; /* FrameBuffer.cpp: the texture being made is a 16-bi
  * of two runs of 64 presents, for the rest of the game; buffers there are change at their next
  * full clear or at the next draw into them (convert16: a GPU copy), new ones are made so. Mario Tennis with anti-aliasing (three 768x480 buffers and a
  * depth buffer), HW 2026-11-22: 31 -> 47 VI/s where 70 MB/s were moved. Dev switches: fb16.txt = from
- * the start, nofb16.txt = never. */
-static bool g_fb16, g_nofb16;
+ * the start, nofb16.txt = never. Also at once when a 16-bit buffer finds no memory for power-of-two
+ * storage nor a shadow (toPotStorage), which would show it black: Ogre Battle 64 (2026-11-30) has two
+ * 640x480 interlaced buffers at 2 MB each; one stayed without memory and its logos flickered black. */
+static bool g_fb16, g_nofb16, g_fb16_nofit;
+/* VI.cpp: rebuild GLideN64's frame and depth buffer lists at the next VI, so every buffer is made
+ * again in 16 bits (the old 32-bit ones kept the memory a converted one needed) */
+bool ctr64_fb_rebuild;
 static u32 g_fb16_presents, g_fb16_moved, g_fb16_runs; /* KB moved since the run began */
 static const u32 k_fb16_kb = 12 * 1024;
+/* dev switches notmemsame.txt (gDP loads do not compare TMEM) and norot16.txt (16-bit RDRAM readback
+ * without the word copy), defined in gDP.cpp; set below with the other switches */
+extern bool ctr64_notmemsame, ctr64_norot16;
+
 namespace {
 
 /* ---- textures ------------------------------------------------------------------------------ */
@@ -218,6 +227,7 @@ struct Tex {
     u32 sh_gen = ~0u;     /* shadowOf: samples of contents generation sh_gen, of the one before */
     u16 sh_samples = 0, sh_last = 0;
     u32 trim_gen = ~0u;   /* the draw at this gen took its rows out of the shadows (noteDrawnRows) */
+    bool pot_tried = false; /* toPotStorage was tried (its shadow could not be allocated) */
 };
 
 struct Fbo {
@@ -267,6 +277,7 @@ u16 pot(u32 v)
  * and a depth buffer still matches the color buffers it served before. */
 bool g_slowtex; /* dev switch slowtex.txt: texture uploads by the old per-texel paths (A/B) */
 bool g_noguard; /* dev switch noguard.txt: no guard band clipping (A/B) */
+bool g_guardflat; /* dev switch guardflat.txt: guard band clipping copies every vertex (guard_clip, A/B) */
 bool g_noshadelin; /* dev switch noshadelin.txt: no screen-linear shade subdivision (A/B) */
 bool g_novramflush; /* dev switch novramflush.txt: no cache flush after CPU texel writes into VRAM */
 bool g_noshadeonce; /* dev switch noshadeonce.txt: prim-depth draws without the stencil "shade once" */
@@ -321,13 +332,16 @@ static bool pot_storage(bool allow_heavy = true)
 {
     if (video_npot_ok)
         return false;
-    /* Start with compact targets at native resolution too: high-resolution games can
-     * exhaust GPU-visible memory before the active-buffer budget is known. Switch to
-     * padded widths only after measured shadow-copy use, and only if the targets fit.
-     * Targets wider than 512 px pad to 1024x512 (2 MB each): three of them exceed VRAM
-     * and can fail allocation in 16 MB FCRAM (C&C 640x480 with AA off), so keep those
-     * at exact widths unless g_potfb is explicitly forced. */
-    const bool pot_choice = g_potfb || (allow_heavy && g_shadow_heavy && g_rt_pot_bytes <= 5120 * 1024);
+    /* Native resolution (no anti-aliasing): power-of-two widths, as before 0.9.4. A displayed
+     * buffer is sampled for the window at every present, so at an exact width it needs a
+     * power-of-two shadow besides: 320x240 300 KB + 512 KB against 512 KB padded, 640x480
+     * 1.2 MB + 2 MB against 2 MB. On hardware (2026-11-29) Pokemon Stadium 2 found no memory
+     * for such a shadow and Dinosaur Planet's name entry none for a frame buffer it displayed:
+     * black frames. Where padded storage does not fit (C&C's three 640x480 buffers, 2 MB each),
+     * allocStorage falls back to exact widths. With anti-aliasing, exact widths until measured
+     * shadow-copy use (g_shadow_heavy), and only up to 512 px and if the targets fit. */
+    const bool aa = config.frameBufferEmulation.enable && config.frameBufferEmulation.nativeResFactor > 1;
+    const bool pot_choice = g_potfb || !aa || (allow_heavy && g_shadow_heavy && g_rt_pot_bytes <= 5120 * 1024);
     snprintf(ctr64_rt_mode, sizeof(ctr64_rt_mode), "%s%s%s",
                  pot_choice ? "power-of-two widths" : "exact widths + shadow copies", g_shdraw_report,
                  g_fb16 ? " + 16 bit" : "");
@@ -1325,6 +1339,9 @@ private:
     void collectPending(bool all);
     void *gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool depth = false);
     void storageChanged(u32 id);
+    bool toPotStorage(u32 id);
+    bool freeIdleShadows();
+    std::vector<u32> m_wantPot; /* targets whose shadow could not be allocated (bindUnit) */
     void ensureStorage(u32 id);
     void writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h);
     bool stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h, const u16 *raw5551 = nullptr, bool rawRgba8 = false);
@@ -1560,7 +1577,7 @@ void ContextImplPica::init()
         if (fs)
             fclose(fs);
     }
-    g_fb16 = g_nofb16 = false;
+    g_fb16 = g_nofb16 = g_fb16_nofit = false;
     g_fb16_presents = g_fb16_moved = g_fb16_runs = 0;
     if (FILE *fs = fopen("sdmc:/3ds/ctr64/fb16.txt", "r")) {
         fclose(fs);
@@ -1620,6 +1637,21 @@ void ContextImplPica::init()
     if (FILE *ng = fopen("sdmc:/3ds/ctr64/noguard.txt", "r")) {
         fclose(ng);
         g_noguard = true;
+    }
+    g_guardflat = false;
+    if (FILE *gf = fopen("sdmc:/3ds/ctr64/guardflat.txt", "r")) {
+        fclose(gf);
+        g_guardflat = true;
+    }
+    ctr64_notmemsame = false;
+    if (FILE *f = fopen("sdmc:/3ds/ctr64/notmemsame.txt", "r")) {
+        fclose(f);
+        ctr64_notmemsame = true;
+    }
+    ctr64_norot16 = false;
+    if (FILE *f = fopen("sdmc:/3ds/ctr64/norot16.txt", "r")) {
+        fclose(f);
+        ctr64_norot16 = true;
     }
     if (FILE *st = fopen("sdmc:/3ds/ctr64/slowtex.txt", "r")) {
         fclose(st);
@@ -1910,6 +1942,33 @@ static void *linear_alloc_safe(u32 bytes, u32 align)
     return linearMemAlign(bytes, align);
 }
 extern "C" bool ctr64_xlinear_free(void *p);
+extern "C" bool ctr64_mem_grant_gpu(void);
+extern "C" const char *ctr64_mem_reserve_state(void);
+
+/* Shadow copies (shadowOf) are a cache of other storage: when GPU memory runs out they go before
+ * an allocation fails, except those bound for the draw being set up. Dinosaur Planet's name entry
+ * on hardware (2026-11-29): its 640x480 frame buffers at exact widths keep 1024x512 shadows of
+ * 2 MB, three of them, and a frame buffer it then displayed found no storage and showed black.
+ * Waits for the GPU (it may still read them). Returns whether any were freed. */
+bool ContextImplPica::freeIdleShadows()
+{
+    bool freed = false;
+    for (size_t i = 0; i < m_shadows.size();) {
+        Shadow &x = m_shadows[i];
+        if (x.p == m_shadowBound[0] || x.p == m_shadowBound[1]) {
+            i++;
+            continue;
+        }
+        if (!freed) {
+            pica_flush();
+            pica_wait_idle();
+        }
+        freeNow(x.p, false, (u32)x.tw * x.th * x.bpp);
+        m_shadows.erase(m_shadows.begin() + i);
+        freed = true;
+    }
+    return freed;
+}
 
 void ContextImplPica::freeNow(void *p, bool vram, u32 bytes)
 {
@@ -1989,8 +2048,18 @@ void *ContextImplPica::gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool 
         const bool evicted = ctr64_tex_evict(bytes) != 0;
         if (evicted)
             ctr64_gfx_evicted++;
-        if (drained && !evicted)
+        if (drained && !evicted) {
+            if (freeIdleShadows())
+                continue; /* the GPU is idle now: try again at once */
+            if (ctr64_mem_grant_gpu()) { /* main.c: the New 3DS reserve as GPU memory */
+                char line[160];
+                snprintf(line, sizeof(line), "GPU memory: reserve taken for %lu KB at %s: %s", (unsigned long)(bytes >> 10),
+                         where ? where : "?", ctr64_mem_reserve_state());
+                ctr64_log_line(line);
+                continue;
+            }
             break; /* nothing new to free: one GPU drain per attempt that can help */
+        }
         drained = true;
         CTR64_PROF(29);
         pica_flush();
@@ -2061,6 +2130,14 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
         const u16 ew = (u16)((t.w + 31) & ~31u);
         const u16 eh = (u16)((t.h + 7) & ~7u);
         if (ew < t.tw || eh < t.th) {
+            static unsigned logged;
+            if (logged < 8) { /* Pokemon Stadium 2 re-creates such targets every frame */
+                logged++;
+                char line[144];
+                snprintf(line, sizeof(line), "frame buffer %ux%u: no room for %ux%u storage (linear free %lu KB, VRAM free %lu KB), %ux%u",
+                         t.w, t.h, t.tw, t.th, (unsigned long)(linearSpaceFree() >> 10), (unsigned long)(vramSpaceFree() >> 10), ew, eh);
+                ctr64_log_line(line);
+            }
             t.tw = ew;
             t.th = eh;
             bytes = storageBytes(t);
@@ -2120,6 +2197,62 @@ void ContextImplPica::moveToVram(u32 id, bool copy)
  * now are kept in VRAM: a target not in VRAM displaces the one drawn longest ago (not in this
  * frame), which a GPU copy moves to FCRAM. VRAM is only ever written by the GPU, in queue order,
  * so the displaced storage is reusable at once. Dev switch novramlru.txt: off. */
+/* A render target stored at an exact width is sampled through a power-of-two shadow (shadowOf).
+ * When no memory for that shadow can be found, the texture was bound empty and drew black: Pokemon
+ * Stadium 2 with anti-aliasing off on hardware (2026-11-29) cycles three 320x240 color buffers, the
+ * first made at an exact width before the switch to power-of-two widths (g_shadow_heavy), the
+ * others at 512x256 in VRAM; its 512 KB shadow never fitted the linear heap, so every third
+ * present (the odd VIs) showed a black picture. Such a target gets power-of-two storage instead,
+ * laid out as its shadow would be (tiles in place, the unused rows first), through gpuAlloc (VRAM
+ * first, GLideN64's texture cache evicted for room), and is then sampled directly. Run at a
+ * present, never while a draw is being set up. */
+bool ContextImplPica::toPotStorage(u32 id)
+{
+    Tex *t = tex(id);
+    if (!t || !t->rt || t->depth || !t->data || !needs_shadow(*t))
+        return false;
+    Tex n = *t;
+    n.tw = pot(t->tw);
+    n.th = pot(t->th);
+    const u32 bytes = storageBytes(n), bpp = t->bpp;
+    bool vram = false;
+    void *p = gpuAlloc(bytes, true, vram, false);
+    if (!p) {
+        if (t->n16)
+            g_fb16_nofit = true; /* 16-bit storage from the next present: half the memory */
+        char line[96];
+        snprintf(line, sizeof(line), "frame buffer %u: no shadow memory, no room for %lu KB storage either", (unsigned)id,
+                 (unsigned long)(bytes >> 10));
+        ctr64_log_line(line);
+        return false;
+    }
+    if (vram) {
+        pica_fill_zero(p, bytes);
+    } else {
+        memset(p, 0, bytes);
+        pica_cache_flush(p, bytes);
+    }
+    /* each tile row of the old storage into the wider row of the new, rows shifted up by the
+     * extra rows (storage row r is image row th - 1 - r) */
+    const u32 run = (u32)t->tw * 8 * bpp, out = (u32)n.tw * 8 * bpp, rows = t->th / 8;
+    pica_copy_rect(static_cast<u8 *>(p) + (n.th - t->th) / 8 * out, t->data, run * rows, run / 16, 0,
+                   (out - run) / 16);
+    t->used_frame = pica_frame_number();
+    releaseStorage(*t); /* the copy above still reads it: freed once the GPU is past */
+    t->data = p;
+    t->vram = vram;
+    t->tw = n.tw;
+    t->th = n.th;
+    t->dirty = true;
+    t->gen++;
+    storageChanged(id);
+    char line[96];
+    snprintf(line, sizeof(line), "frame buffer %u: no shadow memory, %ux%u storage (%s)", (unsigned)id, n.tw, n.th,
+             vram ? "VRAM" : "FCRAM");
+    ctr64_log_line(line);
+    return true;
+}
+
 bool ContextImplPica::evictToFcram(u32 id)
 {
     Tex *t = tex(id);
@@ -2970,6 +3103,7 @@ void ContextImplPica::convert16(u32 id)
     }
     t->fmt = GPU_RGBA5551;
     t->bpp = 2;
+    t->pot_tried = false; /* half the memory now: a shadow or power-of-two storage may fit */
     storageChanged(id);
 }
 
@@ -3250,6 +3384,10 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
         }
         void *sh = shadowOf(m_unit[unit], *t, copied, need, unit ? m_shadowBound[0] : nullptr);
         m_shadowBound[unit] = sh;
+        if (!sh && t->rt && !t->depth && !t->pot_tried) {
+            t->pot_tried = true; /* once: gpuAlloc waits for the GPU when out of memory */
+            m_wantPot.push_back(m_unit[unit]); /* no shadow memory: power-of-two storage at the next present */
+        }
         if (!sh) {
             pica_texture(unit, NULL, 0, 0, GPU_RGBA8, 0);
             return;
@@ -3926,6 +4064,22 @@ static inline bool guard_out(const float pl[GB_PLANES][3], const GVtx &g)
         return true;
     return g.x > pl[0][2] * w || g.x < -pl[1][2] * w || g.y > pl[2][2] * w || g.y < -pl[3][2] * w;
 }
+/* An index past the batch's vertices: its triangle is skipped (reading v[] there read outside the
+ * vertices, and guard_clip_idx's stamp/remap tables are only as long as the largest batch). Logged once. */
+static bool guard_bad_index(u32 ia, u32 ib, u32 ic, u32 count)
+{
+    if (ia < count && ib < count && ic < count)
+        return false;
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        char line[96];
+        snprintf(line, sizeof(line), "guard clip: vertex index %u/%u/%u past %u vertices (triangle skipped)",
+                 (unsigned)ia, (unsigned)ib, (unsigned)ic, (unsigned)count);
+        ctr64_log_line(line);
+    }
+    return true;
+}
 GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes, const float pl[GB_PLANES][3])
 {
     auto dist = [&](int k, const float *p) { return guard_dist(pl, k, p); };
@@ -3940,7 +4094,10 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
     guard_buf.clear();
     guard_buf.reserve(ntri * 3 + 32);
     for (u32 t = 0; t < ntri; t++) {
-        const GVtx &a = v[vidx(t * 3)], &b = v[vidx(t * 3 + 1)], &c = v[vidx(t * 3 + 2)];
+        const u32 ia = vidx(t * 3), ib = vidx(t * 3 + 1), ic = vidx(t * 3 + 2);
+        if (guard_bad_index(ia, ib, ic, count))
+            continue;
+        const GVtx &a = v[ia], &b = v[ib], &c = v[ic];
         if (!guard_out(pl, a) && !guard_out(pl, b) && !guard_out(pl, c)) {
             guard_buf.push_back(a);
             guard_buf.push_back(b);
@@ -4012,6 +4169,135 @@ GVtx *guard_clip(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes
         return nullptr;
     memcpy(out, guard_buf.data(), n * sizeof(GVtx));
     count = n;
+    return out;
+}
+
+/* guard_clip that keeps the batch indexed: triangles inside the band keep their (shared)
+ * vertices, each used vertex once, renumbered in first-use order; clipped polygons add their
+ * vertices after them. Same triangles in the same order, same vertex values as guard_clip, without
+ * copying every vertex three times. Returns the vertices (count = how many) and the indices
+ * (idx_out, nidx_out); nullptr when out of memory or the batch is too big for 16-bit indices
+ * (then guard_clip). count == 0 with a non-null result: nothing left to draw. */
+GVtx *guard_clip_idx(GVtx *v, u32 &count, const void *elements, u32 nidx, bool bytes, const float pl[GB_PLANES][3],
+                     u16 *&idx_out, u32 &nidx_out)
+{
+    const u32 ntri = (nidx ? nidx : count) / 3;
+    if (count > 32768 || ntri > 8192)
+        return nullptr;
+    auto vidx = [&](u32 i) -> u32 {
+        if (!nidx)
+            return i;
+        return bytes ? static_cast<const u8 *>(elements)[i] : static_cast<const u16 *>(elements)[i];
+    };
+    static u32 stamp[32768];
+    static u16 remap[32768];
+    static u32 gen;
+    if (++gen == 0) {
+        memset(stamp, 0, sizeof stamp);
+        gen = 1;
+    }
+    static std::vector<GVtx> vbuf;
+    static std::vector<u16> ibuf;
+    vbuf.clear();
+    ibuf.clear();
+    vbuf.reserve(count + 32);
+    ibuf.reserve(ntri * 3 + 32);
+    auto keep = [&](u32 k) {
+        if (stamp[k] != gen) {
+            stamp[k] = gen;
+            remap[k] = (u16)vbuf.size();
+            vbuf.push_back(v[k]);
+        }
+        ibuf.push_back(remap[k]);
+    };
+    for (u32 t = 0; t < ntri; t++) {
+        const u32 ia = vidx(t * 3), ib = vidx(t * 3 + 1), ic = vidx(t * 3 + 2);
+        if (guard_bad_index(ia, ib, ic, count))
+            continue;
+        const GVtx &a = v[ia], &b = v[ib], &c = v[ic];
+        if (!guard_out(pl, a) && !guard_out(pl, b) && !guard_out(pl, c)) {
+            keep(ia);
+            keep(ib);
+            keep(ic);
+            continue;
+        }
+        if ((a.w < GB_W && b.w < GB_W && c.w < GB_W) ||
+            (a.w > GB_WFAR && b.w > GB_WFAR && c.w > GB_WFAR))
+            continue;
+        ClipV poly[2][9];
+        int m = 3, cur = 0;
+        poly[0][0] = to_clip(a);
+        poly[0][1] = to_clip(b);
+        poly[0][2] = to_clip(c);
+        bool clipped = false;
+        for (int k = 0; k < GB_PLANES && m >= 3; k++) {
+            float d[9];
+            bool out_any = false, in_any = false;
+            for (int i = 0; i < m; i++) {
+                d[i] = guard_dist(pl, k, poly[cur][i].p);
+                out_any |= d[i] < 0.0f;
+                in_any |= d[i] >= 0.0f;
+            }
+            if (!out_any)
+                continue;
+            if (!in_any) {
+                m = 0;
+                break;
+            }
+            clipped = true;
+            int m2 = 0;
+            for (int i = 0; i < m && m2 < 9; i++) {
+                const int j = (i + 1) % m;
+                const ClipV &P = poly[cur][i], &Q = poly[cur][j];
+                if (d[i] >= 0.0f)
+                    poly[cur ^ 1][m2++] = P;
+                if ((d[i] >= 0.0f) != (d[j] >= 0.0f) && m2 < 9) {
+                    const float s = d[i] / (d[i] - d[j]);
+                    ClipV &R = poly[cur ^ 1][m2++];
+                    for (int e = 0; e < 4; e++) {
+                        R.p[e] = P.p[e] + (Q.p[e] - P.p[e]) * s;
+                        R.c[e] = P.c[e] + (Q.c[e] - P.c[e]) * s;
+                        R.st[e] = P.st[e] + (Q.st[e] - P.st[e]) * s;
+                    }
+                }
+            }
+            m = m2;
+            cur ^= 1;
+        }
+        if (!clipped) {
+            keep(ia);
+            keep(ib);
+            keep(ic);
+            continue;
+        }
+        if (m < 3)
+            continue;
+        /* the polygon's vertices once each, fanned (guard_clip emits the same triangles) */
+        if (vbuf.size() + m + count > 0xFFFF)
+            return nullptr; /* could pass 16-bit indices (count: originals kept later): guard_clip */
+        const u16 base = (u16)vbuf.size();
+        for (int i = 0; i < m; i++)
+            vbuf.push_back(from_clip(poly[cur][i]));
+        for (int i = 1; i + 1 < m; i++) {
+            ibuf.push_back(base);
+            ibuf.push_back((u16)(base + i));
+            ibuf.push_back((u16)(base + i + 1));
+        }
+    }
+    const u32 n = (u32)vbuf.size(), ni = (u32)ibuf.size();
+    if (!ni) {
+        count = 0;
+        return v;
+    }
+    GVtx *out = static_cast<GVtx *>(pica_frame_alloc(n * sizeof(GVtx), 16));
+    u16 *io = out ? static_cast<u16 *>(pica_frame_alloc(ni * 2, 16)) : nullptr;
+    if (!io)
+        return nullptr;
+    memcpy(out, vbuf.data(), n * sizeof(GVtx));
+    memcpy(io, ibuf.data(), ni * 2);
+    count = n;
+    idx_out = io;
+    nidx_out = ni;
     return out;
 }
 
@@ -4881,7 +5167,24 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         CTR64_PROF(35);
         CRUMB("gfx: tri guard");
         const u32 n_idx = (elementsCount && elements) ? elementsCount : 0;
-        if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, guardPl)) {
+        u16 *gi = nullptr;
+        u32 gn = 0;
+        u32 gcount = count;
+        GVtx *gc = (mode == DM_TRIANGLES && !g_guardflat)
+                       ? guard_clip_idx(v, gcount, n_idx ? elements : nullptr, n_idx, idxBytes, guardPl, gi, gn)
+                       : nullptr;
+        if (gc) {
+            count = gcount;
+            v = gc;
+            if (!count)
+                return; /* every triangle outside the band: nothing to draw */
+            elements = idxPool = gi;
+            elementsCount = gn;
+            idxBytes = false;
+            wPos = true;
+            for (u32 i = 0; i < count && wPos; i++)
+                wPos = gc[i].w > 1e-4f;
+        } else if (GVtx *c = guard_clip(v, count, n_idx ? elements : nullptr, n_idx, idxBytes, guardPl)) {
             idxPool = nullptr;
             v = c;
             elements = nullptr;
@@ -5793,54 +6096,83 @@ static void write_tga(const Tex &t0, const char *path, bool is_turned = false, b
 {
     if (!t0.data || t0.depth)
         return;
-    /* a VRAM target goes through a GPU copy into linear memory first: Azahar does not keep its
-     * emulated VRAM up to date for CPU reads (frames dumped from VRAM came out all zero) */
-    Tex t = t0;
-    void *lin = nullptr;
-    if (t0.vram) {
-        const u32 bytes = (u32)t0.tw * t0.th * t0.bpp;
-        CRUMB("dump: linearAlloc");
-        lin = linearAlloc(bytes);
-        if (!lin) /* the linear heap can be full (Goemon with nonpot.txt: 256 KB left): the reserve */
-            lin = ctr64_xlinear_alloc(bytes, 0x80);
-        if (!lin)
-            return;
-        pica_copy_from_vram(lin, t0.data, bytes);
-        pica_flush();
-        pica_wait_idle();
-        GSPGPU_InvalidateDataCache(lin, bytes);
-        t.data = lin;
-        t.vram = false;
-    }
     /* built here, written by the profiler's writer thread: SD writes on this thread stopped for
      * good mid-file after a state load on HW (prof_write_file) */
     CRUMB("dump: build");
-    const unsigned size = 18 + (unsigned)t.w * t.h * 4;
+    const unsigned size = 18 + (unsigned)t0.w * t0.h * 4;
     u8 *buf = (u8 *)malloc(size);
-    if (!buf) {
-        if (lin)
-            if (!ctr64_xlinear_free(lin)) linearFree(lin);
+    if (!buf)
         return;
-    }
-    const u8 hdr[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, (u8)t.w, (u8)(t.w >> 8), (u8)t.h, (u8)(t.h >> 8), 32, 8};
+    const u8 hdr[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, (u8)t0.w, (u8)(t0.w >> 8), (u8)t0.h, (u8)(t0.h >> 8), 32, 8};
     memcpy(buf, hdr, sizeof(hdr));
-    /* TGA rows are bottom-up like GL rows */
-    u8 *d = buf + 18;
-    for (u32 y = 0; y < t.h; y++)
-        for (u32 x = 0; x < t.w; x++, d += 4) {
-            u32 v = load_texel(t, is_turned ? gl_index(y, t.th - 1 - x, t.tw, t.th) : gl_index(x, y, t.tw, t.th));
-            d[0] = v >> 8; d[1] = v >> 16; d[2] = v >> 24; d[3] = v; /* BGRA */
+    /* A VRAM target goes through GPU copies into linear memory: Azahar does not keep its emulated
+     * VRAM up to date for CPU reads (frames dumped from VRAM came out all zero). One strip of 8-row
+     * tiles at a time through a small buffer: a copy of the whole target did not fit in the linear
+     * heap of some games (Stunt Racer 64: 259 KB left; Ogre Battle 64), and those dumps were lost. */
+    const u32 strip = (u32)t0.tw * 8 * t0.bpp, strips = t0.th / 8;
+    u32 per = 1;
+    void *lin = nullptr;
+    if (t0.vram) {
+        CRUMB("dump: linearAlloc");
+        per = std::max<u32>(1, std::min<u32>(strips, (64u << 10) / strip));
+        lin = linearAlloc(per * strip);
+        if (!lin)
+            lin = ctr64_xlinear_alloc(per * strip, 0x80);
+        while (!lin && per > 1) {
+            per /= 2;
+            lin = linearAlloc(per * strip);
         }
+        if (!lin) {
+            free(buf);
+            return;
+        }
+    } else {
+        per = strips;
+    }
+    /* TGA rows are bottom-up like GL rows; tiled row ty is GL row th - 1 - ty, or the column ty of
+     * a turned target */
+    for (u32 ty0 = 0; ty0 < t0.th; ty0 += per * 8) {
+        const u32 ty1 = std::min<u32>(t0.th, ty0 + per * 8);
+        Tex t = t0;
+        if (lin) {
+            const u32 bytes = (ty1 - ty0) / 8 * strip;
+            pica_copy_from_vram(lin, static_cast<const u8 *>(t0.data) + (size_t)ty0 / 8 * strip, bytes);
+            pica_flush();
+            pica_wait_idle();
+            GSPGPU_InvalidateDataCache(lin, bytes);
+            t.data = static_cast<u8 *>(lin) - (size_t)ty0 / 8 * strip; /* indices below stay in this strip */
+            t.vram = false;
+        }
+        if (is_turned) {
+            for (u32 x = ty0; x < ty1 && x < t.w; x++)
+                for (u32 y = 0; y < t.h; y++) {
+                    const u32 v = load_texel(t, gl_index(y, t.th - 1 - x, t.tw, t.th));
+                    u8 *d = buf + 18 + ((size_t)y * t.w + x) * 4;
+                    d[0] = v >> 8; d[1] = v >> 16; d[2] = v >> 24; d[3] = v; /* BGRA */
+                }
+        } else {
+            for (u32 ty = ty0; ty < ty1; ty++) {
+                const u32 y = t.th - 1 - ty;
+                if (y >= t.h)
+                    continue;
+                u8 *d = buf + 18 + (size_t)y * t.w * 4;
+                for (u32 x = 0; x < t.w; x++, d += 4) {
+                    const u32 v = load_texel(t, gl_index(x, y, t.tw, t.th));
+                    d[0] = v >> 8; d[1] = v >> 16; d[2] = v >> 24; d[3] = v; /* BGRA */
+                }
+            }
+        }
+    }
+    if (lin)
+        if (!ctr64_xlinear_free(lin)) linearFree(lin);
     if (gamma)
-        apply_dump_gamma(buf + 18, (unsigned)t.w * t.h, 4);
+        apply_dump_gamma(buf + 18, (unsigned)t0.w * t0.h, 4);
     CRUMB("dump: hand over");
     if (!prof_write_file(path, buf, size))
         free(buf);
     CRUMB("dump: flush");
     prof_files_flush(3000);
     CRUMB("dump: done");
-    if (lin)
-        if (!ctr64_xlinear_free(lin)) linearFree(lin);
 }
 
 void ContextImplPica::previewAspect(int aspect, int sourceAspect)
@@ -5868,6 +6200,12 @@ void ContextImplPica::redrawWindow()
 void ContextImplPica::present()
 {
     flushRectBatch();
+    if (!m_wantPot.empty()) {
+        ensureFrame();
+        for (u32 id : m_wantPot)
+            toPotStorage(id);
+        m_wantPot.clear();
+    }
     m_previewSourceAspect = -1;
     struct PresentTimer {
         unsigned long long t0 = svcGetSystemTick();
@@ -5915,6 +6253,11 @@ void ContextImplPica::present()
         fflush(m_rtLog);
     }
     g_rt_pot_bytes = rt_pot;
+    if (!g_fb16 && !g_nofb16 && g_fb16_nofit) {
+        g_fb16 = true;
+        ctr64_fb_rebuild = true;
+        ctr64_log_line("frame buffers: 16 bit from now on (a 16-bit buffer found no memory)");
+    }
     if (!g_fb16 && !g_nofb16 && ++g_fb16_presents >= 64) { /* VRAM too small for the game's targets? */
         g_fb16_runs = g_fb16_moved > k_fb16_kb ? g_fb16_runs + 1 : 0;
         g_fb16 = g_fb16_runs >= 2;

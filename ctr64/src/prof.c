@@ -381,7 +381,7 @@ extern unsigned long long ctr_jit_compile_ticks, ctr_jit_flush_ticks;
 extern unsigned long long ctr64_sp_ticks[3];
 extern unsigned ctr64_gfx_wait_why[3];
 extern unsigned ctr64_gfx_worker_ticks[3];
-extern unsigned ctr64_vi_frames;
+extern unsigned ctr64_game_frames; /* gfx_async.c: new frames, interlaced fields not counted */
 extern unsigned long long pica_prof_ticks[2]; /* pica.c: fence waits, vblank waits */
 unsigned long long pica_prof_gpu_idle(void);
 unsigned pica_prof_presents(void);
@@ -411,7 +411,7 @@ static void snapshot(unsigned long long *s)
     s[C_FENCE] = pica_prof_ticks[0];
     s[C_VBLANK] = pica_prof_ticks[1];
     s[C_GPUIDLE] = pica_prof_gpu_idle();
-    s[C_FRAMES] = ctr64_vi_frames;
+    s[C_FRAMES] = ctr64_game_frames;
     s[C_PRESENTS] = pica_prof_presents();
 }
 
@@ -484,7 +484,15 @@ void prof_vi_end(unsigned vi, bool behind)
         extern unsigned long long ctr64_prof_total[48];
         extern const char *const ctr64_prof_names[48];
         static unsigned long long scope0[48];
-        if (wall > SYSCLOCK_ARM11 / 40) { /* > 25 ms */
+        /* dev switch profallvi.txt: every VI (scopes over 0.5 ms) */
+        static int all_vi = -1;
+        if (all_vi < 0) {
+            FILE *f = fopen("sdmc:/3ds/ctr64/profallvi.txt", "r");
+            all_vi = f != NULL;
+            if (f)
+                fclose(f);
+        }
+        if (all_vi || wall > SYSCLOCK_ARM11 / 40) { /* > 25 ms */
             char line[512];
             int n = snprintf(line, sizeof(line), "s %u", vi);
             for (int i = 0; i < 48 && n < (int)sizeof(line) - 24; i++) {

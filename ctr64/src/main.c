@@ -135,6 +135,7 @@ int ctr64_aa_ready(void)
 /* the running game can never have anti-aliasing: its heap needs the GPU reserve (a ROM over
  * XRES_ROM_MAX, or a game in heap_hungry) - the menu says so instead of "next game started" */
 static int g_aa_excluded;
+static bool g_heap_hungry; /* ctr64_mem_prepare: a game whose heap may need the reserve */
 int ctr64_aa_excluded(void)
 {
     return g_aa_excluded;
@@ -197,6 +198,7 @@ void ctr64_mem_prepare(long rom_bytes, const char *game_id)
     const bool pal = game_id && game_id[3] && strchr("DFHILPSUWXY", game_id[3]);
     const bool want = ((ctr64_setting_aa && ctr64_setting_fb_emulation) || pal) && rom_bytes <= XRES_ROM_MAX && !hungry;
     g_aa_excluded = rom_bytes > XRES_ROM_MAX || hungry;
+    g_heap_hungry = hungry;
     u32 addr;
 
     if (!g_xres)
@@ -255,6 +257,43 @@ void ctr64_mem_prepare(long rom_bytes, const char *game_id)
     } else if (!want && g_xres_state == 1 && !pool_in_use()) {
         pool_release();
     }
+}
+
+/* GPU memory ran out with the reserve unused (anti-aliasing off, an NTSC game): frame buffers
+ * the hardware samples at power-of-two sizes only did not fit, 2 MB each at 640x480. Dinosaur
+ * Planet's name entry needs five of them and a depth buffer; the 16 MB linear heap had no 2 MB
+ * block left and the screen showed black (2026-11-29). The reserve becomes GPU memory if the main
+ * heap can spare it: not for games listed as heap-hungry, and only with 16 MB of heap free (a
+ * streamed ROM: ~26 MB free; Paper Mario's whole 40 MB ROM leaves much less). Taken in the biggest
+ * linear pieces available, as the heap lent at game start. Returns whether memory was added. */
+bool ctr64_mem_grant_gpu(void)
+{
+    if (!g_xres || g_xres_state != 0 || g_heap_hungry)
+        return false;
+    struct mallinfo mi = mallinfo();
+    const u32 room = __ctru_heap + __ctru_heap_size - (u32)sbrk(0);
+    if ((u64)mi.fordblks + room < 16u * 1024 * 1024)
+        return false;
+    u32 addr, got = 0, chunk = XRES_BYTES;
+    int segs = 0;
+    while (got < XRES_BYTES && segs < XSEG_MAX && chunk >= 0x100000) {
+        if (chunk > XRES_BYTES - got)
+            chunk = XRES_BYTES - got;
+        if (R_SUCCEEDED(svcControlMemory(&addr, 0, 0, chunk, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE))) {
+            g_xseg[segs].base = addr;
+            g_xseg[segs].bytes = chunk;
+            g_xseg[segs].n = 0;
+            segs++;
+            got += chunk;
+        } else {
+            chunk = (chunk / 2) & ~0xFFFFFu;
+        }
+    }
+    if (!segs)
+        return false;
+    g_xres_state = 1;
+    snprintf(g_xdiag, sizeof(g_xdiag), "on demand: %lu KB in %d pieces", (unsigned long)got / 1024, segs);
+    return true;
 }
 
 /* The main heap ran out: extend it in place (it is one block from 0x08000000) with the reserve
@@ -935,12 +974,13 @@ static void run_game(void)
                         (float)ctr64_sp_ticks[2] * 1000.0f / SYSCLOCK_ARM11 / 60,
                         audio_ndsp_queued_ms(), audio_ndsp_rate());
                 {
-                    /* the game's frames per second: VIs with a new origin (as DaedalusX64 counts) */
-                    extern unsigned ctr64_vi_frames;
+                    /* the game's frames per second: VIs with a new origin (as DaedalusX64 counts), an
+                     * interlaced field's one-line step not counted (gfx_async.c) */
+                    extern unsigned ctr64_game_frames;
                     static unsigned frames_seen;
                     extern unsigned int ctr64_gfx_fcram[2], ctr64_gfx_far_draws;
                     fprintf(g_stats, "  game frames %.1f/s, draws into FCRAM targets: color %u depth %u; draws clipped at far w %u\n",
-                            (ctr64_vi_frames - frames_seen) * 1000.0f / wall, ctr64_gfx_fcram[0], ctr64_gfx_fcram[1],
+                            (ctr64_game_frames - frames_seen) * 1000.0f / wall, ctr64_gfx_fcram[0], ctr64_gfx_fcram[1],
                             ctr64_gfx_far_draws);
                     ctr64_gfx_fcram[0] = ctr64_gfx_fcram[1] = ctr64_gfx_far_draws = 0;
                     {
@@ -999,7 +1039,7 @@ static void run_game(void)
                         ctr64_audio_in_frames = 0;
                         last_vi = ctr64_vi_count;
                     }
-                    frames_seen = ctr64_vi_frames;
+                    frames_seen = ctr64_game_frames;
                 }
                 { /* DEV ONLY - remove: commands that ended triangle batches (count, same words as before) */
                     extern unsigned ctr64_flushcmd[256], ctr64_flushsame[256];
@@ -1242,6 +1282,82 @@ static void crash_extra(FILE *f)
             ctr64_heartbeat != 0);
 }
 
+#ifdef CTR64_O3DS_BIG
+/* Old 3DS 96 MB build. The HOME Menu starts a title in the console's current memory layout (80 MB
+ * here), whatever its exheader asks for; a reboot through NS into the title applies the exheader's
+ * 96 MB, and then no HOME Menu runs beside it. So: started small -> reboot into ourselves once
+ * (o3ds96.txt stops a loop if the layout does not change); running big -> leaving reboots too, as
+ * there is no HOME Menu to go back to (back to the game list / Restart: into ctr64 again, Exit: the
+ * normal system). A New 3DS keeps its 124 MB mode and never reboots. */
+#define O3BIG_MARK DATA_DIR "/o3ds96.txt"
+static bool o3big_active;
+
+static bool o3big_reboot_to_self(void)
+{
+    u64 tid = 0;
+    if (R_FAILED(APT_GetProgramID(&tid)) || !tid || R_FAILED(nsInit()))
+        return false;
+    const Result r = NS_RebootToTitle(MEDIATYPE_SD, tid);
+    nsExit();
+    if (R_FAILED(r))
+        return false;
+    for (int i = 0; i < 600 && aptMainLoop(); i++) /* the reboot takes the console away */
+        svcSleepThread(50 * 1000 * 1000LL);
+    return true;
+}
+
+static void o3big_start(bool new3ds)
+{
+    if (new3ds)
+        return;
+    const long long now = (long long)time(NULL);
+    if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 90u * 1024 * 1024) {
+        o3big_active = true;
+        remove(O3BIG_MARK);
+        return;
+    }
+    long long when = 0;
+    FILE *m = fopen(O3BIG_MARK, "r");
+    if (m) {
+        if (fscanf(m, "%lld", &when) != 1)
+            when = 0;
+        fclose(m);
+    }
+    if (when && now >= when && now - when < 180) { /* rebooted a moment ago and still small */
+        remove(O3BIG_MARK);
+        printf("96 MB mode did not start: running in %lu MB\n",
+               (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
+        return;
+    }
+    m = fopen(O3BIG_MARK, "w");
+    if (m) {
+        fprintf(m, "%lld\n", now);
+        fclose(m);
+    }
+    printf("Old 3DS: restarting into 96 MB mode...\n");
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    if (!o3big_reboot_to_self())
+        remove(O3BIG_MARK);
+}
+
+/* leaving in the 96 MB layout: to_list = back to ctr64's game list (or Restart), else the system */
+static void o3big_leave(bool to_list)
+{
+    if (!o3big_active)
+        return;
+    if (to_list && o3big_reboot_to_self())
+        return;
+    if (R_SUCCEEDED(nsInit())) {
+        NS_RebootSystem();
+        nsExit();
+    }
+    APT_HardwareResetAsync();
+    for (int i = 0; i < 600 && aptMainLoop(); i++)
+        svcSleepThread(50 * 1000 * 1000LL);
+}
+#endif
+
 /* DEV ONLY - remove: the app's thread count (resource limit) appended to threads.txt */
 int main(void)
 {
@@ -1256,6 +1372,10 @@ int main(void)
     crash_install(crash_extra);
     APT_CheckNew3DS(&new3ds);
     osSetSpeedupEnable(true);
+#ifdef CTR64_O3DS_BIG
+    if (!envIsHomebrew())
+        o3big_start(new3ds);
+#endif
     hidScanInput();
     bool gpu_test = (hidKeysHeld() & KEY_SELECT) != 0;
 
@@ -1403,12 +1523,21 @@ int main(void)
     }
     if (remote_active()) /* a remote test ended (or a restart was asked for): back to remote mode */
         g_quit = MENU_GAME_LIST;
-    if ((g_quit == MENU_GAME_LIST || g_quit == MENU_RESTART) && !envIsHomebrew())
+    const bool to_list = g_quit == MENU_GAME_LIST || g_quit == MENU_RESTART;
+#ifdef CTR64_O3DS_BIG
+    const bool big = o3big_active;
+#else
+    const bool big = false;
+#endif
+    if (to_list && !envIsHomebrew() && !big)
         aptSetChainloaderToSelf();
     pica_wait_idle();
     video_exit();
-    gfxExit();
     ctr64_time_mark("exit");
     ctr64_time_flush();
+#ifdef CTR64_O3DS_BIG
+    o3big_leave(to_list); /* saves are written (core_host_shutdown): reboots, does not return */
+#endif
+    gfxExit();
     return 0;
 }

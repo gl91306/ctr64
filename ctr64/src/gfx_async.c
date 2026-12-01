@@ -695,13 +695,23 @@ static void w_process_dlist(void)
         run_inline(C_DLIST, NULL);
 }
 
-unsigned ctr64_vi_frames; /* VIs whose origin changed: the game's frames (stats.log) */
+unsigned ctr64_vi_frames; /* VIs whose origin changed (g_slow_game) */
+/* The game's new frames for the profiler and stats.log: like ctr64_vi_frames, but an interlaced
+ * picture (VI status serrate bit) moves the origin by one line every field within the same frame
+ * (Ogre Battle 64, FIFA 99: +1 / +2 lines of one buffer, each VI), so such a step is not a new frame. */
+unsigned ctr64_game_frames;
 static void w_update_screen(void)
 {
     static uint32_t last_origin;
     ctr64_vi_count++;
-    if (g_dev.vi.regs[VI_ORIGIN_REG] != last_origin) {
-        last_origin = g_dev.vi.regs[VI_ORIGIN_REG];
+    const uint32_t origin = g_dev.vi.regs[VI_ORIGIN_REG];
+    if (origin != last_origin) {
+        const uint32_t status = g_dev.vi.regs[VI_STATUS_REG];
+        const uint32_t line = g_dev.vi.regs[VI_WIDTH_REG] * ((status & 3) == 3 ? 4 : 2);
+        const uint32_t step = origin > last_origin ? origin - last_origin : last_origin - origin;
+        if (!(status & 0x40) || step != line)
+            ctr64_game_frames++;
+        last_origin = origin;
         ctr64_vi_frames++;
     }
     {

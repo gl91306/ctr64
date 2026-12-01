@@ -645,6 +645,26 @@ void ctr_jit_init(void *base, unsigned int size)
             fclose(fc);
         }
     }
+    {   /* dev switch jitlimits.txt "<fast> <cap>": the fast-compile length and block cap (new_dynarec.c) */
+        extern int ctr64_jit_fast_len, ctr64_jit_cap;
+        FILE *jl = fopen("sdmc:/3ds/ctr64/jitlimits.txt", "r");
+        if (jl) {
+            int f = ctr64_jit_fast_len, c = ctr64_jit_cap;
+            if (fscanf(jl, "%d %d", &f, &c) >= 1) {
+                ctr64_jit_fast_len = f;
+                ctr64_jit_cap = c;
+            }
+            fclose(jl);
+        }
+    }
+    {   /* dev switch nofpcache.txt: no VFP register cache in compiled code (assem_arm.c) */
+        extern int ctr64_fpr_cache;
+        FILE *nf = fopen("sdmc:/3ds/ctr64/nofpcache.txt", "r");
+        if (nf) {
+            ctr64_fpr_cache = 0;
+            fclose(nf);
+        }
+    }
     if (!ctr_jit_blockmap_file) {
         ctr_jit_blockmap_file = fopen("sdmc:/3ds/ctr64/blockmap.txt", "r") ? fopen("sdmc:/3ds/ctr64/blockmap.log", "w") : NULL;
         if (ctr_jit_blockmap_file) /* written at quit: big writes (small ones took minutes on the SD card) */

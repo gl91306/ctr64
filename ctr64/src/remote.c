@@ -62,9 +62,14 @@ static int send_all(int s, const void *p, size_t n)
 
 /* waits until s can be read, serving the HOME button and power (APT) every 100 ms; -1 when the
  * system asks the app to close */
+static int g_client = -1; /* the PC's connection: dropped after 2 min of silence (a killed PC script) */
+
 static int wait_readable(int s)
 {
+    int idle = 0;
     for (;;) {
+        if (s == g_client && ++idle > 1200)
+            return -1;
         struct pollfd pf = {s, POLLIN, 0};
         const int r = poll(&pf, 1, 100);
         if (r > 0)
@@ -318,6 +323,7 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
             continue;
         }
         char line[400];
+        g_client = s;
         while (!stop && recv_line(s, line, sizeof(line)) == 0) {
             char path[320];
             unsigned long size = 0;
@@ -365,6 +371,7 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
             }
         }
         close(s);
+        g_client = -1;
     }
 done:
     if (g_listen >= 0)
