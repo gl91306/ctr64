@@ -168,6 +168,8 @@ static int put_file_z(int s, const char *path, u32 comp_size, char *inbuf)
 {
     mkdirs(path);
     FILE *f = fopen(path, "wb");
+    if (f)
+        setvbuf(f, NULL, _IONBF, 0);
     char *outbuf = (char *)malloc(CHUNK);
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
@@ -188,7 +190,7 @@ static int put_file_z(int s, const char *path, u32 comp_size, char *inbuf)
             continue;
         zs.next_in = (Bytef *)inbuf;
         zs.avail_in = k;
-        while (zs.avail_in > 0) {
+        do {
             zs.next_out = (Bytef *)outbuf;
             zs.avail_out = CHUNK;
             const int zr = inflate(&zs, Z_NO_FLUSH);
@@ -197,13 +199,13 @@ static int put_file_z(int s, const char *path, u32 comp_size, char *inbuf)
                 ok = 0;
                 break;
             }
-            if (zr == Z_STREAM_END)
+            if (zr == Z_STREAM_END || zr == Z_BUF_ERROR)
                 break;
-            if (zr != Z_OK && zr != Z_BUF_ERROR) {
+            if (zr != Z_OK) {
                 ok = 0;
                 break;
             }
-        }
+        } while (zs.avail_out == 0);
     }
     if (zok)
         inflateEnd(&zs);
