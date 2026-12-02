@@ -120,6 +120,7 @@ static void RETRO_CALLCONV core_log(enum retro_log_level level, const char *fmt,
 
 static void set_variables(const struct retro_variable *vars)
 {
+    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
     H.nopts = 0;
     for (; vars->key && H.nopts < MAX_OPTIONS; vars++) {
         Option *o = &H.opts[H.nopts++];
@@ -132,6 +133,8 @@ static void set_variables(const struct retro_variable *vars)
         for (size_t i = 0; i < sizeof(k_overrides) / sizeof(k_overrides[0]); i++)
             if (!strcmp(o->key, k_overrides[i].key))
                 snprintf(o->value, sizeof(o->value), "%s", k_overrides[i].value);
+        if (legacy_layout && !strcmp(o->key, "mupen64plus-MaxTxCacheSize"))
+            snprintf(o->value, sizeof(o->value), "150");
         for (int i = 0; i < H.nuser; i++)
             if (!strcmp(o->key, H.user[i].key))
                 snprintf(o->value, sizeof(o->value), "%s", H.user[i].value);

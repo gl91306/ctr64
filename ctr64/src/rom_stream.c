@@ -206,14 +206,15 @@ bool rom_stream_wanted(long size, const char *data_dir)
     g_stress = f != NULL;
     if (f)
         fclose(f);
-    g_min_slots = g_stress ? 8 : RS_MIN_SLOTS;
-    g_max_slots = g_stress ? 24 : (int)RS_MAX_PAGES;
+    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    g_min_slots = legacy_layout ? 4 : g_stress ? 8 : RS_MIN_SLOTS;
+    g_max_slots = legacy_layout ? 12 : g_stress ? 24 : (int)RS_MAX_PAGES;
     snprintf(path, sizeof(path), "%s/romstream.txt", data_dir); /* developer switch: always */
     f = fopen(path, "r");
     const bool forced = f != NULL;
     if (f)
         fclose(f);
-    if (forced || g_stress)
+    if (forced || g_stress || legacy_layout)
         return true;
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);

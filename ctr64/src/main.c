@@ -122,7 +122,7 @@ void __wrap___system_allocateHeaps(void)
         __ctru_heap_size = remaining - __ctru_linear_heap_size;
     } else {
         /* little room (the Old 3DS 96 MB CIA starts in 64 MB only to reboot itself): half each */
-        __ctru_linear_heap_size = (remaining / 2) & ~0xFFFFFu;
+        __ctru_linear_heap_size = remaining > 10u * 1024 * 1024 ? (5632u * 1024) : ((remaining / 2) & ~0xFFFFFu);
         __ctru_heap_size = remaining - __ctru_linear_heap_size;
         g_heapdiag[5] = 1;
     }

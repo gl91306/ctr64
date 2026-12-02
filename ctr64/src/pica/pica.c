@@ -36,6 +36,8 @@ typedef struct {
 
 static struct {
     Slot slots[SLOT_COUNT];
+    u32 cmd_cap;
+    size_t pool_cap;
     int cur;
     bool in_frame;
     gfxScreen_t lcd;
@@ -437,9 +439,9 @@ void pica_debug_dump(FILE *f, const char *dir, bool regs_only)
     for (int i = 0; i < SLOT_COUNT; i++) {
         char n[32];
         snprintf(n, sizeof(n), "cmd%d.bin", i);
-        u32 a = dump_file(dir, n, P.slots[i].cmd, CMDBUF_BYTES);
+        u32 a = dump_file(dir, n, P.slots[i].cmd, P.cmd_cap);
         snprintf(n, sizeof(n), "pool%d.bin", i);
-        u32 b = dump_file(dir, n, P.slots[i].pool, POOL_BYTES);
+        u32 b = dump_file(dir, n, P.slots[i].pool, P.pool_cap);
         fprintf(f, "dump slot %d: cmd %lu pool %lu bytes written\n", i, (unsigned long)a, (unsigned long)b);
         fflush(f);
     }
@@ -587,12 +589,15 @@ bool pica_init(void)
             fclose(f);
     }
     memset(&P, 0, sizeof(P));
+    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    P.cmd_cap = legacy_layout ? (128 * 1024) : CMDBUF_BYTES;
+    P.pool_cap = legacy_layout ? (256 * 1024) : POOL_BYTES;
     LightLock_Init(&g_present_lock);
     CondVar_Init(&g_present_changed);
     g_present_stop = false;
     for (int i = 0; i < SLOT_COUNT; i++) {
-        P.slots[i].cmd = linearMemAlign(CMDBUF_BYTES, 16);
-        P.slots[i].pool = linearMemAlign(POOL_BYTES, 128);
+        P.slots[i].cmd = linearMemAlign(P.cmd_cap, 16);
+        P.slots[i].pool = linearMemAlign(P.pool_cap, 128);
         if (!P.slots[i].cmd || !P.slots[i].pool)
             return false;
     }
@@ -689,7 +694,7 @@ void pica_frame_begin(void)
         queue_recycle();
 
     s->pool_used = s->pool_flushed = 0;
-    GPUCMD_SetBuffer(s->cmd, CMDBUF_BYTES / 4, 0);
+    GPUCMD_SetBuffer(s->cmd, P.cmd_cap / 4, 0);
     pica_state_reset();
     P.frame_first_entry = queue_enqueued();
     P.tick_begin = svcGetSystemTick();
@@ -1072,13 +1077,13 @@ void pica_reserve(u32 cmd_bytes, size_t pool_bytes)
     Slot *s = &P.slots[P.cur];
     u32 cmd_used = (u32)(gpuCmdBuf - s->cmd + gpuCmdBufOffset) * 4;
 
-    if (cmd_used + cmd_bytes + 256 <= CMDBUF_BYTES && s->pool_used + pool_bytes + 128 <= POOL_BYTES)
+    if (cmd_used + cmd_bytes + 256 <= P.cmd_cap && s->pool_used + pool_bytes + 128 <= P.pool_cap)
         return;
     /* Out of room: hand everything to the GPU, wait for it, then reuse the slot from the start.
      * The GPU keeps its register state, so the shadow state stays valid. */
     submit_commands();
     wait_fence(queue_enqueued());
-    GPUCMD_SetBuffer(s->cmd, CMDBUF_BYTES / 4, 0);
+    GPUCMD_SetBuffer(s->cmd, P.cmd_cap / 4, 0);
     s->pool_used = s->pool_flushed = 0;
 }
 
@@ -1086,7 +1091,7 @@ bool pica_room(u32 cmd_bytes, size_t pool_bytes)
 {
     Slot *s = &P.slots[P.cur];
     u32 cmd_used = (u32)(gpuCmdBuf - s->cmd + gpuCmdBufOffset) * 4;
-    return cmd_used + cmd_bytes + 256 <= CMDBUF_BYTES && s->pool_used + pool_bytes + 128 <= POOL_BYTES;
+    return cmd_used + cmd_bytes + 256 <= P.cmd_cap && s->pool_used + pool_bytes + 128 <= P.pool_cap;
 }
 
 void *pica_frame_alloc(size_t size, size_t align)
@@ -1094,7 +1099,7 @@ void *pica_frame_alloc(size_t size, size_t align)
     Slot *s = &P.slots[P.cur];
     size_t at = (s->pool_used + align - 1) & ~(align - 1);
 
-    if (at + size > POOL_BYTES)
+    if (at + size > P.pool_cap)
         return NULL;
     s->pool_used = at + size;
     return s->pool + at;
