@@ -340,6 +340,8 @@ void ctr64_gfx_drain(void);
 void ctr64_gfx_async_stop(void);
 void ctr64_audio_async_stop(void);
 
+static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsigned index, unsigned id);
+
 static int16_t input_state_normal(unsigned port, unsigned device, unsigned index, unsigned id)
 {
     /* The N64 controller read starts with its button mask. Sample here as well as at
@@ -350,13 +352,20 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
     u32 k = hidKeysHeld();
 
     if (port == 3 && vru_active()) {
-        /* the VRU's port: Z while the player talks (held talk button = the N64 Z button's 3DS
-         * button(s)) and until the words are matched (vru.c) */
-        const bool held = g_input_script.loaded /* scripted tests: the script's Z */
-                              ? input_script_state(ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2) != 0
-                              : !H.input_blocked && (k & g_settings.map[IN_Z]) != 0;
-        const bool z = vru_talk(!g_input_script.loaded && !H.input_blocked
-                                   ? control_map_z(k, held) : held);
+        /* The VRU protocol uses Z internally for speech in progress. Hero of Law
+         * starts listening when controller 1 holds C-down. Use the same mapped C
+         * input and threshold as the core's N64 controller. */
+        bool held;
+        if (vru_talk_uses_cdown()) {
+            held = input_state(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
+                               RETRO_DEVICE_ID_ANALOG_Y) > 0x4000;
+        } else if (g_input_script.loaded) {
+            held = input_script_state(ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0,
+                                      RETRO_DEVICE_ID_JOYPAD_L2) != 0;
+        } else {
+            held = !H.input_blocked && control_map_z(k, (k & g_settings.map[IN_Z]) != 0);
+        }
+        const bool z = vru_talk(held);
         if ((device & RETRO_DEVICE_MASK) != RETRO_DEVICE_JOYPAD)
             return 0;
         if (id == RETRO_DEVICE_ID_JOYPAD_MASK)

@@ -26,6 +26,7 @@ int ctr64_vru_port = -1; /* read by the core's input layer (emulate_game_control
 
 static struct {
     bool japanese;
+    bool talk_cdown;
     VruWord words[MAX_WORDS];
     int nwords, expected;
     bool mic_wanted, mic_on, mic_failed;
@@ -89,24 +90,34 @@ void vru_detect(const unsigned char *h)
 {
     ctr64_vru_port = -1;
     const bool pikachu = h[0x3B] == 'N' && h[0x3C] == 'P' && h[0x3D] == 'G';
-    const bool densha = h[0x3B] == 'N' && h[0x3C] == 'D' && h[0x3D] == '6';
-    if (!pikachu && !densha)
+    const bool densha = memcmp(h + 0x3B, "ND6", 3) == 0 ||
+                        memcmp(h + 0x3B, "CD6Z", 4) == 0; /* English localization patch */
+    const bool hero = memcmp(h + 0x20, "HLZELDA MASTER QUEST", 20) == 0 &&
+                      memcmp(h + 0x3B, "CZL", 3) == 0;
+    if (!pikachu && !densha && !hero)
         return;
     ctr64_vru_port = 3;
     V.japanese = h[0x3E] == 'J';
+    V.talk_cdown = hero;
     FILE *f = fopen("sdmc:/3ds/ctr64/vrulog.txt", "r");
     if (f) {
         fclose(f);
         V.log = fopen("sdmc:/3ds/ctr64/vru.log", "w");
         vru_rec_debug = V.log != NULL;
     }
-    vlog("vru: Voice Recognition Unit on port 4 (%s, %s words)", pikachu ? "Hey You, Pikachu!" : "Densha de GO! 64",
+    vlog("vru: Voice Recognition Unit on port 4 (%s, %s words)",
+         pikachu ? "Hey You, Pikachu!" : densha ? "Densha de GO! 64" : "Hero of Law",
          V.japanese ? "kana" : "sound unit");
 }
 
 bool vru_active(void)
 {
     return ctr64_vru_port >= 0;
+}
+
+bool vru_talk_uses_cdown(void)
+{
+    return V.talk_cdown;
 }
 
 /* ---- microphone ---- */
