@@ -1377,30 +1377,36 @@ static void o3big_start(bool new3ds)
 {
     if (new3ds)
         return;
-    const long long now = (long long)time(NULL);
-    if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 90u * 1024 * 1024) {
+    const u32 app_bytes = osGetMemRegionSize(MEMREGION_APPLICATION);
+    const u32 memtype = osGetApplicationMemType();
+    if (memtype == O3BIG_APPMEMTYPE || app_bytes >= 90u * 1024 * 1024) {
         o3big_active = true;
         remove(O3BIG_MARK);
         return;
     }
-    long long when = 0;
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(DATA_DIR, 0777);
+    const long long now = (long long)time(NULL);
     FILE *m = fopen(O3BIG_MARK, "r");
     if (m) {
-        if (fscanf(m, "%lld", &when) != 1)
-            when = 0;
+        long long when = 0;
+        const bool have_when = fscanf(m, "%lld", &when) == 1;
         fclose(m);
-    }
-    if (when && now >= when && now - when < 180) { /* rebooted a moment ago and still small */
         remove(O3BIG_MARK);
-        printf("96 MB mode did not start: running in %lu MB\n",
-               (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
-        return;
+        if (!have_when || !when || now < when || now - when < 180) {
+            printf("96 MB mode did not start (type %lu, %lu MB)\n",
+                   (unsigned long)memtype, (unsigned long)(app_bytes >> 20));
+            return;
+        }
     }
     m = fopen(O3BIG_MARK, "w");
-    if (m) {
-        fprintf(m, "%lld\n", now);
-        fclose(m);
+    if (!m) {
+        printf("96 MB reboot skipped: cannot write %s\n", O3BIG_MARK);
+        return;
     }
+    fprintf(m, "%lld\n", now);
+    fflush(m);
+    fclose(m);
     printf("Old 3DS: restarting into 96 MB mode...\n");
     gfxFlushBuffers();
     gfxSwapBuffers();
