@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <zlib.h>
 
 #include "remote.h"
 #include "core_host.h"
@@ -159,6 +160,66 @@ static int put_file(int s, const char *path, u32 size, char *buf)
     if (f && fclose(f))
         ok = 0;
     return ok ? 0 : -1;
+}
+
+/* receives comp_size zlib-compressed bytes and writes inflated bytes to path;
+ * always drains comp_size bytes so the TCP stream stays aligned. */
+static int put_file_z(int s, const char *path, u32 comp_size, char *inbuf)
+{
+    mkdirs(path);
+    FILE *f = fopen(path, "wb");
+    char *outbuf = (char *)malloc(CHUNK);
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    int zok = (f && outbuf && inflateInit(&zs) == Z_OK);
+    int ok = zok;
+    while (comp_size) {
+        const u32 k = comp_size > CHUNK ? CHUNK : comp_size;
+        if (recv_all(s, inbuf, k)) {
+            if (zok)
+                inflateEnd(&zs);
+            free(outbuf);
+            if (f)
+                fclose(f);
+            return -2;
+        }
+        comp_size -= k;
+        if (!ok)
+            continue;
+        zs.next_in = (Bytef *)inbuf;
+        zs.avail_in = k;
+        while (zs.avail_in > 0) {
+            zs.next_out = (Bytef *)outbuf;
+            zs.avail_out = CHUNK;
+            const int zr = inflate(&zs, Z_NO_FLUSH);
+            const size_t have = CHUNK - zs.avail_out;
+            if (have && fwrite(outbuf, 1, have, f) != have) {
+                ok = 0;
+                break;
+            }
+            if (zr == Z_STREAM_END)
+                break;
+            if (zr != Z_OK && zr != Z_BUF_ERROR) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (zok)
+        inflateEnd(&zs);
+    free(outbuf);
+    if (f && fclose(f))
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+static void cmd_stat(int s, const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+        reply(s, "OK %ld", (long)st.st_size);
+    else
+        reply(s, "ERR not found");
 }
 
 /* GET: "OK <size>" and the bytes */
@@ -334,6 +395,13 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
                 if (r == -2)
                     break;
                 reply(s, r ? "ERR cannot write %s" : "OK", path);
+            } else if (sscanf(line, "PUTZ %lu %319[^\n]", &size, path) == 2) {
+                const int r = put_file_z(s, path, (u32)size, buf);
+                if (r == -2)
+                    break;
+                reply(s, r ? "ERR cannot write %s" : "OK", path);
+            } else if (sscanf(line, "STAT %319[^\n]", path) == 1) {
+                cmd_stat(s, path);
             } else if (sscanf(line, "GET %319[^\n]", path) == 1) {
                 cmd_get(s, path, buf);
             } else if (sscanf(line, "LS %319[^\n]", path) == 1) {

@@ -11,6 +11,7 @@
  * after open_rom + main.c's swap); page 0 (header and boot code) is always resident.
  * Single-threaded: only the emulation thread reads the ROM. */
 #include "rom_stream.h"
+#include "core_host.h"
 
 #include <3ds.h>
 #include <malloc.h>
@@ -206,7 +207,7 @@ bool rom_stream_wanted(long size, const char *data_dir)
     g_stress = f != NULL;
     if (f)
         fclose(f);
-    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    const bool legacy_layout = ctr64_app_mem_size() <= 64u * 1024 * 1024;
     g_min_slots = legacy_layout ? 4 : g_stress ? 8 : RS_MIN_SLOTS;
     g_max_slots = legacy_layout ? 12 : g_stress ? 24 : (int)RS_MAX_PAGES;
     snprintf(path, sizeof(path), "%s/romstream.txt", data_dir); /* developer switch: always */
@@ -218,6 +219,8 @@ bool rom_stream_wanted(long size, const char *data_dir)
         return true;
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);
+    if (ctr64_sim_o3ds())
+        new3ds = false;
     /* New 3DS (124 MB mode: about 58 MB for the ROM and the game): a ROM that fits but leaves too
      * little for the game to run on would run out of memory later, so it is streamed as well (over
      * about 48 MB; no retail game is between that and the 64 MB ones, which never fit) */

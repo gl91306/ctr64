@@ -120,7 +120,7 @@ static void RETRO_CALLCONV core_log(enum retro_log_level level, const char *fmt,
 
 static void set_variables(const struct retro_variable *vars)
 {
-    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    const bool legacy_layout = ctr64_app_mem_size() <= 64u * 1024 * 1024;
     H.nopts = 0;
     for (; vars->key && H.nopts < MAX_OPTIONS; vars++) {
         Option *o = &H.opts[H.nopts++];
@@ -754,7 +754,7 @@ bool core_host_load(const char *rom_path)
         extern u32 __ctru_heap_size, __ctru_linear_heap_size;
         struct mallinfo mi = mallinfo();
         fprintf(H.log, "memory: app %lu KB, heap %lu KB (used %u KB), linear %lu KB, reserve %s, ROM %ld KB\n",
-                osGetMemRegionSize(MEMREGION_APPLICATION) / 1024, __ctru_heap_size / 1024, mi.uordblks / 1024,
+                ctr64_app_mem_size() / 1024, __ctru_heap_size / 1024, mi.uordblks / 1024,
                 __ctru_linear_heap_size / 1024, ctr64_mem_reserve_state(), size / 1024);
         {
             extern char pica_fill_report[96];

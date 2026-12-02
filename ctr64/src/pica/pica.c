@@ -1,5 +1,6 @@
 #include "pica_internal.h"
 #include "debug_crumb.h"
+#include "../core_host.h"
 
 #include <malloc.h>
 #include <math.h>
@@ -589,7 +590,7 @@ bool pica_init(void)
             fclose(f);
     }
     memset(&P, 0, sizeof(P));
-    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    const bool legacy_layout = ctr64_app_mem_size() <= 64u * 1024 * 1024;
     P.cmd_cap = legacy_layout ? (128 * 1024) : CMDBUF_BYTES;
     P.pool_cap = legacy_layout ? (256 * 1024) : POOL_BYTES;
     LightLock_Init(&g_present_lock);

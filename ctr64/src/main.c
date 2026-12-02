@@ -746,6 +746,20 @@ static void run_game(void)
         fclose(g_framelog);
         g_framelog = fopen(DATA_DIR "/framelog.log", "w");
     }
+    typedef struct {
+        u32 vi, total_us, emu_us, compile_us, flush_us, gpu_wait_us;
+        u16 flags, tris, heap_free_kb, linear_free_kb;
+    } PerfVi;
+    #define PERF_MAX 12000u
+    PerfVi *perf_buf = NULL;
+    unsigned perf_n = 0;
+    {
+        FILE *pf = fopen(DATA_DIR "/perflog.txt", "r");
+        if (pf) {
+            fclose(pf);
+            perf_buf = (PerfVi *)malloc(PERF_MAX * sizeof(PerfVi));
+        }
+    }
     if (ct) {
         g_crashtest = fgetc(ct) == 'a' ? 2 : 1;
         fclose(ct);
@@ -779,6 +793,11 @@ static void run_game(void)
         CRUMB("main: run_frame");
         u64 t0 = svcGetSystemTick();
         const u64 fl_c0 = ctr_jit_compile_ticks, fl_f0 = ctr_jit_flush_ticks;
+        const unsigned long long pf_g0 = ctr64_gfx_ticks[0];
+        const unsigned pf_s0 = ctr64_gfx_stats[3], pf_t0 = ctr64_gfx_stats[0];
+        const unsigned pf_sk0 = ctr64_frames_skipped;
+        extern volatile unsigned ctr64_dump_count;
+        const unsigned pf_d0 = ctr64_dump_count;
         extern unsigned int ctr64_disp[8]; /* new_dynarec.c: dispatch events, framelog columns 5.. */
         unsigned fl_d0[6];
         memcpy(fl_d0, ctr64_disp, sizeof(fl_d0));
@@ -820,13 +839,32 @@ static void run_game(void)
         }
         CRUMB("main: after run_frame");
         core_host_rb_tick();
-        prof_vi_run(svcGetSystemTick() - t0);
-        emu_ms += (float)(svcGetSystemTick() - t0) * 1000.0f / SYSCLOCK_ARM11;
+        const u64 t_emu1 = svcGetSystemTick();
+        prof_vi_run(t_emu1 - t0);
+        emu_ms += (float)(t_emu1 - t0) * 1000.0f / SYSCLOCK_ARM11;
         if (!g_nolimit && g_settings.speed_limit) {
             limit_speed();
         } else {
             extern volatile bool ctr64_speed_behind; /* no limit: always as fast as possible */
             ctr64_speed_behind = true;
+        }
+        if (perf_buf && perf_n < PERF_MAX) {
+            extern bool ctr64_determ(void);
+            const u64 t_tot = svcGetSystemTick() - t0;
+            PerfVi *pv = &perf_buf[perf_n++];
+            pv->vi = frames;
+            pv->total_us = (u32)(t_tot * 1000000ULL / SYSCLOCK_ARM11);
+            pv->emu_us = (u32)((t_emu1 - t0) * 1000000ULL / SYSCLOCK_ARM11);
+            pv->compile_us = (u32)((ctr_jit_compile_ticks - fl_c0) * 1000000ULL / SYSCLOCK_ARM11);
+            pv->flush_us = (u32)((ctr_jit_flush_ticks - fl_f0) * 1000000ULL / SYSCLOCK_ARM11);
+            pv->gpu_wait_us = (u32)((ctr64_gfx_ticks[0] - pf_g0) * 1000000ULL / SYSCLOCK_ARM11);
+            pv->flags = (u16)((ctr64_gfx_stats[3] > pf_s0 ? 1 : 0) |
+                              (ctr64_frames_skipped > pf_sk0 ? 2 : 0) |
+                              (ctr64_dump_count > pf_d0 ? 4 : 0) |
+                              (ctr64_determ() ? 8 : 0));
+            pv->tris = (u16)(ctr64_gfx_stats[0] - pf_t0 > 65535u ? 65535u : ctr64_gfx_stats[0] - pf_t0);
+            pv->heap_free_kb = (u16)g_heap_free_kb;
+            pv->linear_free_kb = (u16)((linearSpaceFree() + ctr64_xlinear_free_bytes()) / 1024);
         }
         if (g_statetest && (frames == 300 || frames == 900)) {
             /* development aid (statetest.txt): save slot 9, load it 600 VIs later, save slot 8 */
@@ -1280,6 +1318,20 @@ static void run_game(void)
             emu_ms = 0;
         }
     }
+    if (perf_buf) {
+        FILE *pf = fopen(DATA_DIR "/perf.bin", "wb");
+        if (pf) {
+            const struct {
+                char magic[4];
+                u32 version, count, app_mem_mb, sim_o3ds;
+            } hdr = {{'C', '6', '4', 'P'}, 1, perf_n, ctr64_app_mem_size() >> 20, ctr64_sim_o3ds() ? 1u : 0u};
+            fwrite(&hdr, sizeof(hdr), 1, pf);
+            if (perf_n)
+                fwrite(perf_buf, sizeof(PerfVi), perf_n, pf);
+            fclose(pf);
+        }
+        free(perf_buf);
+    }
 }
 
 /* VFP RunFast mode: flush denormals to zero and use default NaNs. Without it the ARM11 VFP
@@ -1431,6 +1483,20 @@ static void o3big_leave(bool to_list)
 }
 #endif
 
+u32 g_sim_app_mem;
+bool g_sim_o3ds;
+volatile unsigned ctr64_dump_count;
+
+uint32_t ctr64_app_mem_size(void)
+{
+    return g_sim_app_mem ? g_sim_app_mem : osGetMemRegionSize(MEMREGION_APPLICATION);
+}
+
+bool ctr64_sim_o3ds(void)
+{
+    return g_sim_o3ds;
+}
+
 /* DEV ONLY - remove: the app's thread count (resource limit) appended to threads.txt */
 int main(void)
 {
@@ -1449,7 +1515,29 @@ int main(void)
     ctr64_time_mark("screens ready");
     crash_install(crash_extra);
     APT_CheckNew3DS(&new3ds);
-    osSetSpeedupEnable(true);
+    {
+        FILE *sp = fopen(DATA_DIR "/sim_profile.txt", "r");
+        if (sp) {
+            char prof[32] = {0};
+            if (fscanf(sp, "%31s", prof) == 1) {
+                extern u32 g_sim_app_mem;
+                extern bool g_sim_o3ds;
+                if (!strcmp(prof, "n3ds_124")) {
+                    g_sim_app_mem = 124u * 1024 * 1024;
+                } else if (!strcmp(prof, "o3ds_80")) {
+                    g_sim_app_mem = 80u * 1024 * 1024;
+                    g_sim_o3ds = true;
+                    new3ds = false;
+                } else if (!strcmp(prof, "o3ds_64")) {
+                    g_sim_app_mem = 64u * 1024 * 1024;
+                    g_sim_o3ds = true;
+                    new3ds = false;
+                }
+            }
+            fclose(sp);
+        }
+    }
+    osSetSpeedupEnable(!ctr64_sim_o3ds());
 #ifdef CTR64_O3DS_BIG
     if (!envIsHomebrew())
         o3big_start(new3ds);

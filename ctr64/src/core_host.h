@@ -2,6 +2,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+uint32_t ctr64_app_mem_size(void);
+bool ctr64_sim_o3ds(void);
 
 /* Hosts the statically linked Mupen64Plus-Next core through its libretro API. */
 

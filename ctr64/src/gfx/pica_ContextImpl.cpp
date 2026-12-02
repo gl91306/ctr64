@@ -20,6 +20,8 @@
 
 #include "pica_ContextImpl.h"
 
+extern "C" volatile unsigned ctr64_dump_count;
+
 #include <arm_acle.h>
 #include <algorithm>
 #include <cmath>
@@ -6062,8 +6064,9 @@ bool ContextImplPica::copyByTransfer(const Context::DrawRectParameters &p)
 
 /* ---- presentation and readback -------------------------------------------------------------- */
 
-/* Development aid: sdmc:/3ds/ctr64/dumpframes.txt lists swap numbers; at each, the window
- * buffer is written to sdmc:/3ds/ctr64/frame_<n>.tga (bottom-up rows, like the texture). */
+/* Development aid: sdmc:/3ds/ctr64/dumpframes.txt lists swap numbers or bursts ("120+4"); at each,
+ * the window buffer is written to sdmc:/3ds/ctr64/frame_<n>.tga (bottom-up rows, like the texture). */
+
 static bool dump_wanted(u32 swap)
 {
     static std::vector<u32> wanted;
@@ -6071,9 +6074,18 @@ static bool dump_wanted(u32 swap)
     if (!loaded) {
         loaded = true;
         if (FILE *f = fopen("sdmc:/3ds/ctr64/dumpframes.txt", "r")) {
-            unsigned n;
-            while (fscanf(f, "%u", &n) == 1)
-                wanted.push_back(n);
+            char tok[32];
+            while (fscanf(f, "%31s", tok) == 1) {
+                unsigned a = 0, k = 0;
+                if (sscanf(tok, "%u+%u", &a, &k) == 2) {
+                    if (k > 16)
+                        k = 16;
+                    for (unsigned i = 0; i < k; i++)
+                        wanted.push_back(a + i);
+                } else if (sscanf(tok, "%u", &a) == 1) {
+                    wanted.push_back(a);
+                }
+            }
             fclose(f);
         }
     }
@@ -6296,6 +6308,7 @@ void ContextImplPica::endVI()
         m_zPassMode = 0;
     Tex *c = tex(TEX_WINDOW_COLOR);
     if (dump_wanted(vi)) {
+        ctr64_dump_count++;
         ensureFrame();
         pica_flush();
         pica_wait_idle();

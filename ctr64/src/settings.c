@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "core_host.h"
 
 #include <3ds.h>
 #include <stdio.h>
@@ -73,7 +74,7 @@ void ctr64_apply_fb_copy(int mode); /* GLideN64: the running game's copy mode */
 void settings_publish(void)
 {
     if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
-    const bool legacy_layout = osGetMemRegionSize(MEMREGION_APPLICATION) <= 64u * 1024 * 1024;
+    const bool legacy_layout = ctr64_app_mem_size() <= 64u * 1024 * 1024;
     ctr64_setting_fb_copy = legacy_layout ? 0 : g_settings.fb_copy;
     ctr64_setting_fb_emulation = legacy_layout ? 0 : g_settings.fb_emulation;
     ctr64_setting_aa = legacy_layout ? 0 : g_settings.anti_aliasing;

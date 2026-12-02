@@ -26,6 +26,7 @@ int ctr64_core1_ready(void); /* platform/ctr_jit.c */
 #include <string.h>
 
 #include "debug_crumb.h"
+#include "core_host.h"
 #include "api/m64p_plugin.h"
 #include "device/device.h"
 #include "device/r4300/interrupt.h"
@@ -223,6 +224,8 @@ static bool start_worker(void)
 {
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);
+    if (ctr64_sim_o3ds())
+        new3ds = false;
     /* New 3DS: core 2, the app's own. Old 3DS: core 1, shared with the system, which the app
      * may use for up to its CPU time limit (raised here to 80%; the system keeps the rest). */
     int core = 2;
