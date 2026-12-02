@@ -15,8 +15,25 @@ Copy-Item (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') $stage
 Copy-Item (Join-Path $root 'ctr64\jit-shipped\*.blk') (Join-Path $stage '3ds\ctr64\jit\shipped')
 $zip = Join-Path $dist 'ctr64-release.zip'
 Remove-Item $zip -ErrorAction SilentlyContinue
-# .NET keeps the empty roms folder (Compress-Archive drops empty folders)
+# Entries are added one by one with '/' paths: ZipFile.CreateFromDirectory on Windows PowerShell 5.1
+# writes '\' paths, which some unzip tools turn into file names instead of folders. Folder entries
+# are added too, so the empty roms folder is kept (Compress-Archive drops empty folders).
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
+$archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    $base = (Resolve-Path $stage).Path.TrimEnd('\') + '\'
+    foreach ($item in Get-ChildItem $stage -Recurse | Sort-Object FullName) {
+        $name = $item.FullName.Substring($base.Length).Replace('\', '/')
+        if ($item.PSIsContainer) {
+            [void]$archive.CreateEntry($name + '/')
+        } else {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $item.FullName, $name,
+                [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    }
+} finally {
+    $archive.Dispose()
+}
 Remove-Item -Recurse -Force $stage
 Write-Host "Done: $zip"
