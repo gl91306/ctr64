@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "api/callbacks.h"
+#include "../core_host.h"
 
 #define JIT_BUILD "JIT-LOCAL-20261021-1"
 #define ICACHE_ACK 0x4A495430u
@@ -647,6 +648,9 @@ void ctr_jit_init(void *base, unsigned int size)
     }
     {   /* dev switch jitlimits.txt "<fast> <cap>": the fast-compile length and block cap (new_dynarec.c) */
         extern int ctr64_jit_fast_len, ctr64_jit_cap;
+        ctr64_jit_fast_len = 256;
+        /* Mario Party 2 (USA): longer blocks stall the board intro at "Your objective this time". */
+        ctr64_jit_cap = strcmp(core_host_rom_id(), "9EA95858AF72B618-45") == 0 ? 24 : 512;
         FILE *jl = fopen("sdmc:/3ds/ctr64/jitlimits.txt", "r");
         if (jl) {
             int f = ctr64_jit_fast_len, c = ctr64_jit_cap;
