@@ -56,6 +56,7 @@ Sources: *forum* = user reports, *HW* = my own tests on a New 3DS.
 | Mickey's Speedway USA | Playable | 0.9.3 | Full speed most of the time in game; big drops in menus. HW 0.9.2-dev: to the house hub 96-100%. HW 0.9.3: ~60 VI/s in the scenes checked | forum, HW |
 | Micro Machines 64 Turbo | Perfect | 0.9.1 | Near perfect | forum |
 | Mischief Makers | Playable | 0.9.2-dev | A bit of stutter in game (forum, 0.9.1). HW 0.9.2-dev: 60 VI/s | forum, HW |
+| Mission: Impossible | ? | 0.9.4 | The first 0.9.4 build crashed back to the HOME Menu in the first level (a recompiler bug: one kind of unaligned memory read was turned into an invalid instruction); fixed in the updated 0.9.4 build | forum |
 | Ms. Pac-Man: Maze Madness | Playable | 0.9.2-dev | Minor slowdowns. HW 0.9.2-dev: to the title ~100% | forum, HW |
 | Mystical Ninja Starring Goemon | Playable | 0.9.3 | 0.9.0 glitches mostly gone; some audio stutter. HW 0.9.2-dev: into gameplay 83-100%; "Select Adventure Diary" ran at ~40%, ~84% in 0.9.3 | forum, HW |
 | Ogre Battle 64: Person of Lordly Caliber | Playable | 0.9.4 | Mostly fine, sometimes drops to ~9 fps (forum, 0.9.3). The ATLUS and Quest logos flickered white (black every other frame: one of the game's two 640x480 frame buffers found no memory); fixed in 0.9.4, steady on HW. HW 0.9.4: plays well; no drops seen from the intro story to the first scenes | forum, HW |

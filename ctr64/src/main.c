@@ -75,8 +75,10 @@ u32 __ctru_linear_heap_size = 16 * 1024 * 1024;
 #define XRES_BYTES (8u * 1024 * 1024)
 #define XRES_MIN_HEAP (54u * 1024 * 1024)
 #define XRES_ROM_MAX (32 * 1024 * 1024) /* bigger ROMs (Paper Mario) need the reserve as heap */
-extern u32 __ctru_heap, __ctru_heap_size;
-extern char *fake_heap_end;
+extern u32 __ctru_heap, __ctru_heap_size, __ctru_linear_heap;
+extern char *fake_heap_start, *fake_heap_end;
+/* heap setup for start.log: room, heap asked, linear asked, last heap / linear refusal, libctru split */
+static u32 g_heapdiag[6];
 static bool g_xres;          /* reserve exists (New 3DS) */
 static int g_xres_state;     /* 0 unused, 1 mapped as linear pool, 2 given to the main heap */
 /* the GPU pool: up to two linear blocks (the reserve, and main heap lent to it; one block of both
@@ -116,8 +118,50 @@ void __wrap___system_allocateHeaps(void)
             __ctru_linear_heap_size += __ctru_heap_size - heap_max;
             __ctru_heap_size = heap_max;
         }
+    } else if (remaining >= __ctru_linear_heap_size + 8u * 1024 * 1024) {
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    } else {
+        /* little room (the Old 3DS 96 MB CIA starts in 64 MB only to reboot itself): half each */
+        __ctru_linear_heap_size = (remaining / 2) & ~0xFFFFFu;
+        __ctru_heap_size = remaining - __ctru_linear_heap_size;
+        g_heapdiag[5] = 1;
     }
-    __real___system_allocateHeaps();
+    g_heapdiag[0] = remaining;
+    g_heapdiag[1] = __ctru_heap_size;
+    g_heapdiag[2] = __ctru_linear_heap_size;
+    /* libctru's __system_allocateHeaps, but a refused size is retried smaller (1 MB steps) instead
+     * of svcBreak: the 178 MB CIA stopped before main on some New 3DS (black screen, no start.log,
+     * no Luma dump), and main's start.log shows what was asked for and what was granted. */
+    const u32 step = 1024 * 1024;
+    Result r;
+    while (R_FAILED(r = svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0, __ctru_heap_size, MEMOP_ALLOC,
+                                         MEMPERM_READ | MEMPERM_WRITE))) {
+        g_heapdiag[3] = (u32)r;
+        g_xres = false; /* the room left for the reserve is not known any more */
+        if (__ctru_heap_size < 2 * step)
+            svcBreak(USERBREAK_PANIC);
+        __ctru_heap_size -= step;
+    }
+    while (R_FAILED(r = svcControlMemory(&__ctru_linear_heap, 0, 0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR,
+                                         MEMPERM_READ | MEMPERM_WRITE))) {
+        g_heapdiag[4] = (u32)r;
+        if (__ctru_linear_heap_size < 2 * step)
+            svcBreak(USERBREAK_PANIC);
+        __ctru_linear_heap_size -= step;
+    }
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char *)__ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
+
+/* start.log line: commit room, heap / linear heap asked for, granted, last refusals */
+void ctr64_heap_diag(char *out, size_t n)
+{
+    snprintf(out, n, "heaps: room %lu KB, asked %lu + %lu KB, got %lu + %lu KB, refused %08lx %08lx%s",
+             (unsigned long)(g_heapdiag[0] >> 10), (unsigned long)(g_heapdiag[1] >> 10),
+             (unsigned long)(g_heapdiag[2] >> 10), (unsigned long)(__ctru_heap_size >> 10),
+             (unsigned long)(__ctru_linear_heap_size >> 10), (unsigned long)g_heapdiag[3],
+             (unsigned long)g_heapdiag[4], g_heapdiag[5] ? ", small split" : "");
 }
 
 /* menu: the console can do anti-aliasing */
@@ -1283,23 +1327,46 @@ static void crash_extra(FILE *f)
 }
 
 #ifdef CTR64_O3DS_BIG
-/* Old 3DS 96 MB build. The HOME Menu starts a title in the console's current memory layout (80 MB
- * here), whatever its exheader asks for; a reboot through NS into the title applies the exheader's
- * 96 MB, and then no HOME Menu runs beside it. So: started small -> reboot into ourselves once
- * (o3ds96.txt stops a loop if the layout does not change); running big -> leaving reboots too, as
- * there is no HOME Menu to go back to (back to the game list / Restart: into ctr64 again, Exit: the
- * normal system). A New 3DS keeps its 124 MB mode and never reboots. */
+/* Old 3DS 96 MB build. Its exheader asks for 80 MB, as the normal CIA does: the HOME Menu crashes
+ * starting a title whose exheader asks for 96 MB (0.9.1; this CIA in 0.9.4). Started in 80 MB, it
+ * reboots the console through NS into itself and names the 96 MB layout (APPMEMTYPE 2, "Dev1") in
+ * the reboot request; then no HOME Menu runs beside it. o3ds96.txt stops a loop if the layout does
+ * not change (it then runs in 80 MB like the normal CIA). Running big, leaving reboots too, as there
+ * is no HOME Menu to go back to (back to the game list / Restart: into ctr64 again in 96 MB, Exit:
+ * the normal system). A New 3DS keeps its 124 MB mode and never reboots. */
 #define O3BIG_MARK DATA_DIR "/o3ds96.txt"
+#define O3BIG_APPMEMTYPE 2 /* Old 3DS APPMEMTYPE: 0/1 64 MB, 2 96 MB, 3 80 MB, 4 72 MB, 5 32 MB */
 static bool o3big_active;
+
+/* ns:s RebootSystem (0x10): launch flag, title id, media type, reserved, memory type. The installed
+ * libctru's NS_RebootToTitle always sends memory type 0 (the title's own exheader mode). */
+static Result o3big_ns_reboot(u64 tid, u8 mediatype, u8 appmemtype)
+{
+    Handle ns = 0;
+    Result r = srvGetServiceHandle(&ns, "ns:s");
+    if (R_FAILED(r))
+        return r;
+    u32 *cmd = getThreadCommandBuffer();
+    cmd[0] = IPC_MakeHeader(0x10, 6, 0); /* 0x100180 */
+    cmd[1] = 1;                          /* launch a title after the reboot */
+    cmd[2] = (u32)tid;
+    cmd[3] = (u32)(tid >> 32);
+    cmd[4] = mediatype;
+    cmd[5] = 0;
+    cmd[6] = appmemtype;
+    r = svcSendSyncRequest(ns);
+    if (R_SUCCEEDED(r))
+        r = (Result)cmd[1];
+    svcCloseHandle(ns);
+    return r;
+}
 
 static bool o3big_reboot_to_self(void)
 {
     u64 tid = 0;
-    if (R_FAILED(APT_GetProgramID(&tid)) || !tid || R_FAILED(nsInit()))
+    if (R_FAILED(APT_GetProgramID(&tid)) || !tid)
         return false;
-    const Result r = NS_RebootToTitle(MEDIATYPE_SD, tid);
-    nsExit();
-    if (R_FAILED(r))
+    if (R_FAILED(o3big_ns_reboot(tid, MEDIATYPE_SD, O3BIG_APPMEMTYPE)))
         return false;
     for (int i = 0; i < 600 && aptMainLoop(); i++) /* the reboot takes the console away */
         svcSleepThread(50 * 1000 * 1000LL);
@@ -1365,6 +1432,11 @@ int main(void)
     bool new3ds = false;
 
     ctr64_time_mark("start");
+    {
+        char hd[160];
+        ctr64_heap_diag(hd, sizeof hd);
+        ctr64_time_mark(hd);
+    }
     vfp_enable_runfast();
     gfxInitDefault();
     ui_set_console(consoleInit(GFX_BOTTOM, NULL));
