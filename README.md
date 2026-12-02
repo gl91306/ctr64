@@ -244,6 +244,8 @@ tools/ui/             generators for the menu icons and the controller picture (
 - **A game is slow at first**: the recompiler is translating new code. ctr64 remembers it in
   `sdmc:/3ds/ctr64/jit/` and compiles it ahead of time on later runs.
 - **Graphics problems in a game**: try Video → Frame buffer emulation and Frame buffer copy.
+  Leave frame buffer emulation on unless a game needs it off: games that reuse their own picture
+  (Dr. Mario 64's background, for example) show garbage without it.
 - **A crash**: `sdmc:/3ds/ctr64/crash.txt` and `core.log` help to report it.
 - Additionally, if you have a crash or visual bug you want to report, set the profiler to "Detailed" and set the resulting game profile from /profile/game-name-timestamp along with your crash core and settings files, it would be really helpful :)
 

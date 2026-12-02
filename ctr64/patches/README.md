@@ -65,6 +65,7 @@ the `generic_jump_to` type fix and the inlined pixel converter in `RDRAMtoColorB
 | `GLideN64/src/gDP.cpp` | `gDPLoadTLUT`: two entries per RDRAM word; each 16-entry palette's hash kept with its entries and reused when they are unchanged (same values) |
 | `GLideN64/src/Textures.cpp` | texture cache key: palette hash, LOD level and params hashed in one call |
 | `GLideN64/src/FrameBuffer.cpp` | `fillRDRAM` 8 words a step |
+| `GLideN64/src/FrameBuffer.cpp` | `_renderScreenSizeBuffer` (frame buffer emulation off): the source rectangle is measured against the buffer texture's size, not the window's. The game draws with the window's scales, but the buffer has one scale for both axes and is bigger in the 800px mode (window scales 2 and 1: 640x480) and for 640x480 hi-res games (scales 0.5: buffer at 1x): the whole buffer was shown, the picture squashed into the top half or into the top left quarter |
 | `GLideN64/src/gSP.cpp` | `gSPLightVertexStandard`: sums in registers (same operations) |
 | `r4300/cp1.c`, `new_dynarec/new_dynarec.h`, `arm/assem_arm.c`, `new_dynarec.c` | FPU registers stored in the dynarec hot state (`cp1_fgr`, near fp); compiled FPU code addresses them `[fp, #offset]` instead of loading a pointer per access (`emit_fpr_addr/load/store/readword/writeword`); `MTC0_new` recompiles everything when Status.FR changes |
 | `new_dynarec/new_dynarec.c` | dev switch `blockmap.txt`: every compiled block (host range, MIPS and ARM code) to `blockmap.log` |
