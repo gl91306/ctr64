@@ -4825,12 +4825,14 @@ bool ContextImplPica::setupCombiner(bool rect)
          * test alone, became a black box (its second, 35x33 layer is transparent around the face). */
         float ref = -1.0f;
         bool greater = false;
+        bool test_alpha1 = false;
         if (cycle == G_CYC_COPY) {
             if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD)
                 ref = 0.5f;
         } else if (cycle != G_CYC_FILL && (gDP.otherMode.alphaCompare & G_AC_THRESHOLD)) {
             ref = gDP.blendColor.a;
             greater = true;
+            test_alpha1 = true;
             if (cvg_alpha) {
                 if (0.125f < ref)
                     return false; /* the test compares the constant 0.125: every fragment fails */
@@ -4841,19 +4843,21 @@ bool ContextImplPica::setupCombiner(bool rect)
         if (cycle <= G_CYC_2CYCLE && gDP.otherMode.cvgXAlpha && ref < 0.125f) {
             ref = 0.125f;
             greater = false;
+            test_alpha1 = false;
         }
         if (ref > 0.0f || (greater && ref >= 0.0f)) {
             alpha_test = true;
             alpha_greater = greater;
             alpha_ref = to_u8(ref);
         }
-        /* GLideN64 (ShaderAlphaTest) compares alpha1, cycle 1's alpha, not the output alpha;
-         * the PICA tests the TEV output. When cycle 2 computes another alpha and the blender
+        /* GLideN64 compares cycle 1's alpha against the blend threshold and the final alpha
+         * against the coverage threshold. The PICA tests the TEV output. When the blend
+         * threshold is selected, cycle 2 computes another alpha, and the blender
          * does not read the source alpha, cycle 2 passes alpha1 through instead (the alpha
          * written to the buffer is then alpha1). Gauntlet Legends' HUD gauges: alpha1 = the
          * IA4 gauge shape, alpha2 = a 1-bit RGBA16 mask that is 1 everywhere -> opaque black
          * boxes over the heart and score. */
-        if (alpha_test && pr.alpha2_differs && !cvg_alpha && !g_noalpha1) {
+        if (alpha_test && test_alpha1 && pr.alpha2_differs && !cvg_alpha && !g_noalpha1) {
             const auto reads_src_alpha = [](u32 b) { return b == BL_SRC_ALPHA || b == BL_ONE_MINUS_SRC_ALPHA; };
             if (!m_enBlend || !(reads_src_alpha(m_blend[0]) || reads_src_alpha(m_blend[1]) ||
                                 reads_src_alpha(m_blend[2]) || reads_src_alpha(m_blend[3]))) {
