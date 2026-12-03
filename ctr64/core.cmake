@@ -174,7 +174,7 @@ target_compile_definitions(ctr64_core PUBLIC ${CTR64_CORE_DEFINES})
 target_include_directories(ctr64_core PRIVATE ${CTR64_CORE_INCLUDES} ${ASMDEF_DIR})
 target_include_directories(ctr64_core INTERFACE ${CORE}/src ${CORE}/src/api ${LRC}/include)
 target_compile_options(ctr64_core PRIVATE
-  $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -O2 -fsigned-char -ffast-math -fno-strict-aliasing -fomit-frame-pointer
+  $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -O2 -flto=auto -fsigned-char -ffast-math -fno-strict-aliasing -fomit-frame-pointer
     -Wno-discarded-qualifiers -Wno-incompatible-pointer-types -w>)
 # arm-none-eabi defaults to 1-byte enums; mupen64plus-core assumes int-sized enums (every
 # platform it ships on uses them). PUBLIC so frontend code agrees on core struct layouts.
@@ -187,7 +187,7 @@ target_compile_options(ctr64_core PUBLIC $<$<COMPILE_LANGUAGE:C>:-fno-short-enum
 # prediction), and a profile goes stale with every edit of new_dynarec.c.
 set(CTR64_PGO "off" CACHE STRING "new_dynarec.c profile: gen, use or off")
 # CTR64_ND_FLAGS: optimisation of new_dynarec.c (build variants for hardware comparisons)
-set(CTR64_ND_FLAGS "-O3;-funroll-loops" CACHE STRING "new_dynarec.c optimisation flags")
+set(CTR64_ND_FLAGS "-O3;-funroll-loops;-fno-lto" CACHE STRING "new_dynarec.c optimisation flags")
 set(CTR64_ND_OPTS "${CTR64_ND_FLAGS}")
 if(CTR64_PGO STREQUAL "gen")
   # -fprofile-info-section: no file I/O in libgcov (the Windows-hosted compiler bakes a host-style

@@ -285,6 +285,9 @@ bool g_novramflush; /* dev switch novramflush.txt: no cache flush after CPU texe
 bool g_noshadeonce; /* dev switch noshadeonce.txt: prim-depth draws without the stencil "shade once" */
 bool g_novpz;      /* dev switch novpz.txt: the N64 viewport's z scale and translation not applied */
 bool g_noproj;     /* dev switch noproj.txt: screen-linear shade by subdivision, not projective draws */
+bool g_nohwfog;    /* dev switch nohwfog.txt: legacy TEV fog instead of PICA200 GPUREG_FOG_MODE */
+bool g_notcx;      /* dev switch notcx.txt: CPU texcoord xform instead of gfx.v.pica */
+bool g_nogsh;      /* dev switch nogsh.txt: 4-vtx RectBatch instead of rect.g.pica 2-vtx GSH */
 bool g_noalphaover; /* dev switch noalphaover.txt: alpha blended with the colour's factors (setBlending) */
 bool g_noidxdraw;  /* dev switch noidxdraw.txt: indexed triangle lists drawn as plain lists (A/B) */
 
@@ -1401,6 +1404,7 @@ private:
         float vpzA, vpzB;
     };
     bool m_rectPrimVtx = false;
+    bool m_rbGshOk = false;
     RectBatchKey m_rbKey{};
     GVtx m_rbVerts[256 * 4];
     u32 m_rbCount = 0;
@@ -1489,6 +1493,7 @@ private:
     void clearTarget(Fbo &f, u32 rgba);
 
     shaderProgram_s m_shader{};
+    shaderProgram_s m_rectGshShader{};
     u32 *m_half = nullptr; /* 8x8 texture of 0.5 for the combiner (texture unit 2) */
 };
 
@@ -1516,10 +1521,31 @@ void ContextImplPica::init()
     /* its "proj" bool uniform (pica_projective); bool registers are uniform table entries
      * 0x78.., which shaderInstanceGetUniformLocation returns less 0x10 */
     pica_proj_bool_bit = -1;
+    pica_tcx_bool_bit = -1;
+    pica_tc0_reg = -1;
+    pica_tc1_reg = -1;
+    pica_vpr_bool_bit = -1;
+    pica_vpmap_reg = -1;
     if (m_shader.vertexShader) {
-        const int loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "proj");
+        int loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "proj");
         if (loc >= 0x68 && loc < 0x78)
             pica_proj_bool_bit = loc - 0x68;
+        loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "tc_xform");
+        if (loc >= 0x68 && loc < 0x78)
+            pica_tcx_bool_bit = loc - 0x68;
+        pica_tc0_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_tc0");
+        pica_tc1_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_tc1");
+        loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "vp_remap");
+        if (loc >= 0x68 && loc < 0x78)
+            pica_vpr_bool_bit = loc - 0x68;
+        pica_vpmap_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpmap");
+    }
+    shaderProgramInit(&m_rectGshShader);
+    if (DVLE_s *rv = ctru_dvle(lib, 2)) {
+        if (DVLE_s *rg = ctru_dvle(lib, 3)) {
+            if (shaderProgramSetVsh(&m_rectGshShader, rv) >= 0)
+                shaderProgramSetGsh(&m_rectGshShader, rg, 8); /* 2 vertices * 4 VSH outputs */
+        }
     }
 
     m_half = static_cast<u32 *>(linearMemAlign(8 * 8 * 4, 0x80));
@@ -1624,6 +1650,21 @@ void ContextImplPica::init()
     if (FILE *np = fopen("sdmc:/3ds/ctr64/noproj.txt", "r")) {
         fclose(np);
         g_noproj = true;
+    }
+    g_nohwfog = false;
+    if (FILE *nhf = fopen("sdmc:/3ds/ctr64/nohwfog.txt", "r")) {
+        fclose(nhf);
+        g_nohwfog = true;
+    }
+    g_notcx = false;
+    if (FILE *ntx = fopen("sdmc:/3ds/ctr64/notcx.txt", "r")) {
+        fclose(ntx);
+        g_notcx = true;
+    }
+    g_nogsh = false;
+    if (FILE *ngsh = fopen("sdmc:/3ds/ctr64/nogsh.txt", "r")) {
+        fclose(ngsh);
+        g_nogsh = true;
     }
     g_noalphaover = false;
     if (FILE *nao = fopen("sdmc:/3ds/ctr64/noalphaover.txt", "r")) {
@@ -1768,6 +1809,8 @@ void ContextImplPica::destroy()
     m_quadIdx = nullptr;
     pica_forget_program(&m_shader); /* a later context may be allocated at the same address */
     shaderProgramFree(&m_shader);
+    pica_forget_program(&m_rectGshShader);
+    shaderProgramFree(&m_rectGshShader);
     if (g_ctx == this)
         g_ctx = nullptr;
 }
@@ -4697,6 +4740,8 @@ bool ContextImplPica::setupCombiner(bool rect)
     u32 buf_color = 0xFFFFFFFF;
     bool alpha_test = false, alpha_greater = false;
     u8 alpha_ref = 0;
+    bool hw_fog = false;
+    u32 hw_fog_col = 0;
 
     switch (m_kind) {
     case Kind::Copy:
@@ -4804,7 +4849,11 @@ bool ContextImplPica::setupCombiner(bool rect)
         /* Fragment-shader tail of the GLSL backend (legacy blending): coverage as alpha, fog. */
         const u32 cycle = gDP.otherMode.cycleType;
         const bool cvg_alpha = cycle <= G_CYC_2CYCLE && gDP.otherMode.alphaCvgSel && !gDP.otherMode.cvgXAlpha;
-        const bool fog = legacy_fog_mix();
+        const bool leg_fog = legacy_fog_mix();
+        hw_fog = !rect && !g_nohwfog && leg_fog && m_program && !m_program->usesShade() && !ViewportZ().set;
+        const bool fog = leg_fog && !hw_fog;
+        if (hw_fog)
+            hw_fog_col = pica_const_color(to_u8(gDP.fogColor.r), to_u8(gDP.fogColor.g), to_u8(gDP.fogColor.b), 255);
         if ((cvg_alpha || fog) && n < pica_cmb::MAX_STAGES) {
             PicaTev &t = tev[n++];
             t = k_def;
@@ -4879,6 +4928,7 @@ bool ContextImplPica::setupCombiner(bool rect)
     if (used_stages < pica_cmb::MAX_STAGES)
         pica_tev_default_tail(used_stages);
     pica_tev_buffer(buf_rgb, buf_a, buf_color);
+    pica_fog(hw_fog, hw_fog_col, gSP.fog.multiplierf, gSP.fog.offsetf);
     pica_alpha_test(alpha_test, alpha_greater ? GPU_GREATER : GPU_GEQUAL, alpha_ref);
     return true;
 }
@@ -4914,13 +4964,46 @@ bool ContextImplPica::fullShadowReady(u32 id, const Tex &t) const
     return false;
 }
 
+static inline bool isAxisAlignedQuad(const GVtx q[4])
+{
+    return q[1].x == q[3].x && q[1].y == q[0].y &&
+           q[2].x == q[0].x && q[2].y == q[3].y &&
+           q[1].z == q[0].z && q[2].z == q[0].z &&
+           q[1].w == q[0].w && q[2].w == q[0].w &&
+           q[1].s0 == q[3].s0 && q[1].t0 == q[0].t0 &&
+           q[2].s0 == q[0].s0 && q[2].t0 == q[3].t0 &&
+           q[1].s1 == q[3].s1 && q[1].t1 == q[0].t1 &&
+           q[2].s1 == q[0].s1 && q[2].t1 == q[3].t1;
+}
+
 void ContextImplPica::flushRectBatch()
 {
     if (!m_rbCount)
         return;
     const u32 count = m_rbCount;
-    const u32 nv = count * 4;
+    const bool useGsh = !g_nogsh && m_rbGshOk && m_rectGshShader.geometryShader != nullptr;
     m_rbCount = 0;
+    m_rbGshOk = false;
+    if (useGsh) {
+        const u32 nv = count * 2;
+        pica_reserve(4096, nv * sizeof(GVtx) + 256);
+        GVtx *v = static_cast<GVtx *>(pica_frame_alloc(nv * sizeof(GVtx), 16));
+        if (!v)
+            return;
+        for (u32 r = 0; r < count; r++) {
+            v[r * 2 + 0] = m_rbVerts[r * 4 + 0];
+            v[r * 2 + 1] = m_rbVerts[r * 4 + 3];
+        }
+        noteCoverage(v, nv);
+        noteDrawnRows(v, nv);
+        turnVertices(v, nv);
+        pica_bind_program(&m_rectGshShader);
+        pica_vertex_buffer(v);
+        pica_draw_arrays(GPU_GEOMETRY_PRIM, 0, nv);
+        pica_bind_program(&m_shader);
+        return;
+    }
+    const u32 nv = count * 4;
     pica_reserve(4096, nv * sizeof(GVtx) + 256);
     GVtx *v = static_cast<GVtx *>(pica_frame_alloc(nv * sizeof(GVtx), 16));
     if (!v)
@@ -4928,7 +5011,10 @@ void ContextImplPica::flushRectBatch()
     memcpy(v, m_rbVerts, nv * sizeof(GVtx));
     noteCoverage(v, nv);
     noteDrawnRows(v, nv);
-    turnVertices(v, nv);
+    if (m_remapViewport && !turned() && pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0)
+        pica_vp_remap(true, m_viewportMap);
+    else
+        turnVertices(v, nv);
     pica_vertex_buffer(v);
     pica_draw_elements(GPU_TRIANGLES, m_quadIdx, count * 6);
 }
@@ -5055,7 +5141,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     /* microcodes without near clipping (NoN) clip at the far plane still, which the GPU does
      * (Pilotwings: the far part of an ocean triangle floated in the sky, clamped instead) */
     const bool clampFar = m_clamp == ClampMode::NoClipping;
-    TexXform tx[2];
+    TexXform tx[2] = {};
     const bool usesTex0 = m_kind != Kind::Combiner || !m_program ||
                           static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[0];
     const bool usesTex1 = m_kind == Kind::Combiner && m_program &&
@@ -5076,6 +5162,11 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     const float offW = offset * invHalfDim - 1.0f;
 
     const ViewportZ vpz;
+    const bool hwFog = !g_nohwfog && m_kind == Kind::Combiner && m_program && !m_program->usesShade() &&
+                       legacy_fog_mix() && !vpz.set;
+    const bool vshTex = (usesTex0 || usesTex1) && persp && !g_notcx && pica_tcx_bool_bit >= 0 &&
+                        pica_tc0_reg >= 0 && pica_tc1_reg >= 0 &&
+                        !(m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]);
     bool wPos = true; /* every converted vertex in front of the eye (projective draws) */
     const bool checkGuard = (mode == DM_TRIANGLES && !g_noguard);
     bool guardAny = false, farAny = false;
@@ -5125,7 +5216,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 
         const float *col = p.flatColors ? &s.flat_r : &s.r;
         o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
-        if (fogUsage) {
+        if (fogUsage && !hwFog) {
             float fp = (s.z < -s.w && !(mod & MODIFY_Z)) ? (-fogMul + fogOff) : (s.z / s.w * fogMul + fogOff);
             u8 f8 = to_u8(fp < 0.0f ? 0.0f : fp > 1.0f ? 1.0f : fp);
             if (fogUsage == 1)
@@ -5134,7 +5225,10 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
                 o.c[0] = o.c[1] = o.c[2] = f8;
         }
         if (usesTex0 || usesTex1) {
-            if (!persp && (mod & MODIFY_ST)) {
+            if (vshTex) {
+                if (usesTex0) { o.s0 = s.s; o.t0 = s.t; }
+                if (usesTex1) { o.s1 = s.s; o.t1 = s.t; }
+            } else if (!persp && (mod & MODIFY_ST)) {
                 const float ts = s.s * tscale_s, tt = s.t * tscale_t;
                 if (usesTex0) { o.s0 = tx[0].s(ts); o.t0 = tx[0].t(tt); }
                 if (usesTex1) { o.s1 = tx[1].s(ts); o.t1 = tx[1].t(tt); }
@@ -5282,8 +5376,16 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
     if (m_enPolyOffset && m_enDepth)
         pica_depth_map(k_depth_scale, poly_off);
-    turnVertices(v, count);
+    if (m_remapViewport && !turned() && pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0)
+        pica_vp_remap(true, m_viewportMap);
+    else
+        turnVertices(v, count);
     pica_projective(proj);
+    if (vshTex) {
+        const float tc0[4] = {usesTex0 ? as0 : 1.0f, usesTex0 ? at0 : 1.0f, usesTex0 ? bs0 : 0.0f, usesTex0 ? bt0 : 0.0f};
+        const float tc1[4] = {usesTex1 ? as1 : 1.0f, usesTex1 ? at1 : 1.0f, usesTex1 ? bs1 : 0.0f, usesTex1 ? bt1 : 0.0f};
+        pica_tc_xform(true, tc0, tc1);
+    }
     CRUMB("gfx: tri draw");
     if (idx)
         pica_draw_elements(prim_type, idx, elementsCount);
@@ -5636,6 +5738,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.s1 = s.s1 * m_rbKey.ss1 + m_rbKey.bs1; o.t1 = s.t1 * m_rbKey.st1 + m_rbKey.bt1;
             }
             clipRect(q, 4);
+            if (m_rbGshOk)
+                m_rbGshOk = isAxisAlignedQuad(q);
             m_rbCount++;
             ctr64_gfx_stats[ST_RECT]++;
             return;
@@ -5840,6 +5944,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 o.s1 = s.s1 * ss1 + bs1; o.t1 = s.t1 * st1 + bt1;
             }
             clipRect(q, 4);
+            m_rbGshOk = isAxisAlignedQuad(q);
             m_rbCount = 1;
             return;
         }

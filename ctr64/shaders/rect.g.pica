@@ -1,0 +1,65 @@
+; ctr64 G_TEXRECT 2-vertex -> 4-vertex quad expansion geometry shader (stride 2).
+;   v0..v3 = corner 0 (pos, clr, tc0, tc1)
+;   v4..v7 = corner 3 (pos, clr, tc0, tc1)
+;   v2.z   = 1.0 (from rect.v.pica)
+
+.gsh point c0
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc0w texcoord0w
+.out outtc1 texcoord1
+
+.entry rect_gmain
+.proc rect_gmain
+	; Vertex 0: (v0.x, v0.y)
+	setemit 0
+	mov outpos, v0
+	mov outclr, v1
+	mov outtc0, v2
+	mov outtc0w, v2.zzzz
+	mov outtc1, v3
+	emit
+
+	; Vertex 1: (v4.x, v0.y)
+	setemit 1
+	mov r0, v0
+	mov r0.x, v4.x
+	mov outpos, r0
+	mov outclr, v1
+	mov r1, v2
+	mov r1.x, v6.x
+	mov outtc0, r1
+	mov outtc0w, v2.zzzz
+	mov r2, v3
+	mov r2.x, v7.x
+	mov outtc1, r2
+	emit
+
+	; Vertex 2: (v0.x, v4.y) -> triangle (0, 1, 2)
+	setemit 2, prim
+	mov r0, v0
+	mov r0.y, v4.y
+	mov outpos, r0
+	mov outclr, v1
+	mov r1, v2
+	mov r1.y, v6.y
+	mov outtc0, r1
+	mov outtc0w, v2.zzzz
+	mov r2, v3
+	mov r2.y, v7.y
+	mov outtc1, r2
+	emit
+
+	; Vertex 3: (v4.x, v4.y) -> triangle (1, 2, 3)
+	setemit 0, prim
+	mov outpos, v4
+	mov outclr, v1
+	mov outtc0, v6
+	mov outtc0w, v2.zzzz
+	mov outtc1, v7
+	emit
+
+	end
+.end

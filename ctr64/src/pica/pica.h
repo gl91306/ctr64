@@ -189,6 +189,17 @@ void pica_blend_color(u32 rgba);
 void pica_projective(bool on);
 extern int pica_proj_bool_bit;
 
+/* The next draw only: transform texcoord0/texcoord1 in gfx.v.pica using u_tc0/u_tc1 (xy=scale, zw=bias). */
+void pica_tc_xform(bool on, const float tc0[4], const float tc1[4]);
+extern int pica_tcx_bool_bit, pica_tc0_reg, pica_tc1_reg;
+
+/* The next draw only: remap viewport (m_viewportMap: xy=scale, zw=offset*w) in gfx.v.pica. */
+void pica_vp_remap(bool on, const float vpmap[4]);
+extern int pica_vpr_bool_bit, pica_vpmap_reg;
+
+/* Hardware fog unit (GPUREG_FOG_MODE): lut computed from N64 (mul, off) over depth [0,1]. */
+void pica_fog(bool on, u32 rgba, float mul, float off);
+
 void pica_draw_arrays(GPU_Primitive_t prim, u32 first, u32 count);
 extern bool pica_direct_arrays; /* dev switch directarrays.txt (pica_state.c) */
 /* indices must come from pica_frame_alloc (or other linear memory). */

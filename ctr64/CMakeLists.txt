@@ -6,9 +6,10 @@ set(CMAKE_C_STANDARD 11)
 include(${CMAKE_CURRENT_SOURCE_DIR}/core.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/gliden64.cmake)
 
-# PICA200 vertex shaders (picasso) -> one .shbin, embedded into the executable.
-# DVLE[0] = basic (UI, presentation), DVLE[1] = gfx (GLideN64 backend)
-ctr_add_shader_library(ctr64_shaders shaders/basic.v.pica shaders/gfx.v.pica)
+# PICA200 vertex/geometry shaders (picasso) -> one .shbin, embedded into the executable.
+# DVLE[0] = basic (UI, presentation), DVLE[1] = gfx (GLideN64 backend),
+# DVLE[2] = rect.v.pica, DVLE[3] = rect.g.pica (2-vtx G_TEXRECT quad expansion)
+ctr_add_shader_library(ctr64_shaders shaders/basic.v.pica shaders/gfx.v.pica shaders/rect.v.pica shaders/rect.g.pica)
 dkp_add_embedded_binary_library(ctr64_shaders_bin ctr64_shaders)
 
 add_executable(ctr64
@@ -56,7 +57,7 @@ set_source_files_properties(src/rom_stream.c PROPERTIES INCLUDE_DIRECTORIES
 set_source_files_properties(src/ctru_abi.c PROPERTIES COMPILE_OPTIONS -fshort-enums)
 set_source_files_properties(src/pica/pica.c src/pica/pica_state.c src/gfx_async.c src/audio_async.c
   PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fomit-frame-pointer")
-target_compile_options(ctr64 PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
+target_compile_options(ctr64 PRIVATE -Wall -Wextra -Wno-unused-parameter -O2 -flto=auto)
 target_link_libraries(ctr64 PRIVATE ctr64_shaders_bin ctr64_gliden64 ctr64_core ctr64_gliden64 stdc++
   curl mbedtls mbedx509 mbedcrypto png z) # box art downloads (src/boxart.c): devkitPro 3ds-curl, 3ds-mbedtls
 if(CTR64_PGO STREQUAL "gen") # instrumented compiler (core.cmake)
@@ -65,7 +66,7 @@ if(CTR64_PGO STREQUAL "gen") # instrumented compiler (core.cmake)
 endif()
 # The core uses int-sized enums (see core.cmake); libctru's structs shared with ctr64 code
 # do not depend on enum storage size, so the mixed-enum-size link is intentional.
-target_link_options(ctr64 PRIVATE -Wl,--no-enum-size-warning -Wl,--wrap=abort -Wl,--wrap=__system_allocateHeaps -Wl,--wrap=_sbrk_r
+target_link_options(ctr64 PRIVATE -flto=auto -Wl,--no-enum-size-warning -Wl,--wrap=abort -Wl,--wrap=__system_allocateHeaps -Wl,--wrap=_sbrk_r
   -Wl,--wrap=fopen # devfiles.c: missing files in the data folder answered without the SD card
   -Wl,--wrap=exit)  # crash.c: ctr64's threads end before the process does
 # development: bytes copied by memcpy per caller (src/memcpy_prof.c, sdmc:/3ds/ctr64/memcpy.log)

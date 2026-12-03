@@ -1,0 +1,22 @@
+; ctr64 G_TEXRECT quad-expansion passthrough vertex shader (feeds rect.g.pica, stride 2).
+;   v0 = position (float4), v1 = color (ubyte4, 0..255), v2 = texcoord0 (float2), v3 = texcoord1 (float2)
+
+.constf rconsts(0.00392156862745098, 1.0, 0.0, 0.0)
+.alias  inv255 rconsts.xxxx
+.alias  ones   rconsts.yyyy
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+
+.entry rect_vmain
+.proc rect_vmain
+	mov outpos, v0
+	mul outclr, inv255, v1
+	mov outtc0.xy, v2.xy
+	mov outtc0.z, ones
+	mov outtc0.w, ones
+	mov outtc1, v3
+	end
+.end

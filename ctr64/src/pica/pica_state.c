@@ -48,9 +48,26 @@ static struct {
     /* projective draws (pica_projective): requested for the next draw; what the shader's bool
      * uniform and texture unit 0's mode are set to */
     bool proj_req, proj_bool, proj_tex;
+
+    /* VSH texcoord affine transform (pica_tc_xform) */
+    bool tcx_req, tcx_bool, tc_u_valid;
+    float tc0_u[4], tc1_u[4];
+
+    /* VSH viewport remap (pica_vp_remap) */
+    bool vpr_req, vpr_bool, vpmap_valid;
+    float vpmap_u[4];
+
+    /* Hardware fog (pica_fog) */
+    u32 fog_mode;
+    u32 fog_color;
+    bool fog_color_valid, fog_lut_valid;
+    float fog_mul, fog_off;
 } S;
 
 int pica_proj_bool_bit = -1; /* the vertex shader's "proj" bool uniform (pica_projective) */
+int pica_tcx_bool_bit = -1;  /* the vertex shader's "tc_xform" bool uniform */
+int pica_tc0_reg = -1, pica_tc1_reg = -1; /* float4 uniform registers c0..c95 */
+int pica_vpr_bool_bit = -1, pica_vpmap_reg = -1; /* "vp_remap" bool + "u_vpmap" float4 */
 
 /* ---- reset / framebuffer ------------------------------------------------------------------ */
 
@@ -216,7 +233,11 @@ void pica_bind_program(shaderProgram_s *prog)
     S.program = prog;
     shaderProgramConfigure(prog, true, true);
     upload_shader_constants(prog->vertexShader);
-    S.proj_bool = false; /* the program's own bool uniforms (proj off) were written */
+    S.proj_bool = false; /* the program's own bool uniforms (proj/tc_xform/vp_remap off) were written */
+    S.tcx_bool = false;
+    S.tc_u_valid = false;
+    S.vpr_bool = false;
+    S.vpmap_valid = false;
     S.layout_dirty = true; /* input configuration must follow the program */
 }
 
@@ -294,6 +315,80 @@ void pica_projective(bool on)
     S.proj_req = on && pica_proj_bool_bit >= 0;
 }
 
+void pica_tc_xform(bool on, const float tc0[4], const float tc1[4])
+{
+    if (!on || pica_tcx_bool_bit < 0 || pica_tc0_reg < 0 || pica_tc1_reg < 0) {
+        S.tcx_req = false;
+        return;
+    }
+    S.tcx_req = true;
+    if (!S.tc_u_valid || memcmp(S.tc0_u, tc0, 16) != 0) {
+        memcpy(S.tc0_u, tc0, 16);
+        pica_uniform4fv(pica_tc0_reg, S.tc0_u, 1);
+    }
+    if (!S.tc_u_valid || memcmp(S.tc1_u, tc1, 16) != 0) {
+        memcpy(S.tc1_u, tc1, 16);
+        pica_uniform4fv(pica_tc1_reg, S.tc1_u, 1);
+    }
+    S.tc_u_valid = true;
+}
+
+void pica_vp_remap(bool on, const float vpmap[4])
+{
+    if (!on || pica_vpr_bool_bit < 0 || pica_vpmap_reg < 0) {
+        S.vpr_req = false;
+        return;
+    }
+    S.vpr_req = true;
+    if (!S.vpmap_valid || memcmp(S.vpmap_u, vpmap, 16) != 0) {
+        memcpy(S.vpmap_u, vpmap, 16);
+        pica_uniform4fv(pica_vpmap_reg, S.vpmap_u, 1);
+        S.vpmap_valid = true;
+    }
+}
+
+void pica_fog(bool on, u32 rgba, float mul, float off)
+{
+    const u32 mode = on ? (u32)GPU_FOG : 0u;
+    if (mode != S.fog_mode) {
+        S.fog_mode = mode;
+        if (S.tev_buffer_valid) {
+            S.tev_buffer[0] = (S.tev_buffer[0] & ~0x7u) | mode;
+            GPUCMD_AddMaskedWrite(GPUREG_TEXENV_UPDATE_BUFFER, 0x7, S.tev_buffer[0]);
+        }
+    }
+    if (!on)
+        return;
+    if (!S.fog_color_valid || rgba != S.fog_color) {
+        S.fog_color = rgba;
+        S.fog_color_valid = true;
+        GPUCMD_AddWrite(GPUREG_FOG_COLOR, rgba);
+    }
+    if (!S.fog_lut_valid || mul != S.fog_mul || off != S.fog_off) {
+        S.fog_mul = mul;
+        S.fog_off = off;
+        S.fog_lut_valid = true;
+        u32 lut[128];
+        float vals[129];
+        for (int i = 0; i <= 128; i++) {
+            const float d = (float)i / 128.0f;
+            float f = (2.0f * d - 1.0f) * mul + off;
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            vals[i] = 1.0f - f;
+        }
+        for (int i = 0; i < 128; i++) {
+            float v = vals[i] * 2048.0f;
+            u32 vu = v <= 0.0f ? 0u : v >= 2048.0f ? 0x7FFu : (u32)v;
+            float df = (vals[i + 1] - vals[i]) * 2048.0f;
+            int di = df < -4096.0f ? -4096 : df > 4095.0f ? 4095 : (int)df;
+            lut[i] = (vu << 13) | ((u32)di & 0x1FFFu);
+        }
+        GPUCMD_AddWrite(GPUREG_FOG_LUT_INDEX, 0);
+        GPUCMD_AddWrites(GPUREG_FOG_LUT_DATA0, lut, 128);
+    }
+}
+
 void pica_state_prepare_draw(void)
 {
     if (pica_gpucheck && S.target_valid)
@@ -304,15 +399,20 @@ void pica_state_prepare_draw(void)
                             (S.target.depth && addr == osConvertVirtToPhys(S.target.depth))),
                        "render feedback unit %d texture %08lx", u, (unsigned long)addr);
         }
-    /* projective draw: the shader divides by w (screen-linear colours) and texture unit 0
-     * divides its coordinates per pixel (texcoord0w); one draw only */
-    if (S.proj_req != S.proj_bool) {
+    /* projective draw + VSH texcoord xform + VSH viewport remap: bool uniforms updated together */
+    if (S.proj_req != S.proj_bool || S.tcx_req != S.tcx_bool || S.vpr_req != S.vpr_bool) {
         const shaderInstance_s *si = S.program ? S.program->vertexShader : NULL;
         u32 b = si ? (si->boolUniforms & si->boolUniformMask) : 0;
-        if (S.proj_req)
+        if (S.proj_req && pica_proj_bool_bit >= 0)
             b |= BIT(pica_proj_bool_bit);
+        if (S.tcx_req && pica_tcx_bool_bit >= 0)
+            b |= BIT(pica_tcx_bool_bit);
+        if (S.vpr_req && pica_vpr_bool_bit >= 0)
+            b |= BIT(pica_vpr_bool_bit);
         GPUCMD_AddWrite(GPUREG_VSH_BOOLUNIFORM, 0x7FFF0000 | b);
         S.proj_bool = S.proj_req;
+        S.tcx_bool = S.tcx_req;
+        S.vpr_bool = S.vpr_req;
     }
     if (S.tex_valid[0] && S.proj_req != S.proj_tex) {
         S.tex[0][2] = (S.tex[0][2] & ~GPU_TEXTURE_MODE(7)) | (S.proj_req ? GPU_TEXTURE_MODE(GPU_TEX_PROJECTION) : 0);
@@ -320,6 +420,8 @@ void pica_state_prepare_draw(void)
         S.proj_tex = S.proj_req;
     }
     S.proj_req = false;
+    S.tcx_req = false;
+    S.vpr_req = false;
     if (S.layout_dirty) {
         GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFERS_FORMAT_LOW, S.attr_format, 2);
         GPUCMD_AddMaskedWrite(GPUREG_VSH_INPUTBUFFER_CONFIG, 0xB, 0xA0000000u | (S.attr_count - 1));
@@ -407,7 +509,7 @@ void pica_tev_default_tail(int from_stage)
 void pica_tev_buffer(u8 rgb_mask, u8 alpha_mask, u32 buffer_color)
 {
     u32 b[2];
-    b[0] = ((u32)(rgb_mask & 0xF) << 8) | ((u32)(alpha_mask & 0xF) << 12); /* fog mode 0 = off */
+    b[0] = ((u32)(rgb_mask & 0xF) << 8) | ((u32)(alpha_mask & 0xF) << 12) | (S.fog_mode & 0x7u);
     b[1] = buffer_color;
     if (S.tev_buffer_valid && !memcmp(b, S.tev_buffer, sizeof(b)))
         return;
@@ -685,7 +787,9 @@ static __typeof__(S) Ssave;
 void pica_state_save(void)
 {
     Ssave = S;
+    S.vpr_req = false;
     pica_stencil(false, GPU_ALWAYS, 0); /* internal draws: no stencil (the next game draw sets it again) */
+    pica_fog(false, 0, 0, 0);
 }
 
 void pica_state_restore(void)
@@ -765,6 +869,14 @@ void pica_state_restore(void)
     emit_tex_config(true); /* units back, texture cache cleared (the copy wrote what is sampled next) */
     S.proj_tex = Ssave.proj_tex; /* unit 0's mode bits came back with its registers */
     S.proj_req = Ssave.proj_req; /* proj_bool stays: it is what the GPU has */
+    S.tcx_req = Ssave.tcx_req;
+    S.vpr_req = Ssave.vpr_req;
+    S.fog_mode = Ssave.fog_mode;
+    if (Ssave.fog_color_valid && (!S.fog_color_valid || S.fog_color != Ssave.fog_color))
+        GPUCMD_AddWrite(GPUREG_FOG_COLOR, Ssave.fog_color);
+    S.fog_color = Ssave.fog_color;
+    S.fog_color_valid = Ssave.fog_color_valid;
+    /* fog LUT is not touched by internal shadowDraw copies; keep S.fog_lut_valid */
 
     if (Ssave.effect_valid) {
         if (S.depth_color != Ssave.depth_color) {

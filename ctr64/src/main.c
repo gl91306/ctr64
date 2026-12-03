@@ -648,7 +648,7 @@ static void limit_speed(void)
     } else {
         ctr64_speed_behind = false;
     }
-    if (!next || now > next + 4 * period) {
+    if (!next || now > next + 4 * period || next > now + 4 * period) {
         next = now + period;
         return;
     }

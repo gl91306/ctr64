@@ -13,8 +13,15 @@
 .constf gconsts(0.00392156862745098, 1.0, 0.0, 0.0)
 .alias  inv255 gconsts.xxxx
 .alias  ones   gconsts.yyyy
+.alias  zeros  gconsts.zzzz
+
+.fvec u_tc0
+.fvec u_tc1
+.fvec u_vpmap
 
 .bool proj
+.bool tc_xform
+.bool vp_remap
 
 .out outpos position
 .out outclr color
@@ -26,17 +33,36 @@
 
 .proc gfx_main
 	mul outclr, inv255, v1
-	mov outtc1, v3
+	ifu tc_xform
+		mul r2.xy, u_tc0.xy, v2.xy
+		add r2.xy, u_tc0.zw, r2.xy
+		mov r2.zw, zeros
+		mul r3.xy, u_tc1.xy, v3.xy
+		add outtc1.xy, u_tc1.zw, r3.xy
+		mov outtc1.zw, zeros
+	.else
+		mov r2.xy, v2.xy
+		mov r2.zw, zeros
+		mov outtc1, v3
+	.end
+	ifu vp_remap
+		mul r4.xy, u_vpmap.xy, v0.xy
+		mul r3.xy, u_vpmap.zw, v0.ww
+		add r4.xy, r4.xy, r3.xy
+		mov r4.zw, v0.zw
+	.else
+		mov r4, v0
+	.end
 	ifu proj
-		rcp r0.x, v0.w
-		mul r1.xyz, r0.xxx, v0.xyz
+		rcp r0.x, r4.w
+		mul r1.xyz, r0.xxx, r4.xyz
 		mov r1.w, ones
 		mov outpos, r1
-		mul outtc0, r0.xxxx, v2
+		mul outtc0, r0.xxxx, r2.xyzw
 		mov outtc0w, r0.x
 	.else
-		mov outpos, v0
-		mov outtc0, v2
+		mov outpos, r4
+		mov outtc0, r2.xyzw
 		mov outtc0w, ones
 	.end
 	end
