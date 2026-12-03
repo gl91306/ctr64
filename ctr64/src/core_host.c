@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <zlib.h>
 
 extern char ctr64_rs_md5[33]; /* rom_stream.c */
 
@@ -904,11 +905,50 @@ void core_host_rb_tick(void)
 #define STATE_LUTS_SIZE 0x800000u
 
 static FILE *g_state_file;
+static gzFile g_state_gz;
 static unsigned g_state_fills;
+
+static bool gz_read_all(gzFile gz, void *dst, size_t n)
+{
+    unsigned char *p = (unsigned char *)dst;
+    while (n) {
+        const unsigned chunk = n > 0x100000u ? 0x100000u : (unsigned)n;
+        const int r = gzread(gz, p, chunk);
+        if (r <= 0)
+            return false;
+        p += r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+static bool gz_skip(gzFile gz, size_t n)
+{
+    unsigned char scratch[4096];
+    while (n) {
+        const unsigned chunk = n > sizeof(scratch) ? (unsigned)sizeof(scratch) : (unsigned)n;
+        const int r = gzread(gz, scratch, chunk);
+        if (r <= 0)
+            return false;
+        n -= (size_t)r;
+    }
+    return true;
+}
 
 void ctr64_state_fill(void *dst, size_t bytes)
 {
     /* called for RDRAM, LUT_r, LUT_w in that order; the LUTs are adjacent in the file */
+    if (g_state_gz) {
+        bool ok = true;
+        if (g_state_fills == 0)
+            ok = gzrewind(g_state_gz) == 0 && gz_skip(g_state_gz, STATE_RDRAM);
+        else if (g_state_fills == 1)
+            ok = gz_skip(g_state_gz, STATE_LUTS - (STATE_RDRAM + STATE_RDRAM_SIZE));
+        g_state_fills++;
+        if ((!ok || !gz_read_all(g_state_gz, dst, bytes)) && H.log)
+            fprintf(H.log, "loadstate.st.gz: short read\n");
+        return;
+    }
     if (g_state_fills == 0)
         fseek(g_state_file, STATE_RDRAM, SEEK_SET);
     else if (g_state_fills == 1)
@@ -928,11 +968,49 @@ static bool load_state_file(const char *path)
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
+    unsigned char magic[2] = {0, 0};
+    const bool is_gz = fread(magic, 1, 2, f) == 2 && magic[0] == 0x1F && magic[1] == 0x8B;
     fseek(f, 0, SEEK_END);
-    long size = ftell(f);
+    const long fsize = ftell(f);
     const long mid = STATE_RDRAM + STATE_RDRAM_SIZE, tail = STATE_LUTS + STATE_LUTS_SIZE;
-    unsigned char *buf = size > tail ? malloc(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE) : NULL;
     const char *result = "too small or no memory";
+
+    if (is_gz) {
+        u32 raw_size = 0;
+        if (fsize >= 18 && fseek(f, fsize - 4, SEEK_SET) == 0) {
+            unsigned char le[4];
+            if (fread(le, 1, 4, f) == 4)
+                raw_size = (u32)le[0] | ((u32)le[1] << 8) | ((u32)le[2] << 16) | ((u32)le[3] << 24);
+        }
+        fclose(f);
+        const long size = (long)raw_size;
+        unsigned char *buf = size > tail ? malloc((size_t)(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE)) : NULL;
+        gzFile gz = buf ? gzopen(path, "rb") : NULL;
+        if (gz) {
+            gzbuffer(gz, 65536);
+            if (gz_read_all(gz, buf, STATE_RDRAM) &&
+                gz_skip(gz, STATE_RDRAM_SIZE) &&
+                gz_read_all(gz, buf + STATE_RDRAM, STATE_LUTS - mid) &&
+                gz_skip(gz, STATE_LUTS_SIZE) &&
+                gz_read_all(gz, buf + STATE_RDRAM + (STATE_LUTS - mid), (size_t)(size - tail))) {
+                g_state_gz = gz;
+                g_state_fills = 0;
+                bool ok = retro_unserialize(buf, (size_t)(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE));
+                result = !ok ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
+                g_state_gz = NULL;
+            }
+            gzclose(gz);
+        }
+        if (H.log) {
+            fprintf(H.log, "%s: %s (%ld bytes)\n", path, result, size);
+            fflush(H.log);
+        }
+        free(buf);
+        return result[0] == 'l';
+    }
+
+    const long size = fsize;
+    unsigned char *buf = size > tail ? malloc(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE) : NULL;
     if (buf && read_at(f, 0, buf, STATE_RDRAM) &&
         read_at(f, mid, buf + STATE_RDRAM, STATE_LUTS - mid) &&
         read_at(f, tail, buf + STATE_RDRAM + (STATE_LUTS - mid), size - tail)) {
