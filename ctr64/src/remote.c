@@ -77,6 +77,11 @@ static int wait_readable(int s)
             return 0;
         if (r < 0 && errno != EINTR)
             return -1;
+        if (s == g_listen) {
+            hidScanInput();
+            if (hidKeysDown() & KEY_START)
+                return -2;
+        }
         if (!aptMainLoop())
             return -1;
     }
@@ -372,14 +377,20 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
         struct in_addr ip;
         ip.s_addr = gethostid();
         printf("\x1b[2J\x1b[1;1Hctr64 remote test mode\n\n%s port %d\n\nwaiting for the PC...\n"
-               "(delete remote.txt to leave this mode)\n", inet_ntoa(ip), REMOTE_PORT);
+               "(START: game list | delete remote.txt to disable)\n", inet_ntoa(ip), REMOTE_PORT);
     }
     bool stop = false;
     while (!stop && aptMainLoop()) {
         struct sockaddr_in ca;
         socklen_t cl = sizeof(ca);
-        if (wait_readable(g_listen))
+        const int wr = wait_readable(g_listen);
+        if (wr) {
+            if (wr == -2) {
+                g_on = false;
+                action = REMOTE_QUIT;
+            }
             break;
+        }
         const int s = accept(g_listen, (struct sockaddr *)&ca, &cl);
         if (s < 0) {
             svcSleepThread(100000000LL);

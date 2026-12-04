@@ -29,10 +29,13 @@ enum { SCANLINES_OFF, SCANLINES_LIGHT, SCANLINES_STRONG, SCANLINES_COUNT };
 enum { SCANDIR_HORIZONTAL, SCANDIR_VERTICAL, SCANDIR_GRID, SCANDIR_COUNT };
 /* Menu LCD while a game runs: the menu card and speed, black, or the backlight off. */
 enum { BOTTOM_MENU, BOTTOM_BLANK, BOTTOM_OFF, BOTTOM_COUNT };
+/* VRU microphone mode: auto-detect from ROM/game, force English/Japanese phoneme set, or disable. */
+enum { VRU_AUTO, VRU_EN, VRU_JP, VRU_OFF, VRU_COUNT };
 
 typedef struct {
     int volume;      /* percent, 0-100 */
     bool audio;      /* off mutes */
+    int vru_mode;    /* VRU_*: Auto / English (VRU) / Japanese (VRS) / Off */
     int frameskip;
     bool speed_limit;
     bool threaded_video; /* GLideN64 on core 2 (gfx_async.c), New 3DS only */
@@ -74,6 +77,7 @@ void settings_keys_name(uint32_t keys, char *out, int size);
 /* Hands the frame buffer settings to GLideN64 (ctr64_setting_fb_*; the copy mode also to the
  * running game). Call after loading or changing settings. */
 void settings_publish(void);
+bool ctr64_legacy_layout(void);
 void settings_load(const char *path);
 bool settings_save(const char *path);
 

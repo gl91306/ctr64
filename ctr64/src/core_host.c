@@ -346,6 +346,35 @@ void ctr64_audio_async_stop(void);
 
 static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device, unsigned index, unsigned id);
 
+/* Button mappings (menu: Controls). A mapping of two or more 3DS buttons is normally a set of
+ * alternatives (Z = L+ZL: either one). It is a chord, all of its buttons held together, when one
+ * of its buttons is also another N64 input's whole mapping on its own: with L = ZL+ZR and
+ * C-Right = ZR, ZR alone is C-Right and ZL+ZR is L. While a chord is held, its buttons do nothing
+ * else (ZL+ZR does not also press C-Right). GitHub #29. */
+static bool map_is_chord(const u32 *m, int in)
+{
+    const u32 v = m[in];
+    if (!v || !(v & (v - 1)))
+        return false;
+    for (int j = 0; j < IN_COUNT; j++)
+        if (j != in && m[j] && !(m[j] & (m[j] - 1)) && (m[j] & v))
+            return true;
+    return false;
+}
+
+static bool map_held(const u32 *m, int in, u32 k)
+{
+    if (!m[in])
+        return false;
+    if (map_is_chord(m, in))
+        return (k & m[in]) == m[in];
+    u32 chorded = 0;
+    for (int j = 0; j < IN_COUNT; j++)
+        if (j != in && map_is_chord(m, j) && (k & m[j]) == m[j])
+            chorded |= m[j];
+    return (k & m[in] & ~chorded) != 0;
+}
+
 static int16_t input_state_normal(unsigned port, unsigned device, unsigned index, unsigned id)
 {
     /* The N64 controller read starts with its button mask. Sample here as well as at
@@ -367,7 +396,7 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
             held = input_script_state(ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0,
                                       RETRO_DEVICE_ID_JOYPAD_L2) != 0;
         } else {
-            held = !H.input_blocked && control_map_z(k, (k & g_settings.map[IN_Z]) != 0);
+            held = !H.input_blocked && control_map_z(k, map_held(g_settings.map, IN_Z, k));
         }
         const bool z = vru_talk(held);
         if ((device & RETRO_DEVICE_MASK) != RETRO_DEVICE_JOYPAD)
@@ -397,26 +426,27 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
             used |= m[i];
         /* swap_dpad: the Circle Pad (pushed past the system's threshold) is the N64 D-pad */
         const bool sw = g_settings.swap_dpad;
-        const struct { unsigned id; u32 key; } map[] = {
-            {RETRO_DEVICE_ID_JOYPAD_B, m[IN_A]},     {RETRO_DEVICE_ID_JOYPAD_Y, m[IN_B]},
-            {RETRO_DEVICE_ID_JOYPAD_L2, m[IN_Z]},
-            {RETRO_DEVICE_ID_JOYPAD_L, m[IN_L]},     {RETRO_DEVICE_ID_JOYPAD_R, m[IN_R]},
-            {RETRO_DEVICE_ID_JOYPAD_START, m[IN_START]},
-            {RETRO_DEVICE_ID_JOYPAD_UP, sw ? KEY_CPAD_UP : KEY_DUP & ~used},
-            {RETRO_DEVICE_ID_JOYPAD_DOWN, sw ? KEY_CPAD_DOWN : KEY_DDOWN & ~used},
-            {RETRO_DEVICE_ID_JOYPAD_LEFT, sw ? KEY_CPAD_LEFT : KEY_DLEFT & ~used},
-            {RETRO_DEVICE_ID_JOYPAD_RIGHT, sw ? KEY_CPAD_RIGHT : KEY_DRIGHT & ~used},
+        /* in: the N64 input (map_held), or -1 for a D-pad direction (key) */
+        const struct { unsigned id; int in; u32 key; } map[] = {
+            {RETRO_DEVICE_ID_JOYPAD_B, IN_A, 0},     {RETRO_DEVICE_ID_JOYPAD_Y, IN_B, 0},
+            {RETRO_DEVICE_ID_JOYPAD_L2, IN_Z, 0},
+            {RETRO_DEVICE_ID_JOYPAD_L, IN_L, 0},     {RETRO_DEVICE_ID_JOYPAD_R, IN_R, 0},
+            {RETRO_DEVICE_ID_JOYPAD_START, IN_START, 0},
+            {RETRO_DEVICE_ID_JOYPAD_UP, -1, sw ? KEY_CPAD_UP : KEY_DUP & ~used},
+            {RETRO_DEVICE_ID_JOYPAD_DOWN, -1, sw ? KEY_CPAD_DOWN : KEY_DDOWN & ~used},
+            {RETRO_DEVICE_ID_JOYPAD_LEFT, -1, sw ? KEY_CPAD_LEFT : KEY_DLEFT & ~used},
+            {RETRO_DEVICE_ID_JOYPAD_RIGHT, -1, sw ? KEY_CPAD_RIGHT : KEY_DRIGHT & ~used},
         };
         if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
             int16_t mask = 0;
             for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
-                if (k & map[i].key)
+                if (map[i].in >= 0 ? map_held(m, map[i].in, k) : (k & map[i].key) != 0)
                     mask |= 1 << map[i].id;
             return mask;
         }
         for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
             if (map[i].id == id)
-                return (k & map[i].key) ? 1 : 0;
+                return (map[i].in >= 0 ? map_held(m, map[i].in, k) : (k & map[i].key) != 0) ? 1 : 0;
         return 0;
     }
     if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG) {
@@ -447,13 +477,13 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
             else hidCstickRead(&c);
             int v = id == RETRO_DEVICE_ID_ANALOG_X ? c.dx : -c.dy;
             v = v * 32767 / (g_settings.swap_cstick ? 150 : 140);
-            if (id == RETRO_DEVICE_ID_ANALOG_X && (k & m[IN_CLEFT]))
+            if (id == RETRO_DEVICE_ID_ANALOG_X && map_held(m, IN_CLEFT, k))
                 v = -32767;
-            if (id == RETRO_DEVICE_ID_ANALOG_X && (k & m[IN_CRIGHT]))
+            if (id == RETRO_DEVICE_ID_ANALOG_X && map_held(m, IN_CRIGHT, k))
                 v = 32767;
-            if (id == RETRO_DEVICE_ID_ANALOG_Y && (k & m[IN_CUP]))
+            if (id == RETRO_DEVICE_ID_ANALOG_Y && map_held(m, IN_CUP, k))
                 v = -32767;
-            if (id == RETRO_DEVICE_ID_ANALOG_Y && (k & m[IN_CDOWN]))
+            if (id == RETRO_DEVICE_ID_ANALOG_Y && map_held(m, IN_CDOWN, k))
                 v = 32767;
             return v > 32767 ? 32767 : v < -32767 ? -32767 : (int16_t)v;
         }
@@ -965,6 +995,7 @@ static bool read_at(FILE *f, long at, void *dst, size_t n)
 
 static bool load_state_file(const char *path)
 {
+    ctr64_gfx_drain(); /* Core 2 must be idle before retro_unserialize overwrites RDRAM/state */
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;

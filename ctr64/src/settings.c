@@ -22,6 +22,7 @@ void settings_defaults(Settings *s)
     memset(s, 0, sizeof(*s));
     s->volume = 100;
     s->audio = true;
+    s->vru_mode = VRU_AUTO;
     s->frameskip = FRAMESKIP_AUTO; /* only skips drawing while emulation is behind */
     s->speed_limit = true;
     s->threaded_video = true;
@@ -71,10 +72,15 @@ int ctr64_setting_fb_emulation = 1;
 int ctr64_setting_aa = 0, ctr64_setting_aspect = ASPECT_43;
 void ctr64_apply_fb_copy(int mode); /* GLideN64: the running game's copy mode */
 
+bool ctr64_legacy_layout(void)
+{
+    return ctr64_app_mem_size() <= 64u * 1024 * 1024;
+}
+
 void settings_publish(void)
 {
     if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
-    const bool legacy_layout = ctr64_app_mem_size() <= 64u * 1024 * 1024;
+    const bool legacy_layout = ctr64_legacy_layout();
     ctr64_setting_fb_copy = legacy_layout ? 0 : g_settings.fb_copy;
     ctr64_setting_fb_emulation = legacy_layout ? 0 : g_settings.fb_emulation;
     ctr64_setting_aa = legacy_layout ? 0 : g_settings.anti_aliasing;
@@ -302,6 +308,8 @@ void settings_load(const char *path)
             s->dark_mode = atoi(v) != 0;
         else if (!strcmp(k, "bottom_screen"))
             s->bottom_screen = clampi(atoi(v), 0, BOTTOM_COUNT - 1);
+        else if (!strcmp(k, "vru_mode"))
+            s->vru_mode = clampi(atoi(v), 0, VRU_COUNT - 1);
         else
             ctrl_parse(s, k, v);
     }
@@ -321,11 +329,11 @@ bool settings_save(const char *path)
         ctrl_put(&shared, &g_shared_ctrl);
     }
     const Settings *s = &shared;
-    fprintf(f, "volume=%d\naudio=%d\nframeskip=%d\nspeed_limit=%d\nthreaded_video=%d\nthreaded_audio=%d\n"
+    fprintf(f, "volume=%d\naudio=%d\nvru_mode=%d\nframeskip=%d\nspeed_limit=%d\nthreaded_video=%d\nthreaded_audio=%d\n"
             "debug_info=%d\nfb_copy=%d\nfb_emulation=%d\nremember_blocks=%d\nfast_compile=%d\n"
             "anti_aliasing=%d\nwide_mode=%d\nscreen_filter=%d\nscanlines=%d\nscanline_dir=%d\naspect=%d\nborders=%d\n"
             "profiler=%d\ndark_mode=%d\nbottom_screen=%d\nbottom_game=%d\nvertical_carousel=%d\n", s->volume,
-            s->audio, s->frameskip, s->speed_limit, s->threaded_video, s->threaded_audio, s->debug_info, s->fb_copy,
+            s->audio, s->vru_mode, s->frameskip, s->speed_limit, s->threaded_video, s->threaded_audio, s->debug_info, s->fb_copy,
             s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->wide_mode, s->screen_filter,
             s->scanlines, s->scanline_dir, s->aspect, s->border, s->profiler, s->dark_mode, s->bottom_screen, s->bottom_game,
             s->vertical_carousel);

@@ -1431,6 +1431,12 @@ static void o3big_start(bool new3ds)
         return;
     const u32 app_bytes = osGetMemRegionSize(MEMREGION_APPLICATION);
     const u32 memtype = osGetApplicationMemType();
+    {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "o3big: memtype %lu, app %lu MB",
+                 (unsigned long)memtype, (unsigned long)(app_bytes >> 20));
+        ctr64_time_mark(msg);
+    }
     if (memtype == O3BIG_APPMEMTYPE || app_bytes >= 90u * 1024 * 1024) {
         o3big_active = true;
         remove(O3BIG_MARK);
@@ -1446,8 +1452,18 @@ static void o3big_start(bool new3ds)
         fclose(m);
         remove(O3BIG_MARK);
         if (!have_when || !when || now < when || now - when < 180) {
-            printf("96 MB mode did not start (type %lu, %lu MB)\n",
-                   (unsigned long)memtype, (unsigned long)(app_bytes >> 20));
+            printf("96 MB mode did not start (type %lu, %lu MB)\n"
+                   "Running in %lu MB mode. Press any button...\n",
+                   (unsigned long)memtype, (unsigned long)(app_bytes >> 20),
+                   (unsigned long)(app_bytes >> 20));
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+            for (int i = 0; i < 240 && aptMainLoop(); i++) {
+                gspWaitForVBlank();
+                hidScanInput();
+                if (hidKeysDown())
+                    break;
+            }
             return;
         }
     }

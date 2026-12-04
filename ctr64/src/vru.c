@@ -8,6 +8,7 @@
  * so the game waits as it does for the real unit. */
 #include "vru.h"
 #include "vru_rec.h"
+#include "settings.h"
 
 #include <3ds.h>
 #include <malloc.h>
@@ -89,6 +90,8 @@ static int test_audio(void)
 void vru_detect(const unsigned char *h)
 {
     ctr64_vru_port = -1;
+    if (g_settings.vru_mode == VRU_OFF)
+        return;
     const bool pikachu = h[0x3B] == 'N' && h[0x3C] == 'P' && h[0x3D] == 'G';
     const bool densha = memcmp(h + 0x3B, "ND6", 3) == 0 ||
                         memcmp(h + 0x3B, "CD6Z", 4) == 0; /* English localization patch */
@@ -97,7 +100,9 @@ void vru_detect(const unsigned char *h)
     if (!pikachu && !densha && !hero)
         return;
     ctr64_vru_port = 3;
-    V.japanese = h[0x3E] == 'J';
+    V.japanese = g_settings.vru_mode == VRU_EN ? false
+               : g_settings.vru_mode == VRU_JP ? true
+                                               : h[0x3E] == 'J';
     V.talk_cdown = hero;
     FILE *f = fopen("sdmc:/3ds/ctr64/vrulog.txt", "r");
     if (f) {
@@ -112,7 +117,7 @@ void vru_detect(const unsigned char *h)
 
 bool vru_active(void)
 {
-    return ctr64_vru_port >= 0;
+    return ctr64_vru_port >= 0 && g_settings.vru_mode != VRU_OFF;
 }
 
 bool vru_talk_uses_cdown(void)
@@ -251,7 +256,9 @@ void ctr64_vru_send_word(uint16_t length, uint16_t *word, uint8_t lang)
     if (V.nwords >= MAX_WORDS)
         return;
     VruWord *w = &V.words[V.nwords++];
-    w->japanese = lang != 0;
+    w->japanese = g_settings.vru_mode == VRU_EN ? false
+                : g_settings.vru_mode == VRU_JP ? true
+                                                : lang != 0;
     w->n = length > VRU_MAX_UNITS ? VRU_MAX_UNITS : (uint8_t)length;
     memcpy(w->unit, word, w->n * sizeof(uint16_t));
     if (V.log) {

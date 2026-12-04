@@ -122,7 +122,9 @@ pauses and opens the menu:
   compiling
 - **Controls**: tap a button on the N64 controller picture (or pick it with the D-pad), press A,
   then the 3DS button you want for it; hold two 3DS buttons to put it on both (for example
-  shield on L and ZL). X clears, Y resets to the defaults. On the control stick, A selects the
+  shield on L and ZL). If one of those buttons is also mapped on its own to another N64 button,
+  the pair becomes a combination instead: with N64 L on ZL+ZR and C-Right on ZR, ZR alone is
+  C-Right and ZL+ZR together is L. X clears, Y resets to the defaults. On the control stick, A selects the
   stick settings: Up/Down chooses Circle Pad, C-Stick (New 3DS), or D-Pad; Left/Right changes
   range (50-300%). With C-Stick selected, the Circle Pad supplies the C buttons. Press A or B
   when done. On the D-pad, A also swaps the 3DS D-Pad and Circle Pad. With a game running, **START**

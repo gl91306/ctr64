@@ -223,7 +223,7 @@ bool menu_running_touched(u32 down)
 typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
 
 enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
-enum { A_VOLUME, A_SOUND, A_COUNT };
+enum { A_VOLUME, A_SOUND, A_VRU, A_COUNT };
 enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
        V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
 #define PAD_N ((int)(sizeof(k_n64pad_hot) / sizeof(k_n64pad_hot[0])))
@@ -260,7 +260,7 @@ static bool aa_excluded_here(void)
 
 static bool fb_emulation_pending(void)
 {
-    return !g_no_game && (g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0) ||
+    return !g_no_game && ((!ctr64_legacy_layout() && g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0)) ||
            (ctr64_aa_available() && g_settings.fb_emulation && !aa_excluded_here() &&
             g_settings.anti_aliasing != (ctr64_aa_applied() != 0)) ||
            (video_wide_supported() && (g_settings.wide_mode && !g_settings.bottom_game) != video_is_wide()));
@@ -359,9 +359,13 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
         if (i == A_VOLUME) {
             *label = "Volume";
             snprintf(v, vn, "%d%%", g_settings.volume);
-        } else {
+        } else if (i == A_SOUND) {
             *label = "Sound";
             snprintf(v, vn, "%s", onoff(g_settings.audio));
+        } else {
+            static const char *const vm[] = {"Auto", "English (VRU)", "Japanese (VRS)", "Off"};
+            *label = "VRU microphone";
+            snprintf(v, vn, "%s", vm[g_settings.vru_mode]);
         }
         return;
     }
@@ -379,7 +383,9 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
     case V_AA:
         *label = "Anti-aliasing";
         if (!ctr64_aa_available()) {
-            snprintf(v, vn, "New 3DS only");
+            bool n3ds = false;
+            APT_CheckNew3DS(&n3ds);
+            snprintf(v, vn, (n3ds && ctr64_legacy_layout()) ? "Needs CIA (64 MB)" : "New 3DS only");
             *dim = true;
         } else if (aa_excluded_here()) {
             snprintf(v, vn, "%s -", onoff(g_settings.anti_aliasing));
@@ -455,13 +461,21 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
     }
     case V_FB_EMU:
         *label = "Frame buffer emulation";
-        snprintf(v, vn, "%s%s", onoff(g_settings.fb_emulation),
-                 !g_no_game && g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0) ? " *" : "");
+        if (ctr64_legacy_layout()) {
+            snprintf(v, vn, "Off (64 MB)");
+            *dim = true;
+        } else {
+            snprintf(v, vn, "%s%s", onoff(g_settings.fb_emulation),
+                     !g_no_game && g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0) ? " *" : "");
+        }
         break;
     case V_FB_COPY: {
         static const char *const modes[] = {"Off", "Sync", "Async", "Async"};
         *label = "FB copy to RDRAM";
-        if (g_settings.fb_copy == FB_COPY_GAME && g_no_game)
+        if (ctr64_legacy_layout()) {
+            snprintf(v, vn, "Off (64 MB)");
+            *dim = true;
+        } else if (g_settings.fb_copy == FB_COPY_GAME && g_no_game)
             snprintf(v, vn, "Game");
         else if (g_settings.fb_copy == FB_COPY_GAME)
             snprintf(v, vn, "Game (%s)", modes[ctr64_game_fb_copy() & 3]);
@@ -960,8 +974,10 @@ static bool change(int i, int dir)
         if (i == A_VOLUME) {
             s->volume += dir * 10;
             s->volume = s->volume < 0 ? 0 : s->volume > 100 ? 100 : s->volume;
-        } else {
+        } else if (i == A_SOUND) {
             s->audio = !s->audio;
+        } else {
+            s->vru_mode = (s->vru_mode + (dir ? dir : 1) + VRU_COUNT) % VRU_COUNT;
         }
         menu_apply_settings();
         return true;
@@ -1033,9 +1049,13 @@ static bool change(int i, int dir)
         } else if (i == V_BOTTOM) {
             s->bottom_screen = (s->bottom_screen + (dir ? dir : 1) + BOTTOM_COUNT) % BOTTOM_COUNT;
         } else if (i == V_FB_EMU) {
+            if (ctr64_legacy_layout())
+                return false;
             s->fb_emulation = !s->fb_emulation;
             settings_publish();
         } else if (i == V_FB_COPY) {
+            if (ctr64_legacy_layout())
+                return false;
             s->fb_copy += dir;
             if (s->fb_copy > FB_COPY_ASYNC)
                 s->fb_copy = FB_COPY_GAME;
