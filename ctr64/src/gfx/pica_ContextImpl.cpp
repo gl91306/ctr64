@@ -6528,6 +6528,11 @@ static bool plan_read(const Tex *t, s32 x0, s32 y0, u32 w, u32 h, ReadJob &j)
     if (!t || !t->data || t->depth || (t->fmt != GPU_RGBA8 && t->fmt != GPU_RGBA5551) || x0 < 0 || y0 < 0 || (u32)x0 >= t->tw ||
         (u32)y0 >= t->th)
         return false;
+    /* the transfer engine hangs on a tiled-to-linear transfer narrower than 64 pixels: Pokemon
+     * Snap copies 8x8 buffers (8 wide textures) to RDRAM to see what a photo shows (HW
+     * 2026-12-04, 3 GPU hangs); those take readTexture's row-by-row copy instead */
+    if (t->tw < 64)
+        return false;
     j.x0 = x0; j.y0 = y0; j.w = w; j.h = h;
     j.tw = t->tw; j.th = t->th;
     j.bpp = t->bpp;
@@ -6894,6 +6899,14 @@ const u8 *PicaColorBufferReader::_readPixels(const ReadColorBufferParams &params
 }
 
 } // namespace
+
+/* ColorBufferToRDRAM (GLideN64): an auxiliary buffer at native scale is read from its own texture,
+ * as upstream reads its FBO, instead of being drawn into the copy texture first: that made a new
+ * render target per buffer, and its first clear hung the GPU in Pokemon Snap (HW 2026-12-04) */
+const u8 *ctr64ReadTexturePixels(CachedTexture *tex, s32 x0, s32 y0, u32 width, u32 height)
+{
+    return g_ctx ? g_ctx->readTexture(tex, x0, y0, width, height, g_readback) : nullptr;
+}
 
 namespace pica {
 

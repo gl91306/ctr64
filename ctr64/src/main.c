@@ -1190,6 +1190,12 @@ static void run_game(void)
                                 fprintf(g_stats, "\n  precompiled on core 1: %u blocks, %.1f ms compiling + %.1f ms cache (%u posted, %u stale)",
                                         ctr64_bg_blocks, (float)ctr64_bg_ticks * 1000.0f / SYSCLOCK_ARM11,
                                         (float)ctr_jit_ct_flush_ticks * 1000.0f / SYSCLOCK_ARM11, ctr64_bg_posted, ctr64_bg_stale);
+                            {   /* pages the CPU wrote over listed code (new_dynarec.c ctr64_bg_watch) */
+                                extern unsigned int ctr64_bg_watch_adds, ctr64_bg_watch_full;
+                                if (ctr64_bg_watch_adds || ctr64_bg_watch_full)
+                                    fprintf(g_stats, "\n  code pages written by the CPU, watched: %u (list full: %u)", ctr64_bg_watch_adds, ctr64_bg_watch_full);
+                                ctr64_bg_watch_adds = ctr64_bg_watch_full = 0;
+                            }
                             ctr64_bg_ticks = ctr_jit_ct_flush_ticks = 0;
                             ctr64_bg_blocks = ctr64_bg_posted = ctr64_bg_stale = 0;
                             extern unsigned int ctr64_rb_why[8]; /* why compiled blocks were (not) recorded */

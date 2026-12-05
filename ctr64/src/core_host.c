@@ -97,18 +97,43 @@ void ctr64_log_line(const char *line)
     core_log(RETRO_LOG_INFO, "%s\n", line);
 }
 
+/* Repeated lines are written once, then counted: a game that trips the same warning every frame
+ * (Hero of Law sends a pak command to the VRU on port 4 ~50 times a second) otherwise fills the
+ * 16 KB buffer every few seconds, and each flush is a 0.4 s SD write on the emulation thread. */
+static LightLock s_log_lock;
+static bool s_log_lock_init;
+static char s_log_last[256];
+static unsigned s_log_repeats;
+
+static void log_repeats_out(void) /* s_log_lock held */
+{
+    if (s_log_repeats)
+        fprintf(H.log, "  (last line repeated %u more times)\n", s_log_repeats);
+    s_log_repeats = 0;
+}
+
 static void RETRO_CALLCONV core_log(enum retro_log_level level, const char *fmt, ...)
 {
     va_list ap;
 
     /* buffered: a flush per line is an SD write on the emulation or video thread. Errors are
      * flushed at once (crash reports), the rest at menu, suspend and unload (core_host_flush_log) */
-    if (H.log && (level > RETRO_LOG_DEBUG || g_settings.debug_info)) {
+    if (H.log && s_log_lock_init && (level > RETRO_LOG_DEBUG || g_settings.debug_info)) {
+        char line[256];
         va_start(ap, fmt);
-        vfprintf(H.log, fmt, ap);
+        vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
+        LightLock_Lock(&s_log_lock);
+        if (!strcmp(line, s_log_last)) {
+            s_log_repeats++;
+        } else {
+            log_repeats_out();
+            fputs(line, H.log);
+            memcpy(s_log_last, line, sizeof(line));
+        }
         if (level >= RETRO_LOG_ERROR)
             fflush(H.log);
+        LightLock_Unlock(&s_log_lock);
     }
     if (level >= RETRO_LOG_WARN && g_settings.debug_info && !menu_is_open()) { /* on the bottom screen: only with Debug info */
         va_start(ap, fmt);
@@ -531,6 +556,8 @@ bool core_host_init(const char *data_dir)
     if (H.log) {
         setvbuf(H.log, NULL, _IOFBF, 16 * 1024);
         fprintf(H.log, "ctr64 %s\n", CTR64_VERSION);
+        LightLock_Init(&s_log_lock);
+        s_log_lock_init = true;
     }
     {   /* development aid: <data dir>/gfxdelay.txt sets the threaded display-list delay (VI/4) */
         extern unsigned ctr64_gfx_delay_q4;
@@ -910,8 +937,13 @@ void core_host_rb_save(void)
 
 void core_host_flush_log(void)
 {
-    if (H.log)
+    if (H.log && s_log_lock_init) {
+        LightLock_Lock(&s_log_lock);
+        log_repeats_out();
+        s_log_last[0] = 0; /* the count is out; a further repeat is written again */
         fflush(H.log);
+        LightLock_Unlock(&s_log_lock);
+    }
 }
 
 /* once per VI. Saving used to happen here every ~300 VIs, but an SD write on the emulation
@@ -993,6 +1025,16 @@ static bool read_at(FILE *f, long at, void *dst, size_t n)
     return fseek(f, at, SEEK_SET) == 0 && fread(dst, 1, n, f) == n;
 }
 
+/* GLideN64 keeps the buffers it had before the load: they get the loaded pictures from RDRAM
+ * (FrameBuffer.cpp ctr64RefillAllFromRDRAM). retro_unserialize ran the game thread, which may have
+ * given Core 2 display lists again: it must be idle first. */
+void ctr64_fb_refill_all_from_rdram(void);
+static void refill_after_load(void)
+{
+    ctr64_gfx_drain();
+    ctr64_fb_refill_all_from_rdram();
+}
+
 static bool load_state_file(const char *path)
 {
     ctr64_gfx_drain(); /* Core 2 must be idle before retro_unserialize overwrites RDRAM/state */
@@ -1037,6 +1079,8 @@ static bool load_state_file(const char *path)
             fflush(H.log);
         }
         free(buf);
+        if (result[0] == 'l')
+            refill_after_load();
         return result[0] == 'l';
     }
 
@@ -1057,6 +1101,8 @@ static bool load_state_file(const char *path)
     }
     free(buf);
     fclose(f);
+    if (result[0] == 'l')
+        refill_after_load();
     return result[0] == 'l';
 }
 
@@ -1133,6 +1179,9 @@ bool core_host_save_state(int slot)
     setvbuf(g_put_file, vbuf, _IOFBF, sizeof(vbuf));
     g_put_ok = true;
     char dummy[4]; /* the core's own buffer is not used on this path */
+    /* retro_serialize copies GLideN64's drawn buffers into RDRAM first (ctr64CopyAllToRDRAM):
+     * Core 2 must be idle for that, as for a load */
+    ctr64_gfx_drain();
     g_put_ok = retro_serialize(dummy, sizeof(dummy)) && g_put_ok;
     g_put_ok = fclose(g_put_file) == 0 && g_put_ok;
     g_put_file = NULL;
