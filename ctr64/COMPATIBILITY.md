@@ -99,6 +99,354 @@ Sources: *forum* = user reports, *HW* = my own tests on a New 3DS.
 | WWF No Mercy | Playable | 0.9.3 | Boots, THQ/WWF intro looks fine (not played far) | - |
 | Yoshi's Story | Playable | 0.9.3 | 0.9.1: major graphics glitches; ~70% while moving. Its three scrolling backgrounds are 336-pixel images drawn past their edge; drawn as one piece they must wrap at 336, which the 3DS GPU cannot (half the background black or repeated, the big foreground tree missing). 0.9.2-dev draws them in strips as the N64 does. HW 0.9.2: background right, but moving forward while jumping dropped to about 34-50 fps. HW 0.9.3: the backgrounds are drawn in one piece again (cut where they wrap) and their scrolling no longer reloads them: 59.6 fps average, 55.7 at the lowest while moving and jumping. 0.9.2: the major glitches are gone, still leans on frame skipping (forum) | forum, HW |
 
+## Speed of every game (0.9.5)
+
+Every game in my test set, 304 of them, ran on a New 3DS with a 0.9.5 test build (December 6): a
+boot or intro scene and a gameplay scene from a save state, half a minute to a minute each. None
+crashed or froze. Speed is the median rate of emulated frames against the real console (60 per
+second, 50 for European games); 100% is full speed.
+
+**283 games run at full speed in both scenes.** These 21 are slower somewhere:
+
+| Game | Boot / intro | Gameplay |
+|---|---|---|
+| 1080 Snowboarding | 100% | 91% |
+| Battlezone - Rise of the Black Dogs | 100% | 78% |
+| Body Harvest | 100% | 91% |
+| Clay Fighter 63 1-3 | 100% | 98% |
+| Dark Rift | 100% | 99% |
+| Donkey Kong 64 | 100% | 93% |
+| Elmo's Number Journey | 100% | 84% |
+| Fighting Force 64 | 100% | 98% |
+| John Romero's Daikatana | 100% | 96% |
+| Madden NFL 2000 | 100% | 75% |
+| Madden NFL 2001 | 100% | 99% |
+| Madden NFL 2002 | 100% | 92% |
+| Mortal Kombat 4 | 100% | 97% |
+| Nuclear Strike 64 | 100% | 90% |
+| Rat Attack | 100% | 99% |
+| Razor Freestyle Scooter | 100% | 98% |
+| Space Invaders | 100% | 88% |
+| Star Wars Episode I - Battle for Naboo | 79% | 78% |
+| Tigger's Honey Hunt | 100% | 89% |
+| Tom and Jerry in Fists of Furry | 100% | 91% |
+| Tonic Trouble | 100% | 98% |
+
+Fixed after that run: the broken 3D in South Park, Turok 2, Turok 3 and Shadow Man, the black
+screen in NBA in the Zone 2000, StarCraft 64's flashing frames (see their rows above).
+
+<details>
+<summary>All 304 games</summary>
+
+| Game | Boot / intro | Gameplay |
+|---|---|---|
+| 007 - The World is Not Enough | 100% | 100% |
+| 1080 Snowboarding | 100% | 91% |
+| AeroFighters Assault | 100% | 100% |
+| AeroGauge | 100% | 100% |
+| Aidyn Chronicles - The First Mage | 100% | 100% |
+| All Star Tennis '99 | 100% | 100% |
+| All-Star Baseball '99 | 100% | 100% |
+| All-Star Baseball 2000 | 100% | 100% |
+| All-Star Baseball 2001 | 100% | 100% |
+| Armorines - Project S.W.A.R.M. | 100% | 100% |
+| Army Men - Air Combat | 100% | 100% |
+| Army Men - Sarge's Heroes | 100% | 100% |
+| Army Men - Sarge's Heroes 2 | 100% | 100% |
+| Asteroids Hyper 64 | 100% | 100% |
+| Automobili Lamborghini | 100% | 100% |
+| Banjo-Kazooie | 100% | 100% |
+| Banjo-Tooie | 100% | 100% |
+| Bassmasters 2000 | 100% | 100% |
+| Batman Beyond - Return of the Joker | 100% | 100% |
+| BattleTanx | 100% | 100% |
+| BattleTanx - Global Assault | 100% | 100% |
+| Battlezone - Rise of the Black Dogs | 100% | 78% |
+| Beetle Adventure Racing! | 100% | 100% |
+| Big Mountain 2000 | 100% | 100% |
+| Bio F.R.E.A.K.S. | 100% | 100% |
+| Blast Corps | 100% | 100% |
+| Blues Brothers 2000 | 100% | 100% |
+| Body Harvest | 100% | 91% |
+| Bomberman 64 | 100% | 100% |
+| Bomberman 64 - The Second Attack! | 100% | 100% |
+| Bomberman Hero | 100% | 100% |
+| Bottom of the 9th | 100% | 100% |
+| Brunswick Circuit Pro Bowling | 100% | 100% |
+| Buck Bumble | 100% | 100% |
+| Bug's Life, A | 100% | 100% |
+| Bust-A-Move '99 | 100% | 100% |
+| Bust-A-Move 2 - Arcade Edition | 100% | 100% |
+| California Speed | 100% | 100% |
+| Carmageddon 64 | 100% | 100% |
+| Castlevania | 100% | 100% |
+| Castlevania - Legacy of Darkness | 100% | 100% |
+| Chameleon Twist | 100% | 100% |
+| Chameleon Twist 2 | 100% | 100% |
+| Charlie Blast's Territory | 100% | 100% |
+| Chopper Attack | 100% | 100% |
+| Clay Fighter - Sculptor's Cut | 100% | 100% |
+| Clay Fighter 63 1-3 | 100% | 98% |
+| Command & Conquer | 100% | 100% |
+| Conker's Bad Fur Day | 100% | 100% |
+| Cruis'n Exotica | 100% | 100% |
+| Cruis'n USA | 100% | 100% |
+| Cruis'n World | 100% | 100% |
+| CyberTiger | 100% | 100% |
+| Dark Rift | 100% | 99% |
+| Deadly Arts | 100% | 100% |
+| Densha de Go! 64 | 100% | 100% |
+| Destruction Derby 64 | 100% | 100% |
+| Diddy Kong Racing | 100% | 100% |
+| Dino Planet | 100% | 100% |
+| Disney's Donald Duck - Goin' Quackers | 100% | 100% |
+| Disney's Tarzan | 100% | 100% |
+| Donkey Kong 64 | 100% | 93% |
+| Doom 64 | 100% | 100% |
+| Doubutsu no Mori | 100% | 100% |
+| Dr. Mario 64 | 100% | 100% |
+| Dual Heroes | 100% | 100% |
+| Duck Dodgers Starring Daffy Duck | 100% | 100% |
+| Duke Nukem - ZER0 H0UR | 100% | 100% |
+| Duke Nukem 64 | 100% | 100% |
+| Earthworm Jim 3D | 100% | 100% |
+| ECW Hardcore Revolution | 100% | 100% |
+| Elmo's Letter Adventure | 100% | 100% |
+| Elmo's Number Journey | 100% | 84% |
+| Excitebike 64 | 100% | 100% |
+| Extreme-G | 100% | 100% |
+| Extreme-G XG2 | 100% | 100% |
+| F-1 Pole Position 64 | 100% | 100% |
+| F-1 World Grand Prix | 100% | 100% |
+| F-ZERO X | 100% | 100% |
+| FIFA - Road to World Cup 98 | 100% | 100% |
+| FIFA 99 | 100% | 100% |
+| FIFA Soccer 64 | 100% | 100% |
+| Fighter Destiny 2 | 100% | 100% |
+| Fighter's Destiny | 100% | 100% |
+| Fighting Force 64 | 100% | 98% |
+| Flying Dragon | 100% | 100% |
+| Forsaken 64 | 100% | 100% |
+| Fox Sports College Hoops '99 | 100% | 100% |
+| Gauntlet Legends | 100% | 100% |
+| Gex 3 - Deep Cover Gecko | 100% | 100% |
+| Gex 64 - Enter the Gecko | 100% | 100% |
+| Glover | 100% | 100% |
+| Goemon's Great Adventure | 100% | 100% |
+| Golden Nugget 64 | 100% | 100% |
+| GoldenEye 007 | 100% | 100% |
+| GT 64 - Championship Edition | 100% | 100% |
+| Harvest Moon 64 | 100% | 100% |
+| Hercules - The Legendary Journeys | 100% | 100% |
+| Hexen | 100% | 100% |
+| Hey You, Pikachu! | 100% | 100% |
+| Hlzelda Master Quest | 100% | 100% |
+| Hot Wheels Turbo Racing | 100% | 100% |
+| Hybrid Heaven | 100% | 100% |
+| Hydro Thunder | 100% | 100% |
+| Iggy's Reckin' Balls | 100% | 100% |
+| In-Fisherman Bass Hunter 64 | 100% | 100% |
+| Indiana Jones and the Infernal Machine | 100% | 100% |
+| Indy Racing 2000 | 100% | 100% |
+| International Superstar Soccer '98 | 100% | 100% |
+| International Superstar Soccer 2000 | 100% | 100% |
+| International Superstar Soccer 64 | 100% | 100% |
+| International Track & Field 2000 | 100% | 100% |
+| Jeopardy! | 100% | 100% |
+| Jeremy McGrath Supercross 2000 | 100% | 100% |
+| Jet Force Gemini | 100% | 100% |
+| John Romero's Daikatana | 100% | 96% |
+| Ken Griffey Jr.'s Slugfest | 100% | 100% |
+| Killer Instinct Gold | 100% | 100% |
+| Kirby 64 - The Crystal Shards | 100% | 100% |
+| Knife Edge - Nose Gunner | 100% | 100% |
+| Knockout Kings 2000 | 100% | 100% |
+| Kobe Bryant's NBA Courtside | 100% | 100% |
+| Legend of Zelda, The - Majora's Mask | 100% | 100% |
+| Legend of Zelda, The - Ocarina of Time | 100% | 100% |
+| Legend of Zelda, The - Ocarina of Time - Master Quest | 100% | 100% |
+| LEGO Racers | 100% | 100% |
+| Mace - The Dark Age | 100% | 100% |
+| Madden Football 64 | 100% | 100% |
+| Madden NFL 2000 | 100% | 75% |
+| Madden NFL 2001 | 100% | 99% |
+| Madden NFL 2002 | 100% | 92% |
+| Madden NFL 99 | 100% | 100% |
+| Magical Tetris Challenge | 100% | 100% |
+| Major League Baseball Featuring Ken Griffey Jr. | 100% | 100% |
+| Mario Golf | 100% | 100% |
+| Mario Kart 64 | 100% | 100% |
+| Mario Party | 100% | 100% |
+| Mario Party 2 | 100% | 100% |
+| Mario Party 3 | 100% | 100% |
+| Mario Tennis | 100% | 100% |
+| Mega Man 64 | 100% | 100% |
+| Mia Hamm Soccer 64 | 100% | 100% |
+| Mickey's Speedway USA | 100% | 100% |
+| Micro Machines 64 Turbo | 100% | 100% |
+| Midway's Greatest Arcade Hits Volume 1 | 100% | 100% |
+| Mike Piazza's Strike Zone | 100% | 100% |
+| Milo's Astro Lanes | 100% | 100% |
+| Mischief Makers | 100% | 100% |
+| Mission Impossible | 100% | 100% |
+| Monaco Grand Prix | 100% | 100% |
+| Monopoly | 100% | 100% |
+| Monster Truck Madness 64 | 100% | 100% |
+| Mortal Kombat 4 | 100% | 97% |
+| Mortal Kombat Mythologies - Sub-Zero | 100% | 100% |
+| Mortal Kombat Trilogy | 100% | 100% |
+| MRC - Multi Racing Championship | 100% | 100% |
+| Ms. Pac-Man - Maze Madness | 100% | 100% |
+| Mystical Ninja Starring Goemon | 100% | 100% |
+| Nagano Winter Olympics '98 | 100% | 100% |
+| Namco Museum 64 | 100% | 100% |
+| NASCAR 2000 | 100% | 100% |
+| NASCAR 99 | 100% | 100% |
+| NBA Courtside 2 - Featuring Kobe Bryant | 100% | 100% |
+| NBA Hangtime | 100% | 100% |
+| NBA In the Zone '98 | 100% | 100% |
+| NBA In the Zone '99 | 100% | 100% |
+| NBA In the Zone 2000 | 100% | 100% |
+| NBA Jam 2000 | 100% | 100% |
+| NBA Jam 99 | 100% | 100% |
+| NBA Live 2000 | 100% | 100% |
+| NBA Live 99 | 100% | 100% |
+| NBA Showtime - NBA on NBC | 100% | 100% |
+| New Tetris, The | 100% | 100% |
+| NFL Blitz | 100% | 100% |
+| NFL Blitz - Special Edition | 100% | 100% |
+| NFL Blitz 2000 | 100% | 100% |
+| NFL Blitz 2001 | 100% | 100% |
+| NFL Quarterback Club 2000 | 100% | 100% |
+| NFL Quarterback Club 2001 | 100% | 100% |
+| NFL Quarterback Club 98 | 100% | 100% |
+| NHL 99 | 100% | 100% |
+| NHL Blades of Steel '99 | 100% | 100% |
+| NHL Breakaway 98 | 100% | 100% |
+| NHL Breakaway 99 | 100% | 100% |
+| Nightmare Creatures | 100% | 100% |
+| Nuclear Strike 64 | 100% | 90% |
+| Off Road Challenge | 100% | 100% |
+| Ogre Battle 64 - Person of Lordly Caliber | 100% | 100% |
+| Olympic Hockey Nagano '98 | 100% | 100% |
+| Paper Mario | 100% | 100% |
+| Paper Mario (ttyd) | 100% | 100% |
+| Paperboy | 100% | 100% |
+| Penny Racers | 100% | 100% |
+| Perfect Dark | 100% | 100% |
+| PGA European Tour | 100% | 100% |
+| Pilotwings 64 | 100% | 100% |
+| Pokemon Puzzle League | 100% | 100% |
+| Pokemon Snap | 100% | 100% |
+| Pokemon Snap (snapu) | 100% | 100% |
+| Pokemon Stadium | 100% | 100% |
+| Pokemon Stadium 2 | 100% | 100% |
+| Polaris SnoCross | 100% | 100% |
+| Power Rangers - Lightspeed Rescue | 100% | 100% |
+| Powerpuff Girls, The - Chemical X-Traction | 100% | 100% |
+| Quake 64 | 100% | 100% |
+| Quake II | 100% | 100% |
+| Quest 64 | 100% | 100% |
+| Rally Challenge 2000 | 100% | 100% |
+| Rampage - World Tour | 100% | 100% |
+| Rampage 2 - Universal Tour | 100% | 100% |
+| Rat Attack | 100% | 99% |
+| Rayman 2 - The Great Escape | 100% | 100% |
+| Razor Freestyle Scooter | 100% | 98% |
+| Re-Volt | 100% | 100% |
+| Ready 2 Rumble Boxing | 100% | 100% |
+| Ready 2 Rumble Boxing - Round 2 | 100% | 100% |
+| Resident Evil 2 | 100% | 100% |
+| Road Rash 64 | 100% | 100% |
+| Roadsters Trophy | 100% | 100% |
+| Robotron 64 | 100% | 100% |
+| Rocket - Robot on Wheels | 100% | 100% |
+| Rockman Dash | 100% | 100% |
+| RR64 - Ridge Racer 64 | 100% | 100% |
+| Rugrats - Scavenger Hunt | 100% | 100% |
+| Rugrats in Paris - The Movie | 100% | 100% |
+| Rush 2 - Extreme Racing USA | 100% | 100% |
+| S.C.A.R.S. | 100% | 100% |
+| San Francisco Rush - Extreme Racing | 100% | 100% |
+| San Francisco Rush 2049 | 100% | 100% |
+| Scooby-Doo! - Classic Creep Capers | 100% | 100% |
+| Shadow Man | 100% | 100% |
+| Shadowgate 64 - Trials Of The Four Towers | 100% | 100% |
+| Snowboard Kids | 100% | 100% |
+| Snowboard Kids 2 | 100% | 100% |
+| South Park | 100% | 100% |
+| South Park - Chef's Luv Shack | 100% | 100% |
+| South Park Rally | 100% | 100% |
+| Space Invaders | 100% | 88% |
+| Space Station Silicon Valley | 100% | 100% |
+| Spider-Man | 100% | 100% |
+| Star Fox 64 | 100% | 100% |
+| Star Soldier - Vanishing Earth | 100% | 100% |
+| Star Wars - Rogue Squadron | 100% | 100% |
+| Star Wars - Shadows of the Empire | 100% | 100% |
+| Star Wars Episode I - Battle for Naboo | 79% | 78% |
+| Star Wars Episode I - Racer | 100% | 100% |
+| StarCraft 64 | 100% | 100% |
+| Starshot - Space Circus Fever | 100% | 100% |
+| Stunt Racer 64 | 100% | 100% |
+| Super Bowling | 100% | 100% |
+| Super Mario 64 | 100% | 100% |
+| Super Smash Bros. | 100% | 100% |
+| Supercross 2000 | 100% | 100% |
+| Superman | 100% | 100% |
+| Tetrisphere | 100% | 100% |
+| Tigger's Honey Hunt | 100% | 89% |
+| Tom and Jerry in Fists of Furry | 100% | 91% |
+| Tom Clancy's Rainbow Six | 100% | 100% |
+| Tonic Trouble | 100% | 98% |
+| Tony Hawk's Pro Skater | 100% | 100% |
+| Tony Hawk's Pro Skater 2 | 100% | 100% |
+| Tony Hawk's Pro Skater 3 | 100% | 100% |
+| Top Gear Hyper Bike | 100% | 100% |
+| Top Gear Overdrive | 100% | 100% |
+| Top Gear Rally | 100% | 100% |
+| Top Gear Rally 2 | 100% | 100% |
+| Toy Story 2 - Buzz Lightyear to the Rescue! | 100% | 100% |
+| Transformers - Beast Wars Transmetal | 100% | 100% |
+| Triple Play 2000 | 100% | 100% |
+| Tsumi to Batsu - Hoshi no Keishousha | 100% | 100% |
+| Turok - Dinosaur Hunter | 100% | 100% |
+| Turok - Rage Wars | 100% | 100% |
+| Turok 2 - Seeds of Evil | 100% | 100% |
+| Turok 3 - Shadow of Oblivion | 100% | 100% |
+| Twisted Edge Extreme Snowboarding | 100% | 100% |
+| V-Rally Edition 99 | 100% | 100% |
+| Viewpoint 2064 | 100% | 100% |
+| Vigilante 8 | 100% | 100% |
+| Vigilante 8 - 2nd Offense | 100% | 100% |
+| Virtual Chess 64 | 100% | 100% |
+| Virtual Pool 64 | 100% | 100% |
+| Waialae Country Club - True Golf Classics | 100% | 100% |
+| War Gods | 100% | 100% |
+| Wave Race 64 | 100% | 100% |
+| Wayne Gretzky's 3D Hockey | 100% | 100% |
+| Wayne Gretzky's 3D Hockey '98 | 100% | 100% |
+| WCW Backstage Assault | 100% | 100% |
+| WCW Mayhem | 100% | 100% |
+| WCW Nitro | 100% | 100% |
+| WCW vs. nWo - World Tour | 100% | 100% |
+| WCW-nWo Revenge | 100% | 100% |
+| Wetrix | 100% | 100% |
+| Wheel of Fortune | 100% | 100% |
+| WinBack - Covert Operations | 100% | 100% |
+| Wipeout 64 | 100% | 100% |
+| World Cup 98 | 100% | 100% |
+| World Driver Championship | 100% | 100% |
+| Worms - Armageddon | 100% | 100% |
+| WWF - War Zone | 100% | 100% |
+| WWF Attitude | 100% | 100% |
+| WWF No Mercy | 100% | 100% |
+| WWF WrestleMania 2000 | 100% | 100% |
+| Xena Warrior Princess - The Talisman of Fate | 100% | 100% |
+| Yoshi's Story | 100% | 100% |
+
+</details>
+
 ## Old 3DS
 
 - CIA on Old 3DS 11.17 / Luma 13.5: fails to start, no core.log or crash.txt (report, 0.9.1).
@@ -109,6 +457,35 @@ Sources: *forum* = user reports, *HW* = my own tests on a New 3DS.
 - 0.9.2 could stop at start with error D8E007FD when the recompiler checked which cores it may
   use (it asked about four cores; the Old 3DS has two); fixed in 0.9.3, not yet confirmed on an Old 3DS.
 - ROMs are streamed from SD in 64 KB pages unless one fits with 12 MB of heap to spare.
+
+### Old 3DS speed (0.9.5)
+
+18 games measured on a New 3DS running the way an Old 3DS does (268 MHz, no L2 cache, one core for
+the game, 80 MB), December 7: all 18 ran without a crash or running out of memory, including
+the big ROMs (Resident Evil 2, Conker) and Expansion Pak games. The Old 3DS is about four to six
+times slower: most 3D games run at a quarter to a third of their New 3DS frame rate. Game frames
+per second while playing:
+
+| Game | Old 3DS | New 3DS |
+|---|---|---|
+| Yoshi's Story | 21.4 | 56.1 |
+| F-Zero X | 18.2 | 59.7 |
+| StarCraft 64 | 17.3 | 37.0 |
+| Star Fox 64 | 11.6 | 29.9 |
+| Kirby 64: The Crystal Shards | 11.4 | 15.7 |
+| Super Smash Bros. | 11.2 | 39.7 |
+| Super Mario 64 | 10.7 | 29.9 |
+| Banjo-Kazooie | 8.4 | 34.8 |
+| Conker's Bad Fur Day | 8.1 | 30.2 |
+| The Legend of Zelda: Ocarina of Time | 7.9 | 19.5 |
+| Mario Party 2 | 5.5 | 22.2 |
+| Pokemon Snap | 5.3 | 16.9 |
+| Turok 2: Seeds of Evil | 5.2 | 19.2 |
+| Resident Evil 2 | 4.0 | 14.5 |
+| Star Wars Episode I: Battle for Naboo | 3.5 | 21.9 |
+| Madden NFL 2000 | 3.3 | 15.1 |
+| Donkey Kong 64 (DK TV demo) | 3.2 | 19.6 |
+| Perfect Dark | 2.9 | 10.2 |
 
 ## Requests from users
 
