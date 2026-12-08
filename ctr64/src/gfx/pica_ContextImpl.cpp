@@ -189,6 +189,11 @@ static bool g_fb16, g_nofb16, g_fb16_nofit;
 bool ctr64_fb_rebuild;
 static u32 g_fb16_presents, g_fb16_moved, g_fb16_runs; /* KB moved since the run began */
 static const u32 k_fb16_kb = 12 * 1024;
+static bool g_nodepth16; /* dev switch nodepth16.txt: keep 24-bit+stencil depth on large targets */
+static inline u8 depth_bpp(u16 tw, u16 th)
+{
+    return (!g_nodepth16 && (u32)tw * th >= 512u * 512u) ? 2 : 4;
+}
 /* dev switches notmemsame.txt (gDP loads do not compare TMEM) and norot16.txt (16-bit RDRAM readback
  * without the word copy), defined in gDP.cpp; set below with the other switches */
 extern bool ctr64_notmemsame, ctr64_norot16;
@@ -355,7 +360,11 @@ static bool pot_storage(bool allow_heavy = true)
 
 u16 fb_width(u32 v)
 {
-    if (v < 64 || v > 1024 || pot_storage(v <= 512))
+    /* Real PICA200 hardware rejects 1024-wide render targets (0 pixels written):
+     * widths > 512 must use exact 32-aligned storage, never padded up to 1024. */
+    if (v < 64 || v >= 1024)
+        return pot(v);
+    if (v <= 512 && pot_storage(true))
         return pot(v);
     return (u16)((v + 31) & ~31u);
 }
@@ -1459,7 +1468,7 @@ private:
         u32 frame;
         u32 bytes;
     };
-    static u32 storageBytes(const Tex &t) { return (u32)t.tw * t.th * (t.depth ? 4 : t.bpp); }
+    static u32 storageBytes(const Tex &t) { return (u32)t.tw * t.th * t.bpp; }
     void freeNow(void *p, bool vram, u32 bytes);
     std::vector<Pending> m_pending; /* storage freed while the GPU may still use it */
 
@@ -1605,8 +1614,12 @@ void ContextImplPica::init()
         if (fs)
             fclose(fs);
     }
-    g_fb16 = g_nofb16 = g_fb16_nofit = false;
+    g_fb16 = g_nofb16 = g_fb16_nofit = g_nodepth16 = false;
     g_fb16_presents = g_fb16_moved = g_fb16_runs = 0;
+    if (FILE *fs = fopen("sdmc:/3ds/ctr64/nodepth16.txt", "r")) {
+        fclose(fs);
+        g_nodepth16 = true;
+    }
     if (FILE *fs = fopen("sdmc:/3ds/ctr64/fb16.txt", "r")) {
         fclose(fs);
         g_fb16 = true;
@@ -1756,9 +1769,25 @@ void ContextImplPica::init()
     c.w = WINDOW_W; c.h = WINDOW_H;
     c.tw = m_winRot ? WINDOW_H : 512;
     c.th = m_winRot ? WINDOW_W : 256;
-    allocStorage(c, win_vram);
+    c.bpp = 4;
+    if (win_vram && !g_nobanks) {
+        const u32 cbytes = storageBytes(c);
+        c.data = vramAllocAt(cbytes, VRAM_ALLOC_B);
+        if (c.data) {
+            c.vram = true;
+            ctr64_gfx_mem[1] += cbytes;
+            pica_fill_zero(c.data, cbytes);
+            c.used_frame = 0;
+            c.dirty = true;
+            c.gen++;
+        } else {
+            allocStorage(c, win_vram);
+        }
+    } else {
+        allocStorage(c, win_vram);
+    }
     Tex &d = m_tex[TEX_WINDOW_DEPTH];
-    d.w = WINDOW_W; d.h = WINDOW_H; d.tw = c.tw; d.th = c.th; d.depth = true;
+    d.w = WINDOW_W; d.h = WINDOW_H; d.tw = c.tw; d.th = c.th; d.depth = true; d.bpp = 4;
     /* With anti-aliasing and frame buffer emulation the window depth buffer goes to FCRAM (the
      * window only receives copies there): its 512 KB of VRAM kept the game's second 2x color
      * buffer out (MK64, SSB: one 1.2 MB buffer moved into and one out of VRAM each frame; MK64
@@ -1766,7 +1795,7 @@ void ContextImplPica::init()
      * texel writes into a VRAM color buffer that were not flushed from the data cache
      * (writeTexels). Dev switches: winzvram.txt = in VRAM, nowinz.txt = no window depth buffer. */
     bool winz = true, winz_vram = win_vram;
-    if (config.frameBufferEmulation.enable && config.frameBufferEmulation.nativeResFactor > 1) {
+    if (config.frameBufferEmulation.enable) {
         winz_vram = false;
         if (FILE *wz = fopen("sdmc:/3ds/ctr64/winzvram.txt", "r")) {
             fclose(wz);
@@ -2062,8 +2091,13 @@ static void *vram_alloc(u32 bytes, bool depth)
 {
     if (g_nobanks)
         return vramAlloc(bytes);
-    void *p = vramAllocAt(bytes, depth ? VRAM_ALLOC_B : VRAM_ALLOC_A);
-    return p ? p : vramAlloc(bytes);
+    /* Large 1024+ KB depth buffers (640x480 DEPTH16) pack into VRAM-A (3072 KB) alongside
+     * one 2048 KB color buffer so the second 2048 KB color buffer fits in VRAM-B (2258 KB free)
+     * regardless of allocation order. Smaller depth buffers (<=512 KB) stay in VRAM-B for
+     * dual-bank bandwidth with color in VRAM-A. */
+    const vramAllocPos pref = (depth && bytes < 1024u * 1024u) ? VRAM_ALLOC_B : VRAM_ALLOC_A;
+    void *p = vramAllocAt(bytes, pref);
+    return p ? p : vramAllocAt(bytes, pref == VRAM_ALLOC_A ? VRAM_ALLOC_B : VRAM_ALLOC_A);
 }
 
 void *ContextImplPica::gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool depth)
@@ -2170,6 +2204,8 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
             return;
         }
     }
+    if (vram && !m_pending.empty())
+        collectPending(false);
     t.data = gpuAlloc(bytes, vram, t.vram, t.depth);
     if (!t.data && t.rt && !video_npot_ok && t.w >= 64 && t.w <= 1024 && t.h >= 64 && t.h <= 1024) {
         const u16 ew = (u16)((t.w + 31) & ~31u);
@@ -2186,7 +2222,9 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
             t.tw = ew;
             t.th = eh;
             bytes = storageBytes(t);
-            t.data = gpuAlloc(bytes, vram, t.vram, t.depth);
+            if (vram && !m_pending.empty())
+        collectPending(false);
+    t.data = gpuAlloc(bytes, vram, t.vram, t.depth);
         }
     }
     if (t.data && !t.vram) {
@@ -2351,6 +2389,27 @@ void ContextImplPica::keepInVram(Fbo &f, int use)
         if (k == 1 && brief(*t))
             continue;
         moveToVram(ids[k], copy);
+        if (!t->vram && !t->depth && bytes >= 2048u * 1024u && vramSpaceFree() >= bytes) {
+            for (auto &kv : m_tex) {
+                Tex &v = kv.second;
+                const u32 dbytes = storageBytes(v);
+                if (!v.vram || !v.depth || !v.data || (u32)v.data < 0x1F300000u || dbytes > 1024u * 1024u)
+                    continue;
+                void *na = vramAllocAt(dbytes, VRAM_ALLOC_A);
+                if (na) {
+                    ctr64_gfx_mem[1] += dbytes;
+                    pica_copy_from_vram(na, v.data, dbytes);
+                    v.used_frame = pica_frame_number();
+                    releaseStorage(v);
+                    v.data = na;
+                    v.vram = true;
+                    v.dirty = true;
+                    v.gen++;
+                    storageChanged(kv.first);
+                    break;
+                }
+            }
+        }
         while (!t->vram) {
             /* the VRAM target drawn longest ago, not in this frame and not this FBO's; among
              * those, rarely drawn targets first */
@@ -2497,9 +2556,9 @@ void ContextImplPica::init2DTexture(const Context::InitTextureParams &p)
     t->n16 = ctr64_fb_is16 && !t->depth;
     if (t->n16 && g_fb16)
         t->fmt = GPU_RGBA5551;
-    t->bpp = t->depth ? 4 : bytes_per_texel(t->fmt);
     t->tw = fb_width(p.width);
     t->th = fb_height(t->tw, p.height);
+    t->bpp = t->depth ? depth_bpp(t->tw, t->th) : bytes_per_texel(t->fmt);
     t->born = pica_frame_number();
     t->th_full = t->rows_used = 0;
     t->cleared = 0;
@@ -2980,8 +3039,8 @@ void ContextImplPica::rebuildFbo(Fbo &f)
     f.rt.width = c->tw;
     f.rt.height = c->th;
     f.rt.color_fmt = c->fmt == GPU_RGBA4 ? GPU_RB_RGBA4 : c->fmt == GPU_RGBA5551 ? GPU_RB_RGBA5551 : GPU_RB_RGBA8;
-    f.rt.depth_fmt = GPU_RB_DEPTH24_STENCIL8;
     Tex *d = tex(f.depth);
+    f.rt.depth_fmt = (d && d->depth && d->bpp == 2) ? GPU_RB_DEPTH16 : GPU_RB_DEPTH24_STENCIL8;
     /* The PICA has one frame buffer size; a depth buffer is usable if it is at least as large. */
     if (d && d->data && d->depth && (u32)d->tw * d->th >= (u32)c->tw * c->th)
         f.rt.depth = d->data;
@@ -3024,7 +3083,7 @@ void ContextImplPica::initRenderbuffer(const Context::InitRenderbufferParams &p)
     t->tw = fb_width(p.width);
     t->th = fb_height(t->tw, p.height);
     t->depth = true;
-    t->bpp = 4;
+    t->bpp = depth_bpp(t->tw, t->th);
     t->rt = true;
     t->lazy = true; /* allocated when first drawn to */
     storageChanged(u32(p.handle));
@@ -3154,9 +3213,9 @@ void ContextImplPica::convert16(u32 id)
 
 void ContextImplPica::materialize(Fbo &f, int use)
 {
-    if (use == USE_DRAW && !g_fb16 && !g_shadow_heavy) {
+    if (use == USE_DRAW && !g_shadow_heavy) {
         Tex *c = tex(f.color), *d = tex(f.depth);
-        if (c && c->data && c->vram && !c->th_full && (!d || (d->data && d->vram))) {
+        if (c && c->data && c->vram && !c->th_full && (!g_fb16 || !c->n16 || c->fmt != GPU_RGBA8) && (!d || (d->data && d->vram))) {
             const u32 now = pica_frame_number();
             c->draw_frame = now;
             c->ndraw++;
@@ -3201,6 +3260,7 @@ void ContextImplPica::materialize(Fbo &f, int use)
             releaseStorage(*d);
             d->tw = std::max(c->tw, d->tw);
             d->th = std::max(c->th, d->th);
+            d->bpp = depth_bpp(d->tw, d->th);
             d->lazy = true;
             storageChanged(f.depth);
         }
@@ -3951,6 +4011,14 @@ bool legacy_fog_mix()
     if (om.c1_m1a == 3 || om.c1_m2a == 3)
         return true;
     return om.cycleType == G_CYC_2CYCLE && (om.c2_m1a == 3 || om.c2_m2a == 3);
+}
+
+static bool legacy_fog_inverted()
+{
+    const auto &om = gDP.otherMode;
+    if (om.c1_m1a == 0 && om.c1_m2a == 3)
+        return true;
+    return om.cycleType == G_CYC_2CYCLE && om.c2_m1a == 0 && om.c2_m2a == 3;
 }
 
 /* Development aid: sdmc:/3ds/ctr64/drawlog.txt holds "from [to]" swap numbers; every draw of those
@@ -4745,6 +4813,31 @@ bool ContextImplPica::setupCombiner(bool rect)
 
     switch (m_kind) {
     case Kind::Copy:
+        bindUnit(0);
+        if (m_drawFbo == 0 && g_settings.screen_filter == FILTER_CRT) {
+            const Tex *t = tex(m_unit[0]);
+            const void *src = t ? (m_shadowBound[0] ? m_shadowBound[0] : t->data) : nullptr;
+            if (t && src && !t->depth) {
+                const u16 tw = m_shadowBound[0] ? (video_npot_ok ? t->tw : pot(t->tw)) : t->tw;
+                const u16 th = m_shadowBound[0] ? (video_npot_ok ? t->th : shadow_rows(t->th)) : t->th;
+                const u32 param = (t->param & ~(GPU_TEXTURE_MAG_FILTER(1) | GPU_TEXTURE_MIN_FILTER(1))) |
+                                  GPU_TEXTURE_MAG_FILTER(GPU_LINEAR) | GPU_TEXTURE_MIN_FILTER(GPU_LINEAR);
+                pica_texture(1, src, tw, th, t->fmt, param);
+                pica_texture(2, NULL, 0, 0, GPU_RGBA8, 0);
+                tev[0] = k_def;
+                tev[0].src_rgb = GPU_TEVSOURCES(GPU_TEXTURE0, GPU_TEXTURE1, GPU_CONSTANT);
+                tev[0].op_rgb = GPU_TEVOPERANDS(GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+                tev[0].func_rgb = GPU_INTERPOLATE;
+                tev[0].src_alpha = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+                tev[0].color = pica_const_color(0, 0, 0, 128);
+                break;
+            }
+        }
+        pica_texture(1, NULL, 0, 0, GPU_RGBA8, 0);
+        pica_texture(2, NULL, 0, 0, GPU_RGBA8, 0);
+        tev[0] = k_def;
+        tev[0].src_rgb = tev[0].src_alpha = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
+        break;
     case Kind::Text:
         bindUnit(0);
         pica_texture(1, NULL, 0, 0, GPU_RGBA8, 0);
@@ -4850,7 +4943,8 @@ bool ContextImplPica::setupCombiner(bool rect)
         const u32 cycle = gDP.otherMode.cycleType;
         const bool cvg_alpha = cycle <= G_CYC_2CYCLE && gDP.otherMode.alphaCvgSel && !gDP.otherMode.cvgXAlpha;
         const bool leg_fog = legacy_fog_mix();
-        hw_fog = !rect && !g_nohwfog && leg_fog && m_program && !m_program->usesShade() && !ViewportZ().set;
+        const bool inv_fog = leg_fog && legacy_fog_inverted();
+        hw_fog = !rect && !g_nohwfog && leg_fog && !inv_fog && m_program && !m_program->usesShade() && !ViewportZ().set;
         const bool fog = leg_fog && !hw_fog;
         if (hw_fog)
             hw_fog_col = pica_const_color(to_u8(gDP.fogColor.r), to_u8(gDP.fogColor.g), to_u8(gDP.fogColor.b), 255);
@@ -4858,13 +4952,24 @@ bool ContextImplPica::setupCombiner(bool rect)
             PicaTev &t = tev[n++];
             t = k_def;
             if (fog) {
-                t.src_rgb = GPU_TEVSOURCES(GPU_CONSTANT, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
+                t.src_rgb = inv_fog
+                    ? GPU_TEVSOURCES(GPU_PREVIOUS, GPU_CONSTANT, GPU_PRIMARY_COLOR)
+                    : GPU_TEVSOURCES(GPU_CONSTANT, GPU_PREVIOUS, GPU_PRIMARY_COLOR);
                 t.op_rgb = GPU_TEVOPERANDS(GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
                 t.func_rgb = GPU_INTERPOLATE;
             }
             if (cvg_alpha)
                 t.src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0);
             t.color = pica_const_color(to_u8(gDP.fogColor.r), to_u8(gDP.fogColor.g), to_u8(gDP.fogColor.b), 255);
+        }
+        if (config.generalEmulation.enableLegacyBlending && gDP.otherMode.forceBlender &&
+            cycle < G_CYC_COPY && (gDP.otherMode.l >> 16) == 0xF550 && n < pica_cmb::MAX_STAGES) {
+            PicaTev &t = tev[n++];
+            t = k_def;
+            t.src_rgb = GPU_TEVSOURCES(GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+            t.op_rgb = GPU_TEVOPERANDS(GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR);
+            t.func_rgb = GPU_REPLACE;
+            t.color = pica_const_color(to_u8(gDP.fogColor.r), to_u8(gDP.fogColor.g), to_u8(gDP.fogColor.b), to_u8(gDP.fogColor.a));
         }
         used_stages = n;
 
@@ -5062,9 +5167,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     ctr64_gfx_stats[ST_TRI]++;
     {   /* draws into FCRAM render targets (stats.log "fcram draws"): slower than VRAM */
         const Fbo &f = drawFbo();
-        const Tex *c = tex(f.color), *d = tex(f.depth);
-        if (c && !c->vram) ctr64_gfx_fcram[0]++;
-        if (f.rt.depth && d && !d->vram) ctr64_gfx_fcram[1]++;
+        if (f.rt.color && ((u32)f.rt.color - 0x1F000000u) >= 0x600000u) ctr64_gfx_fcram[0]++;
+        if (f.rt.depth && ((u32)f.rt.depth - 0x1F000000u) >= 0x600000u) ctr64_gfx_fcram[1]++;
     }
     /* Indexed triangle lists (renderAndDrawTriangles: each kept vertex once): the vertices the
      * triangles use are converted once each, into the pool in the order of first use, and drawn
@@ -5163,7 +5267,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 
     const ViewportZ vpz;
     const bool hwFog = !g_nohwfog && m_kind == Kind::Combiner && m_program && !m_program->usesShade() &&
-                       legacy_fog_mix() && !vpz.set;
+                       legacy_fog_mix() && !legacy_fog_inverted() && !vpz.set;
     const bool vshTex = (usesTex0 || usesTex1) && persp && !g_notcx && pica_tcx_bool_bit >= 0 &&
                         pica_tc0_reg >= 0 && pica_tc1_reg >= 0 &&
                         !(m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]);
@@ -5174,7 +5278,71 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     if (checkGuard)
         guard_planes(m_vp, guardPl);
     Ctr64ProfScope vtx_scope(33);
+    const bool needColor = (m_kind != Kind::Combiner) || !m_program || m_program->usesShade() || fogUsage != 0;
     const u32 loopCount = compact ? compactCount : p.verticesCount;
+    if (compact && !vpz.set && !fogUsage && !p.vertices2 && (vshTex || persp || (!usesTex0 && !usesTex1))) {
+        const SPVertex *__restrict verts = p.vertices;
+        const u16 *__restrict order = m_idxOrder.data();
+        const bool flatCol = p.flatColors;
+        const int texMode = !(usesTex0 || usesTex1) ? 0
+                            : vshTex ? (usesTex1 ? 2 : 1)
+                            : (usesTex1 ? 4 : 3);
+        for (u32 c = 0; c < loopCount; c++) {
+            const SPVertex &s = verts[order[c]];
+            GVtx &o = v[c];
+            float x = s.x, y = s.y, z = s.z;
+            const float w = s.w;
+            const u32 mod = s.modify;
+
+            if (__builtin_expect(mod == 0, 1)) {
+                x = fast_floor(x * vs0_4 + vt0_4 * w);
+                y = fast_floor(y * vs1_4 + vt1_4 * w);
+                o.x = x * invHalfDimQ + w * offW;
+                o.y = y * invHalfDimQ + w * offW;
+            } else {
+                if (mod & MODIFY_XY) {
+                    o.x = (x * w) * invHalfDim + w * offW;
+                    o.y = (y * w) * invHalfDim + w * offW;
+                } else {
+                    x = fast_floor(x * vs0_4 + vt0_4 * w);
+                    y = fast_floor(y * vs1_4 + vt1_4 * w);
+                    o.x = x * invHalfDimQ + w * offW;
+                    o.y = y * invHalfDimQ + w * offW;
+                }
+                if (mod & MODIFY_Z)
+                    z *= w;
+            }
+            float zp = -0.5f * (z + w);
+            if (clampZ) {
+                if (zp > 0.0f) zp = 0.0f;
+                if (zp < -w && (clampFar || zp >= -1.0005f * w)) zp = -w;
+            }
+            o.z = zp;
+            o.w = w;
+            if (!(w > 1e-4f))
+                wPos = false;
+            if (checkGuard) {
+                if (!guardAny && guard_out(guardPl, o)) guardAny = true;
+                if (!farAny && w > GB_WFAR) farAny = true;
+            }
+
+            if (needColor) {
+                const float *col = flatCol ? &s.flat_r : &s.r;
+                o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
+            }
+            if (texMode == 1) {
+                o.s0 = s.s; o.t0 = s.t;
+            } else if (texMode == 3) {
+                o.s0 = s.s * as0 + bs0; o.t0 = s.t * at0 + bt0;
+            } else if (texMode == 2) {
+                if (usesTex0) { o.s0 = s.s; o.t0 = s.t; }
+                o.s1 = s.s; o.t1 = s.t;
+            } else if (texMode == 4) {
+                if (usesTex0) { o.s0 = s.s * as0 + bs0; o.t0 = s.t * at0 + bt0; }
+                o.s1 = s.s * as1 + bs1; o.t1 = s.t * at1 + bt1;
+            }
+        }
+    } else {
     for (u32 c = 0; c < loopCount; c++) {
         u32 i;
         if (compact) {
@@ -5201,7 +5369,10 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (mod & MODIFY_Z)
             z *= w;
         float zp = vpz.set ? -(z * vpz.a + w * vpz.b) : -0.5f * (z + w);
-        if (clampZ) {
+        if (vpz.set && z >= -w && z <= w) {
+            if (zp > 0.0f) zp = 0.0f;
+            if (zp < -w) zp = -w;
+        } else if (clampZ) {
             if (zp > 0.0f) zp = 0.0f;
             if (zp < -w && (clampFar || zp >= -1.0005f * w)) zp = -w; /* at the plane (skies): kept, rounding or not */
         }
@@ -5210,12 +5381,14 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (!(w > 1e-4f)) /* 1/w in the shader: no infinities (float24) */
             wPos = false;
         if (checkGuard) {
-            guardAny |= guard_out(guardPl, o);
-            farAny |= (w > GB_WFAR);
+            if (!guardAny && guard_out(guardPl, o)) guardAny = true;
+            if (!farAny && w > GB_WFAR) farAny = true;
         }
 
-        const float *col = p.flatColors ? &s.flat_r : &s.r;
-        o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
+        if (needColor) {
+            const float *col = p.flatColors ? &s.flat_r : &s.r;
+            o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
+        }
         if (fogUsage && !hwFog) {
             float fp = (s.z < -s.w && !(mod & MODIFY_Z)) ? (-fogMul + fogOff) : (s.z / s.w * fogMul + fogOff);
             u8 f8 = to_u8(fp < 0.0f ? 0.0f : fp > 1.0f ? 1.0f : fp);
@@ -5238,6 +5411,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             }
         }
 
+    }
     }
 
     vtx_scope.end();
@@ -5308,6 +5482,22 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         pica_proj_bool_bit >= 0 && m_program->usesShade() &&
         !static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1])
         proj = true;
+    GPU_Primitive_t prim_type = mode == DM_TRIANGLE_STRIP ? GPU_TRIANGLE_STRIP : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES;
+    float poly_off = k_poly_offset;
+    if (m_enPolyOffset && m_enDepth) {
+        std::vector<u16> byteIndices;
+        const u16 *e = elementsCount && elements ? static_cast<const u16 *>(elements) : nullptr;
+        if (e && idxBytes) {
+            const u8 *b = static_cast<const u8 *>(elements);
+            byteIndices.assign(b, b + elementsCount);
+            e = byteIndices.data();
+        }
+        if (GVtx *off = applyPolyOffset(v, count, e, e ? elementsCount : 0, prim_type, poly_off)) {
+            v = off;
+            elements = nullptr; elementsCount = 0; idxPool = nullptr;
+            prim_type = GPU_TRIANGLES;
+        }
+    }
     if (!proj && (!(elementsCount && elements) || idxPool) && mode == DM_TRIANGLES && m_kind == Kind::Combiner &&
         m_program && !g_noshadelin && m_program->usesShade()) {
         CTR64_PROF(34);
@@ -5324,7 +5514,6 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
     CTR64_PROF(35);
 
-    GPU_Primitive_t prim_type = mode == DM_TRIANGLE_STRIP ? GPU_TRIANGLE_STRIP : mode == DM_TRIANGLE_FAN ? GPU_TRIANGLE_FAN : GPU_TRIANGLES;
     if (m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]) {
         std::vector<u16> byteIndices;
         const u16 *e = elementsCount && elements ? static_cast<const u16 *>(elements) : nullptr;
@@ -5336,21 +5525,6 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (GVtx *clamped = clamp_tile(v, count, e, e ? elementsCount : 0, prim_type,
                                       m_tileClamp, m_tileLo, m_tileHi, fogUsage == 1)) {
             v = clamped;
-            elements = nullptr; elementsCount = 0; idxPool = nullptr;
-            prim_type = GPU_TRIANGLES;
-        }
-    }
-    float poly_off = k_poly_offset;
-    if (m_enPolyOffset && m_enDepth) {
-        std::vector<u16> byteIndices;
-        const u16 *e = elementsCount && elements ? static_cast<const u16 *>(elements) : nullptr;
-        if (e && idxBytes) {
-            const u8 *b = static_cast<const u8 *>(elements);
-            byteIndices.assign(b, b + elementsCount);
-            e = byteIndices.data();
-        }
-        if (GVtx *off = applyPolyOffset(v, count, e, e ? elementsCount : 0, prim_type, poly_off)) {
-            v = off;
             elements = nullptr; elementsCount = 0; idxPool = nullptr;
             prim_type = GPU_TRIANGLES;
         }
@@ -5492,6 +5666,16 @@ void subdivide_for_shade_idx(u32 ia, u32 ib, u32 ic, int depth, bool fog_alpha, 
     ov.push_back(screen_midpoint(b, c, fog_alpha));
     ov.push_back(screen_midpoint(c, a, fog_alpha));
     const u32 ibc = iab + 1, ica = iab + 2;
+    if (depth == 1) {
+        const u16 tris[12] = {
+            u16(ia), u16(iab), u16(ica),
+            u16(iab), u16(ib), u16(ibc),
+            u16(ica), u16(ibc), u16(ic),
+            u16(iab), u16(ibc), u16(ica)
+        };
+        oi.insert(oi.end(), tris, tris + 12);
+        return;
+    }
     subdivide_for_shade_idx(ia, iab, ica, depth - 1, fog_alpha, sv, ov, oi);
     subdivide_for_shade_idx(iab, ib, ibc, depth - 1, fog_alpha, sv, ov, oi);
     subdivide_for_shade_idx(ica, ibc, ic, depth - 1, fog_alpha, sv, ov, oi);
@@ -5955,6 +6139,14 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     if (!v)
         return;
 
+    const bool crtBlur = m_drawFbo == 0 && m_kind == Kind::Copy && g_settings.screen_filter == FILTER_CRT;
+    float crtDx = 0.0f;
+    if (crtBlur) {
+        const Tex *t0 = tex(m_unit[0]);
+        if (t0 && t0->tw)
+            crtDx = 0.5f * (float)std::max(1u, config.frameBufferEmulation.nativeResFactor) / sample_w(*t0);
+    }
+
     for (u32 i = 0; i < p.verticesCount; i++) {
         const RectVertex &s = p.vertices[i];
         GVtx &o = v[i];
@@ -5970,8 +6162,14 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
         o.w = w;
         memcpy(o.c, special ? (const u8[4]){255, 255, 255, 255} : rc, 4);
         /* + 0.0001 (or +0.25 texels for nearest rects): ShaderFragmentCorrectTexCoords */
-        o.s0 = s.s0 * ss0 + bs0; o.t0 = s.t0 * st0 + bt0;
-        o.s1 = s.s1 * ss1 + bs1; o.t1 = s.t1 * st1 + bt1;
+        if (crtBlur) {
+            const float sb = s.s0 * ss0 + bs0, tb = s.t0 * st0 + bt0;
+            o.s0 = sb - crtDx; o.t0 = tb;
+            o.s1 = sb + crtDx; o.t1 = tb;
+        } else {
+            o.s0 = s.s0 * ss0 + bs0; o.t0 = s.t0 * st0 + bt0;
+            o.s1 = s.s1 * ss1 + bs1; o.t1 = s.t1 * st1 + bt1;
+        }
     }
     clipRect(v, p.verticesCount);
 
@@ -6091,7 +6289,8 @@ void ContextImplPica::gtDraw(int kind)
  * Dev switch noxfercopy.txt: off. */
 bool ContextImplPica::copyByTransfer(const Context::DrawRectParameters &p)
 {
-    if (!m_xferCopy || p.verticesCount != 4 || m_enBlend || m_enDepth || turned())
+    if (!m_xferCopy || p.verticesCount != 4 || m_enBlend || m_enDepth || turned() ||
+        (m_drawFbo == 0 && g_settings.screen_filter == FILTER_CRT))
         return false;
     CRUMB("gfx: copyByTransfer");
     Tex *s = tex(m_unit[0]);
@@ -6356,7 +6555,7 @@ void ContextImplPica::present()
             fprintf(m_rtLog, " %u%s %ux%u/%ux%u %s n%u s%u", (unsigned)kv.first, t.depth ? "d" : "c", t.w, t.h, t.tw, t.th,
                     t.vram ? "V" : "F", (unsigned)t.ndraw, (unsigned)t.nshadow);
         if (t.rt && t.data && t.draw_frame + 8 >= pica_frame_number())
-            rt_pot += (u32)pot(t.tw) * pot(t.th) * (t.depth ? 4 : t.bpp);
+            rt_pot += (u32)pot(t.tw) * pot(t.th) * t.bpp;
         t.nshadow = 0;
         if (t.ndraw)
             t.ndraw_last = t.ndraw;
@@ -6807,7 +7006,7 @@ struct DepthJob {
     size_t bytes = 0;
     u64 fence = 0;
     bool valid = false;
-    u32 key = 0, w = 0, h = 0, sc = 0, cols = 0, s0 = 0, th = 0;
+    u32 key = 0, w = 0, h = 0, sc = 0, cols = 0, s0 = 0, th = 0, bpp = 4;
 };
 static DepthJob g_depth_job;
 
@@ -6835,7 +7034,15 @@ bool ContextImplPica::depthToRdram(u32 fbo, u32 w, u32 h, u32 sc, u32 key, u16 *
             for (u32 x = 0; x < w; x += 4) {
                 const u32 px = x * j.sc + 3, tile = tr * j.cols + px / 8;
                 const u32 q = ((row & 7) >> 2) * 2 + ((px & 7) >> 2);
-                const u32 z = n64_z(j.lin[j.sc == 1 ? tile * 64 + q * 16 + 12 : tile * 16]);
+                const u32 idx = j.sc == 1 ? tile * 64 + q * 16 + 12 : tile * 16;
+                u32 raw24;
+                if (j.bpp == 2) {
+                    const u16 raw16 = reinterpret_cast<const u16 *>(j.lin)[idx];
+                    raw24 = ((u32)raw16 << 8) | (raw16 >> 8);
+                } else {
+                    raw24 = j.lin[idx];
+                }
+                const u32 z = n64_z(raw24);
                 line[x / 2] = line[x / 2 + 1] = z << 16 | z;
             }
             for (u32 k = 0; k < 4 && y + k < h; k++)
@@ -6852,8 +7059,9 @@ bool ContextImplPica::depthToRdram(u32 fbo, u32 w, u32 h, u32 sc, u32 key, u16 *
     if (!c || !d || !c->data || !d->data || !d->depth || f.rt.depth != d->data || (sc != 1 && sc != 2) ||
         w * sc > f.rt.width || h * sc > f.rt.height || w > 640 || (w & 3))
         return wrote;
+    const u32 dbpp = d->bpp;
     const u32 tw = f.rt.width, th = f.rt.height, s0 = (th - h * sc) & ~7u;
-    const u32 tiles = (tw / 8) * ((th - s0) / 8), bytes = tiles * (sc == 1 ? 256 : 64);
+    const u32 tiles = (tw / 8) * ((th - s0) / 8), bytes = tiles * (sc == 1 ? 64u * dbpp : 16u * dbpp);
     if (j.bytes < bytes) {
         if (j.lin) {
             pica_wait_fence(j.fence); /* the GPU must not write into freed memory */
@@ -6865,14 +7073,16 @@ bool ContextImplPica::depthToRdram(u32 fbo, u32 w, u32 h, u32 sc, u32 key, u16 *
             return wrote;
         pica_cache_flush(j.lin, bytes);
     }
-    const u8 *src = static_cast<const u8 *>(d->data) + (size_t)s0 * tw * 4;
+    const u8 *src = static_cast<const u8 *>(d->data) + (size_t)s0 * tw * dbpp;
     if (sc == 1)
         pica_copy_rect(j.lin, src, bytes, bytes / 16, 0, 0);
-    else /* the last 4x4 of each tile: its first texel is the tile's (4, 4) */
+    else if (dbpp == 4) /* the last 4x4 of each tile: its first texel is the tile's (4, 4) */
         pica_copy_rect(j.lin, src + 192, bytes, 4, 12, 0);
+    else /* 16-bit depth: 2 bytes/texel -> 128 bytes/tile, last 4x4 starts at +96 (2 units of 16 bytes, gap 6) */
+        pica_copy_rect(j.lin, src + 96, bytes, 2, 6, 0);
     j.fence = pica_fence();
     j.key = key; j.w = w; j.h = h; j.sc = sc;
-    j.cols = tw / 8; j.s0 = s0; j.th = th;
+    j.cols = tw / 8; j.s0 = s0; j.th = th; j.bpp = dbpp;
     j.valid = true;
     return wrote;
 }

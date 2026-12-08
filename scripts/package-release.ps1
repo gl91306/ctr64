@@ -1,9 +1,11 @@
 # Puts the release zip together after scripts\build-3ds.ps1:
 #   dist/3ds/ctr64-release.zip = ctr64.cia, ctr64.3dsx, README.md, LICENSE,
 #   3ds/ctr64/jit/shipped/*.blk (ctr64/jit-shipped) and an empty 3ds/ctr64/roms/
+#   -Dist <folder>: take the files from (and write the zip to) another folder, e.g. dist\3ds-0.9.5
+param([string]$Dist = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root 'dist\3ds'
+$dist = if ($Dist) { (Resolve-Path $Dist).Path } else { Join-Path $root 'dist\3ds' }
 foreach ($f in 'ctr64.cia', 'ctr64.3dsx') {
     if (-not (Test-Path (Join-Path $dist $f))) { throw "$f missing in dist\3ds: run scripts\build-3ds.ps1 (with makerom) first" }
 }

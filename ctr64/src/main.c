@@ -1508,6 +1508,7 @@ static void o3big_leave(bool to_list)
 u32 g_sim_app_mem;
 bool g_sim_o3ds;
 volatile unsigned ctr64_dump_count;
+static u32 g_cpu_bench_us, g_cpu_limit;
 
 uint32_t ctr64_app_mem_size(void)
 {
@@ -1560,6 +1561,15 @@ int main(void)
         }
     }
     osSetSpeedupEnable(!ctr64_sim_o3ds());
+    {
+        const u64 bt0 = svcGetSystemTick();
+        volatile u32 bsum = 0;
+        for (u32 bi = 0; bi < 500000u; bi++)
+            bsum += bi;
+        (void)bsum;
+        g_cpu_bench_us = (u32)((svcGetSystemTick() - bt0) * 1000000ULL / SYSCLOCK_ARM11);
+        APT_GetAppCpuTimeLimit(&g_cpu_limit);
+    }
 #ifdef CTR64_O3DS_BIG
     if (!envIsHomebrew())
         o3big_start(new3ds);
@@ -1663,6 +1673,10 @@ int main(void)
                 snprintf(line, sizeof(line), "resource limit: threads %lld of %lld, memory %lld of %lld KB",
                          (long long)cur[0], (long long)lim[0], (long long)(cur[1] / 1024), (long long)(lim[1] / 1024));
                 ctr64_log_line(line);
+                snprintf(line, sizeof(line), "startup diag: new3ds %d, cpu_bench %lu us, cpu_limit %lu%%",
+                         (int)new3ds, (unsigned long)g_cpu_bench_us, (unsigned long)g_cpu_limit);
+                ctr64_log_line(line);
+                core_host_flush_log();
             }
             ctr64_time_mark("game starts");
             run_game();

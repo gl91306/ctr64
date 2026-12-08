@@ -1245,6 +1245,11 @@ void core_host_unload(void)
 {
     if (!H.loaded)
         return;
+    {   /* the core thread ends first (libretro.c): it may still run a few VIs, which need the video
+         * and audio threads and the save RAM shadow */
+        extern void ctr64_emu_stop(void);
+        ctr64_emu_stop();
+    }
     srm_flush(true);
     core_host_rb_save();
     free(H.srm_shadow);

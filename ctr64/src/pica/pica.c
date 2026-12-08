@@ -1235,8 +1235,11 @@ void pica_fill_selftest(void)
 {
     const u32 bytes = 4096;
     u32 *buf = linearMemAlign(bytes, 128);
-    if (!g_fill_scratch)
-        g_fill_scratch = vramAlloc(FILL_SCRATCH_BYTES);
+    if (!g_fill_scratch) {
+        g_fill_scratch = vramAllocAt(FILL_SCRATCH_BYTES, VRAM_ALLOC_B);
+        if (!g_fill_scratch)
+            g_fill_scratch = vramAlloc(FILL_SCRATCH_BYTES);
+    }
     if (!buf) {
         snprintf(pica_fill_report, sizeof(pica_fill_report), "fill self-test: no memory");
         return;
@@ -1289,7 +1292,7 @@ void pica_clear(const PicaTarget *t, u32 rgba, bool clear_depth, u32 depth24)
     if (clear_depth && t->depth) {
         u32 dbpp = depth_bytes_per_pixel(t->depth_fmt);
         u32 *d0 = (u32 *)t->depth, *d1 = (u32 *)((u8 *)t->depth + pixels * dbpp);
-        u32 dval = t->depth_fmt == GPU_RB_DEPTH24_STENCIL8 ? (depth24 & 0xFFFFFF) : depth24;
+        u32 dval = t->depth_fmt == GPU_RB_DEPTH16 ? ((depth24 >> 8) & 0xFFFFu) : (depth24 & 0xFFFFFFu);
         if (both_vram || g_fcram_fill) {
             queue_reserve(1);
             QUEUE_SUBMIT(GX_DOMAIN_PSC, GX_MemoryFill(c0, rgba, c1, fill_control(cbpp), d0, dval, d1, fill_control(dbpp)));
@@ -1362,7 +1365,8 @@ void pica_clear_depth(const PicaTarget *t, u32 depth24)
 
     (void)d1;
     submit_commands();
-    fill_any(d0, pixels * dbpp, depth24 & 0xFFFFFF, dbpp);
+    u32 dval = t->depth_fmt == GPU_RB_DEPTH16 ? ((depth24 >> 8) & 0xFFFFu) : (depth24 & 0xFFFFFFu);
+    fill_any(d0, pixels * dbpp, dval, dbpp);
 }
 
 /* ---- matrices ---------------------------------------------------------------------------- */

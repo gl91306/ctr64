@@ -278,6 +278,7 @@ static bool start_worker(void)
                      "cores %lld", core, (unsigned long)rc, (unsigned long)limit, (unsigned long)rl, (long long)cores);
             ctr64_log_line(line);
         }
+        core_host_flush_log();
     }
     return g_running;
 }
@@ -533,6 +534,7 @@ static bool g_slow_game;     /* <= ctr64_gfx_defer_fps game frames/s over the la
  * while the worker idled 12.6 ms; 23% of frames shown 10-20 or 45-55 ms apart instead of 33).
  * Dev switch deferfps.txt (a number) overrides, e.g. 24 = the rule of HW test 2. */
 unsigned ctr64_gfx_defer_fps = 30;
+#define CTR64_DEFER_LISTS 4 /* most display lists per game frame for the wait to the VI end */
 
 static unsigned vi_count_cycles(void)
 {
@@ -718,11 +720,17 @@ static void w_update_screen(void)
         ctr64_vi_frames++;
     }
     {
-        static unsigned win_vi, win_frames;
+        /* only a game that sends a few display lists per frame waits for the VI's end: each list's
+         * "done" then comes at a VI end at the earliest. Mario Party 2's 4-player practice (split
+         * screen) sends ~34 lists a frame, done one per VI: 5 frames a second instead of 15 (HW). */
+        static unsigned win_vi, win_frames, win_calls;
         if (ctr64_vi_count - win_vi >= 30) {
-            g_slow_game = (ctr64_vi_frames - win_frames) * 60 <= (ctr64_vi_count - win_vi) * ctr64_gfx_defer_fps;
+            const unsigned frames = ctr64_vi_frames - win_frames;
+            g_slow_game = frames * 60 <= (ctr64_vi_count - win_vi) * ctr64_gfx_defer_fps &&
+                          g_dl_calls - win_calls <= CTR64_DEFER_LISTS * (frames ? frames : 1);
             win_vi = ctr64_vi_count;
             win_frames = ctr64_vi_frames;
+            win_calls = g_dl_calls;
         }
     }
     if (g_lost) {
@@ -737,7 +745,7 @@ static void w_update_screen(void)
             ctr64_log_line("video thread: lost full sync, the game waited for it; raised it, display lists inline from now");
         }
     }
-    if (threaded())
+    if (threaded() && !ctr64_gfx_inline_game)
         enqueue(C_SCREEN);
     else
         run_inline(C_SCREEN, NULL);
@@ -745,7 +753,7 @@ static void w_update_screen(void)
 
 static void w_vi_status(void)
 {
-    if (threaded())
+    if (threaded() && !ctr64_gfx_inline_game)
         enqueue(C_VISTATUS);
     else
         run_inline(C_VISTATUS, NULL);
@@ -753,7 +761,7 @@ static void w_vi_status(void)
 
 static void w_vi_width(void)
 {
-    if (threaded())
+    if (threaded() && !ctr64_gfx_inline_game)
         enqueue(C_VIWIDTH);
     else
         run_inline(C_VIWIDTH, NULL);
@@ -761,7 +769,7 @@ static void w_vi_width(void)
 
 static void w_show_cfb(void)
 {
-    if (threaded())
+    if (threaded() && !ctr64_gfx_inline_game)
         enqueue(C_SHOWCFB);
     else
         run_inline(C_SHOWCFB, NULL);

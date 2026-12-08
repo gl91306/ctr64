@@ -408,7 +408,7 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
         }
         break;
     case V_FILTER: {
-        static const char *const fl[] = {"Smooth", "Sharp"};
+        static const char *const fl[] = {"Smooth", "Sharp", "CRT Blur"};
         *label = "Scaling filter";
         snprintf(v, vn, "%s", fl[g_settings.screen_filter]);
         break;

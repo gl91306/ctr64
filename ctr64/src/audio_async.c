@@ -153,7 +153,7 @@ bool ctr64_audio_ready(unsigned elapsed)
 {
     const unsigned vi = g_dev.vi.delay ? g_dev.vi.delay : 780000;
     extern bool ctr64_determ(void); /* gfx_async.c */
-    return (g_got == g_put && !ctr64_determ()) || elapsed >= vi / 16;
+    return (g_got == g_put && !ctr64_determ()) || elapsed >= vi / 8;
 }
 
 void ctr64_audio_finish(void)
