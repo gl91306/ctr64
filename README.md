@@ -9,8 +9,9 @@ Basically this project is mupen64plus-next + gliden64 ported to the 3ds with a c
 <p align="center"><img src="docs/screenshots/hero.png" alt="Super Mario 64 on the top screen, the pause menu on the bottom screen" width="400"></p>
 
 - **New 3DS / New 2DS XL**: what ive tested on. The CPU emulation, video and audio run on the separate
-  cores. Several games run at or close to full speed (Super Mario 64, Ocarina of Time, Paper
-  Mario, Super Smash Bros., Mario Kart 64 and others), with optional 2× anti-aliasing. Games
+  cores. Of 304 games tested with 0.9.5, 283 run at full speed in both a menu and a gameplay
+  scene, and none crashed; anti-aliasing (2×) is optional. Every game's status and speed are in the
+  [compatibility list](ctr64/COMPATIBILITY.md). Games
   over about 48 MB (Conker's Bad Fur Day, Resident Evil 2, some ROM hacks) are read from the SD card
   while they run, as on the Old 3DS below.
 - **Old 3DS / 2DS**: works, but slower. ctr64 runs in the Old 3DS's 80 MB extended memory mode,
@@ -42,13 +43,9 @@ Mario (Europe)** and big ROM hacks such as **Smash Remix**: no pauses while the 
 from the SD card. The only issue is that the 3DS restarts its system when ctr64 opens and closes (10-20 s), and
 on some New 3DS it stays on a black screen. If that happens to you go back to `ctr64.cia`.
 
-**Old 3DS: `ctr64.cia`, or `ctr64_o3ds_big.cia` for bigger games.** The second one asks the Old 3DS
-for its 96 MB mode instead of 80 MB, so more games fit in memory and fewer are read from the SD card
-while they run. To get that mode it restarts the 3DS into itself when it opens, and while it runs
-there is no HOME Menu to go back to; Exit restarts the 3DS back to the HOME Menu.
-It installs as a separate app (**ctr64 96MB**), so you can keep both. It is new and not widely
-tested on Old 3DS yet. If an Old 3DS
-shows a black screen at start, try `ctr64_o3ds_test.cia`.
+**Old 3DS: `ctr64.cia`.** If it shows a black screen at start, try `ctr64_o3ds_test.cia`.
+If you installed `ctr64 96MB` (`ctr64_o3ds_big.cia`) from an earlier release, you can delete it:
+the Old 3DS never grants it the 96 MB mode, so it runs with less memory than `ctr64.cia`.
 
 On an Old 3DS, opening and closing the CIA takes about 10-20 seconds: it asks for an extended memory
 mode (80 MB), and the 3DS has to restart its system to switch to it, once when ctr64 opens and again
@@ -115,8 +112,8 @@ pauses and opens the menu:
 - **Video**: frameskip (Auto by default: it skips drawing only while the game runs behind),
   fps limit, anti-aliasing (New 3DS), game screen (Top or Bottom), screen shape (4:3, stretch,
   widescreen), **800px top screen** (on by default: the top screen's high-resolution mode, a
-  sharper picture; not on the Old 2DS), **scaling filter** (Smooth or Sharp), **scanlines** (Off,
-  Light or Strong; Horizontal, Vertical or Grid), **side borders** (see below),
+  sharper picture; not on the Old 2DS), **scaling filter** (Smooth, Sharp, or CRT Blur: a soft
+  horizontal blur that goes well with Light scanlines), **scanlines** (Off, Light or Strong; Horizontal, Vertical or Grid), **side borders** (see below),
   **dark mode**, **menu display in game** (Menu, Blank, or Off: the backlight goes off; any
   tap still opens the menu), frame buffer emulation and copy mode, and options for threads and
   compiling
@@ -138,7 +135,8 @@ pauses and opens the menu:
 game's box art, blurred and darkened), **Console** (grey plastic with a D-pad and buttons) or
 **Off**. Your own border picture wins over both (see the next section).
 
-**Voice games**: Hey You, Pikachu! and Densha de GO! 64 use the N64's Voice Recognition Unit,
+**Voice games**: Hey You, Pikachu!, Densha de GO! 64 (also its English patch) and the Hero of
+Law hack use the N64's Voice Recognition Unit,
 and ctr64 uses the 3DS microphone for it. Hold the N64 **Z** button (L by default) while you
 speak, and let go when you are done; the game then gets the word you said. The words are
 recognized on the 3DS itself, with a small speech model built into ctr64 (no internet needed),
@@ -249,7 +247,9 @@ tools/ui/             generators for the menu icons and the controller picture (
   Leave frame buffer emulation on unless a game needs it off: games that reuse their own picture
   (Dr. Mario 64's background, for example) show garbage without it.
 - **A crash**: `sdmc:/3ds/ctr64/crash.txt` and `core.log` help to report it.
-- Additionally, if you have a crash or visual bug you want to report, set the profiler to "Detailed" and set the resulting game profile from /profile/game-name-timestamp along with your crash core and settings files, it would be really helpful :)
+- **Reporting a crash or a visual bug**: set Video > Profiler to Detailed, play until it happens,
+  and attach the new file from `sdmc:/3ds/ctr64/profile/` (named after the game, date and time)
+  together with `crash.txt`, `core.log` and `settings.txt`. That helps a lot :)
 
 Debug info in the Video menu shows the internal counters.
 
