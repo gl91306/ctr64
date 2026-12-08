@@ -29,9 +29,139 @@ typedef struct {
     char title[80];
     char tags[32];
     char id[5]; /* cartridge ID (box art) */
+    unsigned long long size; /* file size, ~0 = unknown (not cached) */
 } Rom;
 static Rom *g_roms;
 static int g_count;
+
+/* The game list cache: <data dir>/cache/gamelist.txt holds each ROM's title, tags and cartridge ID by
+ * file name and size. Opening a ROM to read its 64-byte header took ~62 ms on the SD card (the file
+ * system looks the name up through the folder's entries), 19 s for a 312-game folder at every start
+ * (HW 2026-12-07). The folder is listed in one pass with the sizes (FSDIR_Read) and only a new or
+ * changed ROM is opened. The first line holds the version: a new version reads every header again
+ * (its game catalog may name them differently). */
+#define LIST_CACHE_HEAD "ctr64 game list 1 " CTR64_VERSION
+static Rom *g_cache;
+static int g_cache_n;
+
+static void cache_path(const char *dir, char *out, size_t n, bool make_dir)
+{
+    /* <dir>/../cache/gamelist.txt (dir = <data dir>/roms) */
+    snprintf(out, n, "%s", dir);
+    char *slash = strrchr(out, '/');
+    if (slash)
+        *slash = 0;
+    const size_t l = strlen(out);
+    snprintf(out + l, n - l, "/cache");
+    if (make_dir)
+        mkdir(out, 0777);
+    snprintf(out + l, n - l, "/cache/gamelist.txt");
+}
+
+static int cmp_file(const void *a, const void *b)
+{
+    return strcmp(((const Rom *)a)->file, ((const Rom *)b)->file);
+}
+
+/* splits off one tab-separated field (in place); NULL when the line has no more */
+static char *field(char **p)
+{
+    if (!*p)
+        return NULL;
+    char *s = *p, *t = strchr(s, '\t');
+    if (t) {
+        *t = 0;
+        *p = t + 1;
+    } else {
+        *p = NULL;
+    }
+    return s;
+}
+
+static void cache_load(const char *dir)
+{
+    g_cache_n = 0;
+    g_cache = (Rom *)malloc(MAX_ROMS * sizeof(Rom));
+    char path[300], line[400];
+    cache_path(dir, path, sizeof(path), false);
+    FILE *f = g_cache ? fopen(path, "r") : NULL;
+    if (!f)
+        return;
+    if (fgets(line, sizeof(line), f) && !strncmp(line, LIST_CACHE_HEAD "\n", sizeof(LIST_CACHE_HEAD))) {
+        while (g_cache_n < MAX_ROMS && fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *p = line;
+            char *size = field(&p), *id = field(&p), *file = field(&p), *title = field(&p), *tags = field(&p);
+            if (!tags)
+                continue; /* a cut-off line */
+            Rom *c = &g_cache[g_cache_n++];
+            c->size = strtoull(size, NULL, 10);
+            snprintf(c->id, sizeof(c->id), "%s", id);
+            snprintf(c->file, sizeof(c->file), "%s", file);
+            snprintf(c->title, sizeof(c->title), "%s", title);
+            snprintf(c->tags, sizeof(c->tags), "%s", tags);
+        }
+        qsort(g_cache, (size_t)g_cache_n, sizeof(Rom), cmp_file);
+    }
+    fclose(f);
+}
+
+static void cache_save(const char *dir)
+{
+    char path[300];
+    cache_path(dir, path, sizeof(path), true);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", LIST_CACHE_HEAD);
+    for (int i = 0; i < g_count; i++)
+        if (g_roms[i].size != ~0ULL)
+            fprintf(f, "%llu\t%s\t%s\t%s\t%s\n", g_roms[i].size, g_roms[i].id, g_roms[i].file,
+                    g_roms[i].title, g_roms[i].tags);
+    fclose(f);
+}
+
+static bool is_rom(const char *name);
+
+static void add_rom(const char *name, unsigned long long size)
+{
+    Rom *r = &g_roms[g_count++];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->file, sizeof(r->file), "%.127s", name);
+    r->size = size;
+}
+
+/* the folder's ROMs and sizes in one pass; false if the 3DS file system could not list it */
+static bool list_fs(const char *dir)
+{
+    const char *p = !strncmp(dir, "sdmc:", 5) ? dir + 5 : dir;
+    FS_Archive arch;
+    Handle h;
+    if (R_FAILED(FSUSER_OpenArchive(&arch, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""))))
+        return false;
+    if (R_FAILED(FSUSER_OpenDirectory(&h, arch, fsMakePath(PATH_ASCII, p)))) {
+        FSUSER_CloseArchive(arch);
+        return false;
+    }
+    static FS_DirectoryEntry ents[16];
+    u32 n = 0;
+    while (g_count < MAX_ROMS && R_SUCCEEDED(FSDIR_Read(h, &n, 16, ents)) && n) {
+        for (u32 i = 0; i < n && g_count < MAX_ROMS; i++) {
+            if (ents[i].attributes & FS_ATTRIBUTE_DIRECTORY)
+                continue;
+            char name[0x106 * 3 + 1];
+            const ssize_t l = utf16_to_utf8((uint8_t *)name, ents[i].name, sizeof(name) - 1);
+            if (l <= 0)
+                continue;
+            name[l] = 0;
+            if (is_rom(name))
+                add_rom(name, ents[i].fileSize);
+        }
+    }
+    FSDIR_Close(h);
+    FSUSER_CloseArchive(arch);
+    return true;
+}
 static char g_loaded_title[80];
 
 static bool is_rom(const char *name)
@@ -183,21 +313,45 @@ RomBrowserResult rom_browser_pick(const char *dir, char *out, size_t outsz)
 static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
 {
     int sel = 0, scroll = 0;
-    DIR *d = opendir(dir);
     g_count = 0;
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) && g_count < MAX_ROMS)
-            if (is_rom(e->d_name)) {
-                Rom *r = &g_roms[g_count++];
-                char path[400];
-                snprintf(r->file, sizeof(r->file), "%.127s", e->d_name);
-                snprintf(path, sizeof(path), "%s/%s", dir, r->file);
-                rom_title_read_id(path, r->title, sizeof(r->title), r->tags, sizeof(r->tags), r->id);
-            }
-        closedir(d);
+    if (!list_fs(dir)) {
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) && g_count < MAX_ROMS)
+                if (is_rom(e->d_name))
+                    add_rom(e->d_name, ~0ULL);
+            closedir(d);
+        }
     }
-    ctr64_time_mark("game list: ROM headers read");
+    ctr64_time_mark("game list: folder read");
+    cache_load(dir);
+    int opened = 0;
+    for (int i = 0; i < g_count; i++) {
+        Rom *r = &g_roms[i];
+        const Rom *c = g_cache_n && r->size != ~0ULL ?
+            (const Rom *)bsearch(r, g_cache, (size_t)g_cache_n, sizeof(Rom), cmp_file) : NULL;
+        if (c && c->size == r->size) {
+            memcpy(r->title, c->title, sizeof(r->title));
+            memcpy(r->tags, c->tags, sizeof(r->tags));
+            memcpy(r->id, c->id, sizeof(r->id));
+            continue;
+        }
+        char path[400];
+        snprintf(path, sizeof(path), "%s/%s", dir, r->file);
+        rom_title_read_id(path, r->title, sizeof(r->title), r->tags, sizeof(r->tags), r->id);
+        opened++;
+    }
+    /* saved when a ROM was read, or one was removed */
+    if (opened || g_cache_n != g_count)
+        cache_save(dir);
+    free(g_cache);
+    g_cache = NULL;
+    {
+        char m[64];
+        snprintf(m, sizeof(m), "game list: ROM headers read (%d of %d)", opened, g_count);
+        ctr64_time_mark(m);
+    }
     qsort(g_roms, g_count, sizeof(g_roms[0]), cmp_roms);
     /* the top screen: box art of the selected game */
     boxart_begin();
