@@ -18,7 +18,7 @@ void boxart_begin(void);
  * (shown under its own title: matched by file name only) */
 void boxart_add(const char *path, const char *title, const char *id, bool hack);
 /* after the last boxart_add: starts the loader and download threads */
-void boxart_start(void);
+void boxart_start(int initial_index);
 /* direction: -1/+1 for a single step (including wrap), 0 for a letter/touch jump. */
 void boxart_select(int index, int direction);
 /* the theme changed: draw again */

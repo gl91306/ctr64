@@ -112,8 +112,8 @@ set(CTR64_VERSION "0.9.5")
 target_compile_definitions(ctr64 PRIVATE CTR64_VERSION="${CTR64_VERSION}")
 
 ctr_generate_smdh(ctr64.smdh
-  NAME "ctr64"
-  DESCRIPTION "N64 emulator ${CTR64_VERSION}"
+  NAME "ctr64 ${CTR64_VERSION}"
+  DESCRIPTION "ctr64"
   AUTHOR "ctr64"
   ICON "${CMAKE_CURRENT_SOURCE_DIR}/cia/icon.png")  # 48x48, from tools/icon/make_final.py
 
@@ -121,5 +121,5 @@ ctr_create_3dsx(ctr64 SMDH ctr64.smdh)
 
 # the VRU phoneme model (tools/vru) is .incbin-ed by src/vru_model.S
 set_source_files_properties(src/vru_model.S PROPERTIES
-  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  COMPILE_OPTIONS "-Wa,-I,${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/vru_model.bin")

@@ -29,7 +29,9 @@ static bool g_stats_dirty = true;
 static bool g_running_drawn;
 static int g_slot;
 static char g_status[80];
-static bool g_no_game; /* menu_settings: opened from the game list, no game loaded */
+static bool g_save_pending;
+static bool g_no_game; /* settings opened without loading the core */
+static const char *g_profile_title; /* selected ROM when editing its profile before launch */
 
 int ctr64_game_fb_copy(void);         /* GLideN64: the running game's own copy mode */
 int ctr64_fb_emulation_applied(void); /* GLideN64: frame buffer emulation the game started with */
@@ -181,7 +183,7 @@ static void draw_running(void)
 void menu_init(const char *settings_path)
 {
     snprintf(g_settings_path, sizeof(g_settings_path), "%s", settings_path);
-    settings_load(settings_path);
+    g_save_pending = false;
     settings_game_controls_load(core_host_rom_id()); /* the game's own controls, if saved */
     control_map_load(core_host_rom_id());
     settings_publish();
@@ -225,7 +227,7 @@ typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
 enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
 enum { A_VOLUME, A_SOUND, A_VRU, A_COUNT };
 enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
-       V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
+       V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_GAME_DEFAULTS, V_COUNT };
 #define PAD_N ((int)(sizeof(k_n64pad_hot) / sizeof(k_n64pad_hot[0])))
 #define PAD_STICK -1
 #define PAD_DPAD -2
@@ -297,7 +299,10 @@ static int pad_input(int h)
     return PAD_DPAD;
 }
 
-static int list_count(Page p) { return p == PAGE_AUDIO ? A_COUNT : V_COUNT; }
+static int list_count(Page p)
+{
+    return p == PAGE_AUDIO ? A_COUNT : V_COUNT - (g_no_game && !g_profile_title ? 1 : 0);
+}
 
 static void layout(void)
 {
@@ -320,8 +325,10 @@ static void layout(void)
             y += 34 + gap;
             const int big = 70;
             static const int ids[3] = {M_AUDIO, M_VIDEO, M_CONTROLS};
-            for (int c = 0; c < 3; c++)
-                g_w[ids[c]] = (Rect){(s16)(x + c * (w3 + gap)), (s16)y, (s16)w3, (s16)big};
+            const int n = g_profile_title ? 2 : 3;
+            const int w = (UI_W - 16 - (n - 1) * gap) / n;
+            for (int c = 0; c < n; c++)
+                g_w[ids[c]] = (Rect){(s16)(x + c * (w + gap)), (s16)y, (s16)w, (s16)big};
         }
     } else if (g_page == PAGE_CONTROLS) {
         for (int h = 0; h < PAD_N; h++) {
@@ -446,11 +453,13 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
         break;
     }
     case V_CAROUSEL:
-        *label = "Box art carousel";
+        *label = "Box art carousel (global)";
+        *dim = g_profile_title != NULL;
         snprintf(v, vn, "%s", g_settings.vertical_carousel ? "Vertical" : "Horizontal");
         break;
     case V_DARK:
-        *label = "Dark mode";
+        *label = "Dark mode (global)";
+        *dim = g_profile_title != NULL;
         snprintf(v, vn, "%s", onoff(g_settings.dark_mode));
         break;
     case V_BOTTOM: {
@@ -476,9 +485,9 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
             snprintf(v, vn, "Off (64 MB)");
             *dim = true;
         } else if (g_settings.fb_copy == FB_COPY_GAME && g_no_game)
-            snprintf(v, vn, "Game");
+            snprintf(v, vn, "Auto");
         else if (g_settings.fb_copy == FB_COPY_GAME)
-            snprintf(v, vn, "Game (%s)", modes[ctr64_game_fb_copy() & 3]);
+            snprintf(v, vn, "Auto (%s)", modes[ctr64_game_fb_copy() & 3]);
         else
             snprintf(v, vn, "%s", modes[g_settings.fb_copy]);
         break;
@@ -507,6 +516,10 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
                  !g_no_game && g_settings.profiler != ctr64_profiler ? " *" : "");
         break;
     }
+    case V_GAME_DEFAULTS:
+        *label = "Use global defaults";
+        snprintf(v, vn, "Reset");
+        break;
     default:
         *label = "Debug info";
         snprintf(v, vn, "%s", onoff(g_settings.debug_info));
@@ -909,14 +922,18 @@ static void draw_page(void)
         ui_background(UI_HEADER_H, UI_H - UI_HEADER_H - UI_FOOTER_H);
         for (int i = 0; i < M_COUNT; i++)
             draw_main_tile(i, i == g_sel);
-        if (g_no_game)
+        if (g_profile_title)
+            ui_header("Game settings", g_profile_title);
+        else if (g_no_game)
             ui_header("Settings", "ctr64 " CTR64_VERSION);
         else
             ui_header(game_title(), "Paused");
     } else {
         const bool own = g_page == PAGE_CONTROLS && !g_no_game && settings_game_controls_active();
+        const bool per_game = (!g_no_game || g_profile_title) && (g_page == PAGE_VIDEO || g_page == PAGE_AUDIO);
         ui_header_tag(titles[g_page], g_page == PAGE_CONTROLS && !g_no_game && control_map_active()
-                      ? "(file overrides)" : own ? "(this game)" : NULL, g_no_game ? "Settings" : game_title());
+                      ? "(file overrides)" : own || per_game ? "(this game)" : "(global)",
+                      g_profile_title ? g_profile_title : g_no_game ? "Settings" : game_title());
         if (g_page == PAGE_CONTROLS)
             draw_pad();
         else
@@ -958,6 +975,29 @@ static void cycle_map(int input, int dir)
     g_settings.map[input] = k_map_keys[idx];
 }
 
+static bool ask(const char *title, const char *line1, const char *line2, const char *action);
+
+static void apply_game_defaults(void)
+{
+    extern void ctr64_gfx_drain(void);
+    extern void ctr64_refresh_video(int);
+    extern void ctr64_redraw_borders(void);
+    ctr64_gfx_drain();
+    settings_publish();
+    menu_apply_settings();
+    if (!video_is_wide() && g_settings.bottom_game != (ctr64_bottom_game_applied() != 0)) {
+        menu_backlight(true);
+        video_set_game_screen(g_settings.bottom_game);
+        ui_set_screen(g_settings.bottom_game ? GFX_TOP : GFX_BOTTOM);
+        console_window();
+    }
+    pica_flush();
+    pica_wait_idle();
+    ctr64_refresh_video(g_settings.aspect);
+    border_refresh();
+    ctr64_redraw_borders();
+}
+
 /* left/right on an item; true when something changed */
 static bool g_repaint; /* a change that needs the whole page drawn again (theme) */
 static bool change(int i, int dir)
@@ -979,7 +1019,7 @@ static bool change(int i, int dir)
         } else {
             s->vru_mode = (s->vru_mode + (dir ? dir : 1) + VRU_COUNT) % VRU_COUNT;
         }
-        menu_apply_settings();
+        if (!g_profile_title) menu_apply_settings();
         return true;
     case PAGE_VIDEO:
         if (i == V_FRAMESKIP)
@@ -990,7 +1030,7 @@ static bool change(int i, int dir)
             if (!ctr64_aa_available())
                 return false;
             s->anti_aliasing = !s->anti_aliasing;
-            settings_publish();
+            if (!g_profile_title) settings_publish();
         } else if (i == V_WIDE) {
             if (!video_wide_supported() || s->bottom_game)
                 return false;
@@ -1005,8 +1045,7 @@ static bool change(int i, int dir)
             s->scanline_dir = (s->scanline_dir + (dir ? dir : 1) + SCANDIR_COUNT) % SCANDIR_COUNT;
         } else if (i == V_GAME_SCREEN) {
             s->bottom_game = !s->bottom_game;
-            if (s->bottom_game) s->aspect = ASPECT_43;
-            settings_publish();
+            if (!g_profile_title) settings_publish();
             if (!g_no_game && !video_is_wide()) {
                 extern void ctr64_gfx_drain(void);
                 ctr64_gfx_drain();
@@ -1021,7 +1060,7 @@ static bool change(int i, int dir)
         } else if (i == V_ASPECT) {
             if (s->bottom_game) return false;
             s->aspect = (s->aspect + (dir ? dir : 1) + ASPECT_COUNT) % ASPECT_COUNT;
-            settings_publish();
+            if (!g_profile_title) settings_publish();
             if (!g_no_game) {
                 extern void ctr64_gfx_drain(void);
                 extern void ctr64_refresh_video(int);
@@ -1040,9 +1079,11 @@ static bool change(int i, int dir)
                 ctr64_redraw_borders();
             }
         } else if (i == V_CAROUSEL) {
+            if (g_profile_title) return false;
             s->vertical_carousel = !s->vertical_carousel;
             if (g_no_game) boxart_redraw();
         } else if (i == V_DARK) {
+            if (g_profile_title) return false;
             s->dark_mode = !s->dark_mode;
             ui_set_dark(s->dark_mode);
             g_repaint = true; /* every colour changes */
@@ -1052,7 +1093,7 @@ static bool change(int i, int dir)
             if (ctr64_legacy_layout())
                 return false;
             s->fb_emulation = !s->fb_emulation;
-            settings_publish();
+            if (!g_profile_title) settings_publish();
         } else if (i == V_FB_COPY) {
             if (ctr64_legacy_layout())
                 return false;
@@ -1061,7 +1102,7 @@ static bool change(int i, int dir)
                 s->fb_copy = FB_COPY_GAME;
             if (s->fb_copy < FB_COPY_GAME)
                 s->fb_copy = FB_COPY_ASYNC;
-            settings_publish();
+            if (!g_profile_title) settings_publish();
         } else if (i == V_THREADED)
             s->threaded_video = !s->threaded_video;
         else if (i == V_THREADED_AUDIO)
@@ -1074,7 +1115,20 @@ static bool change(int i, int dir)
             s->profiler = (s->profiler + 3 + dir) % 3;
         else if (i == V_DEBUG)
             s->debug_info = !s->debug_info;
-        else
+        else if (i == V_GAME_DEFAULTS && (!g_no_game || g_profile_title)) {
+            if (ask("Use global defaults?", "Clear this game's audio and video settings.", "Controls and saves stay unchanged.",
+                    "Reset")) {
+                if (settings_game_reset()) {
+                    if (!g_no_game) apply_game_defaults();
+                    snprintf(g_status, sizeof(g_status), "Global defaults restored");
+                } else {
+                    snprintf(g_status, sizeof(g_status), "Could not clear game settings");
+                }
+                g_repaint = true;
+                return true;
+            }
+            return false;
+        } else
             return false;
         return true;
     case PAGE_CONTROLS: {
@@ -1258,6 +1312,17 @@ void menu_settings(const char *settings_path)
     g_no_game = false;
 }
 
+void menu_game_settings(const char *settings_path, const char *rom_path, const char *title)
+{
+    settings_load_game(settings_path, rom_path);
+    g_profile_title = title;
+    g_save_pending = false;
+    menu_settings(settings_path);
+    g_profile_title = NULL;
+    g_save_pending = false;
+    settings_load(settings_path); /* game-list settings are global again */
+}
+
 static volatile bool g_menu_open;
 bool menu_is_open(void) { return g_menu_open; }
 
@@ -1397,7 +1462,9 @@ MenuResult menu_run(void)
                 } else {
                     /* the value side: left half of it lowers, right half raises; else next value */
                     const int dir = touch.x >= r.x + r.w - 40 ? 1 : touch.x >= r.x + r.w / 2 ? -1 : (was_sel ? 1 : 0);
-                    if (dir && change(w, dir)) {
+                    if (g_page == PAGE_VIDEO && w == V_GAME_DEFAULTS) {
+                        if (was_sel) down |= KEY_A;
+                    } else if (dir && change(w, dir)) {
                         after_change();
                     }
                 }
@@ -1427,7 +1494,7 @@ MenuResult menu_run(void)
             if (g_page == PAGE_AUDIO || g_page == PAGE_VIDEO) {
                 if (dy)
                     select_widget((g_sel + dy + g_nw) % g_nw);
-                else if (change(g_sel, dx))
+                else if (!(g_page == PAGE_VIDEO && g_sel == V_GAME_DEFAULTS) && change(g_sel, dx))
                     after_change();
             } else if (g_page == PAGE_MAIN && g_sel == M_SLOT && dx) {
                 change(M_SLOT, dx);
@@ -1579,8 +1646,16 @@ MenuResult menu_run(void)
     }
 done:
     remote_pause_end();
-    if (memcmp(&before, &g_settings, sizeof(before)) != 0)
-        settings_save(g_settings_path);
+    if (g_save_pending || memcmp(&before, &g_settings, sizeof(before)) != 0) {
+        g_save_pending = !settings_save(g_settings_path);
+        if (g_save_pending && alive) {
+            while (ask("Settings not saved", "Check the SD card, then retry.", NULL, "Retry"))
+                if (!(g_save_pending = !settings_save(g_settings_path)))
+                    break;
+            if (g_save_pending && result == MENU_RESTART)
+                result = MENU_CONTINUE;
+        }
+    }
     g_status[0] = 0;
     g_running_drawn = false;
     g_stats_dirty = true;

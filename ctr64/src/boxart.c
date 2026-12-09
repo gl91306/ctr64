@@ -912,8 +912,9 @@ static void list_files(void)
     closedir(d);
 }
 
-void boxart_start(void)
+void boxart_start(int initial_index)
 {
+    B.sel = initial_index >= 0 && initial_index < B.n ? initial_index : 0;
     B.active = true;
     mkdir(ART_DIR, 0777);
     list_files();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* User settings, edited in the bottom-screen menu (menu.c) and kept in
@@ -79,9 +80,18 @@ void settings_keys_name(uint32_t keys, char *out, int size);
 void settings_publish(void);
 bool ctr64_legacy_layout(void);
 void settings_load(const char *path);
+/* Apply a sparse ROM-path profile after the global defaults, before loading the core. */
+void settings_load_game(const char *path, const char *rom_path);
+/* Remove the active profile and restore global audio/video options in memory. */
+bool settings_game_reset(void);
 bool settings_save(const char *path);
 
 #define SETTINGS_PATH "sdmc:/3ds/ctr64/settings.txt"
+#define LAST_GAME_PATH "sdmc:/3ds/ctr64/last-game.txt"
+
+/* Last successfully opened ROM, independent of settings and save data. */
+bool settings_last_game_load(const char *path, char *rom, size_t size);
+bool settings_last_game_save(const char *path, const char *rom);
 
 /* Per-game controls: sdmc:/3ds/ctr64/controls/<ROM id>.txt holds a game's own mapping (map_*,
  * stick_range, swap_dpad, swap_cstick). Loaded over the shared one when the game starts (after settings_load);

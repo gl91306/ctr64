@@ -86,6 +86,8 @@ both ways (the name must match the ROM's file name).
 ![The game list: box art of the selected game on the top screen, the list on the bottom screen](docs/screenshots/gamelist.png)
 
 The **game list** shows the game titles. Tap a game to select it and tap it again (or press **A**) to start it.
+When the list opens again, it selects the last successfully opened ROM if it is still in the list.
+This only restores the selection; it does not launch the ROM or load a save state.
 Up/down moves one game, **D-pad left/right** jumps to the first game of the previous/next letter
 (handy with a lot of games; the Circle Pad just moves one game whichever way you push it); **X** opens the settings, **Y** switches dark mode on or off; **START** quits.
 
@@ -130,6 +132,19 @@ pauses and opens the menu:
   For individual direction mappings and hand-edited per-game overrides, see
   [advanced controls files](ctr64/CONTROLS.md) and the [example](ctr64/controls.example.txt).
 - **Reset**, **Game list**, **Exit**
+
+**Per-game settings**: Highlight a ROM and press **R** (or tap **R Game**) to view and edit
+its Audio and Video settings without starting it. Use **B** to go back; changes are saved on
+exit. Audio and Video changes made from the pause menu also apply to that ROM.
+Open settings with **X** from the game list to edit the global defaults. Only changed values are
+saved as overrides; unset values follow the defaults. **Video > Use global defaults** clears the
+current game's Audio and Video overrides without affecting controls or game saves. Dark mode and
+box art carousel remain global. Profiles live in `sdmc:/3ds/ctr64/game-settings/` and follow the
+ROM's path; renaming or moving a ROM starts a new profile.
+
+For example, set **Video > FB copy to RDRAM** to **Off** for a game that does not need it, and
+choose **Sync** or **Async** only for the games that do. **Auto** uses the built-in game setting.
+**Frame buffer emulation** is separate and still takes effect when starting the game.
 
 **Side borders** fill the bars left and right of a 4:3 picture: **Box art** (the default: the
 game's box art, blurred and darkened), **Console** (grey plastic with a D-pad and buttons) or

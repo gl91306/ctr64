@@ -267,8 +267,8 @@ static void draw_list(int sel, int scroll)
     }
 }
 
-/* footer buttons (x ranges, for touch): Start, Settings, Light/Dark; Quit at the right */
-static int g_foot_x[4];
+/* Footer tap ranges share the same geometry as the visible button labels. */
+static int g_foot_x[5], g_quit_x;
 
 static void draw_frame(void)
 {
@@ -277,10 +277,13 @@ static void draw_frame(void)
     ui_header("ctr64 " CTR64_VERSION, right);
     ui_footer_begin();
     g_foot_x[0] = 0;
-    g_foot_x[1] = ui_footer_button(8, UI_GLYPH_A, "Start", false);
-    g_foot_x[2] = ui_footer_button(g_foot_x[1], UI_GLYPH_X, "Settings", false);
-    g_foot_x[3] = ui_footer_button(g_foot_x[2], UI_GLYPH_Y, ui_is_dark() ? "Light" : "Dark", false);
-    ui_footer_button(UI_W - 8, NULL, "START  Quit", true);
+    g_foot_x[1] = ui_footer_button(8, UI_GLYPH_A, "Play", false) - 4;
+    g_foot_x[2] = ui_footer_button(g_foot_x[1], UI_GLYPH_X, "Global", false) - 4;
+    g_foot_x[3] = ui_footer_button(g_foot_x[2], UI_GLYPH_Y, ui_is_dark() ? "Light" : "Dark", false) - 4;
+    g_foot_x[4] = g_foot_x[3];
+    if (g_count)
+        g_foot_x[4] = ui_footer_button(g_foot_x[3], UI_GLYPH_R, "Game", false) - 4;
+    g_quit_x = ui_footer_button(UI_W - 8, NULL, "START Quit", true) + 8;
 }
 
 static RomBrowserResult pick(const char *dir, char *out, size_t outsz);
@@ -353,6 +356,21 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
         ctr64_time_mark(m);
     }
     qsort(g_roms, g_count, sizeof(g_roms[0]), cmp_roms);
+    /* Match the full ROM path, not its title or previous row number. */
+    char last[512];
+    size_t dirlen = strlen(dir);
+    if (g_count && dirlen < sizeof(last) - 1 &&
+        settings_last_game_load(LAST_GAME_PATH, last, sizeof(last)) &&
+        !strncmp(last, dir, dirlen) && last[dirlen] == '/') {
+        for (int i = 0; i < g_count; ++i)
+            if (!strcmp(last + dirlen + 1, g_roms[i].file)) {
+                sel = i;
+                break;
+            }
+    }
+    /* Display the restored card immediately, including near the bottom of the list. */
+    if (sel * ROW_H + CARD_H > LIST_H)
+        scroll = sel * ROW_H + CARD_H - LIST_H;
     /* the top screen: box art of the selected game */
     boxart_begin();
     for (int i = 0; i < g_count; i++) {
@@ -361,7 +379,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
         boxart_add(path, g_roms[i].title, g_roms[i].id, strstr(g_roms[i].tags, "hack") != NULL);
     }
     ctr64_time_mark("game list: sorted");
-    boxart_start();
+    boxart_start(sel);
     ctr64_time_mark("game list: box art ready");
 
     consoleClear();
@@ -384,15 +402,28 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             boxart_end();
             return ROM_BROWSER_QUIT;
         }
-        bool tap_settings = false, tap_theme = false;
+        bool tap_settings = false, tap_theme = false, tap_game = false;
         if (touch.tap && ui_hit(touch.x, touch.y, 0, UI_H - UI_FOOTER_H, UI_W, UI_FOOTER_H)) {
+            if (touch.x >= g_quit_x) {
+                boxart_end();
+                return ROM_BROWSER_QUIT;
+            }
             tap_settings = touch.x >= g_foot_x[1] && touch.x < g_foot_x[2];
             tap_theme = touch.x >= g_foot_x[2] && touch.x < g_foot_x[3];
-            if (tap_settings || tap_theme)
+            tap_game = touch.x >= g_foot_x[3] && touch.x < g_foot_x[4];
+            if (tap_settings || tap_theme || tap_game)
                 touch.tap = false;
         }
-        if ((down & KEY_X) || tap_settings) { /* the settings, without starting a game */
-            menu_settings(SETTINGS_PATH);
+        const bool global = (down & KEY_X) || tap_settings;
+        const bool game = g_count && ((down & KEY_R) || tap_game);
+        if (global || game) {
+            if (global) {
+                menu_settings(SETTINGS_PATH);
+            } else {
+                char path[400];
+                snprintf(path, sizeof(path), "%s/%s", dir, g_roms[sel].file);
+                menu_game_settings(SETTINGS_PATH, path, g_roms[sel].title);
+            }
             ui_set_dark(g_settings.dark_mode);
             ui_background(0, UI_H);
             draw_frame();
@@ -400,6 +431,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             hidSetRepeatParameters(18, 5);
             touch = (UiTouch){0};
             redraw = true;
+            continue; /* do not also launch or move the selection from that keypress */
         }
         if ((down & KEY_Y) || tap_theme) { /* dark mode on / off (also in Settings: Video) */
             g_settings.dark_mode = !g_settings.dark_mode;
@@ -444,10 +476,6 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
                 snprintf(out, outsz, "%s/%s", dir, g_roms[sel].file);
                 boxart_end();
                 return ROM_BROWSER_PICKED;
-            }
-            if (ui_hit(touch.x, touch.y, UI_W / 2, UI_H - UI_FOOTER_H, UI_W / 2, UI_FOOTER_H)) {
-                boxart_end();
-                return ROM_BROWSER_QUIT;
             }
             if (ui_hit(touch.x, touch.y, 0, LIST_Y, UI_W, LIST_H)) {
                 const int i = (touch.y - LIST_Y + scroll) / ROW_H;

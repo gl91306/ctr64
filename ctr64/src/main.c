@@ -1634,15 +1634,16 @@ int main(void)
         rom_browser_loading(rom);
         core_host_init(DATA_DIR);
         ctr64_time_mark("core ready");
-        /* the memory reserve (ctr64_mem_prepare) is decided by the anti-aliasing setting before the
-         * ROM is loaded; menu_init loads the settings again later */
-        settings_load(DATA_DIR "/settings.txt");
+        /* FB emulation and the memory reserve for AA must see the ROM profile before core load. */
+        settings_load_game(SETTINGS_PATH, rom);
         settings_publish();
         menu_screen_suspend(true);
         video_set_wide(g_settings.wide_mode && !g_settings.bottom_game && video_wide_supported());
         video_set_game_screen(g_settings.bottom_game);
         ui_set_screen(g_settings.bottom_game ? GFX_TOP : GFX_BOTTOM);
         if (core_host_load(rom)) {
+            if (!remote_active())
+                settings_last_game_save(LAST_GAME_PATH, rom);
             s32 prio = 0x30;
             svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
             /* menu: Profiler - the statistics go into the session's profile instead of stats.log */
@@ -1652,7 +1653,7 @@ int main(void)
             else
                 g_stats = prof_stats_begin(DATA_DIR "/stats.log"); /* written by a background thread */
             ctr64_time_mark("stats log open");
-            menu_init(DATA_DIR "/settings.txt");
+            menu_init(SETTINGS_PATH);
             border_prepare(rom); /* the sides of a 4:3 picture */
             ctr64_time_mark("menu ready");
             static aptHookCookie apt_cookie;

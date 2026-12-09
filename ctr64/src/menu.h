@@ -24,6 +24,8 @@ void menu_draw_running(void);
 MenuResult menu_run(void);
 /* from the game list: the settings pages without a game (saved to settings_path) */
 void menu_settings(const char *settings_path);
+/* Edit one ROM's audio/video profile from the list, without starting its core. */
+void menu_game_settings(const char *settings_path, const char *rom_path, const char *title);
 /* while the game runs: a touch that opens the menu (down: this frame's keys) */
 bool menu_running_touched(unsigned long down);
 /* first console row (inside the debug window) for the developer counters (settings: debug info) */
