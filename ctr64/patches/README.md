@@ -131,6 +131,7 @@ the `generic_jump_to` type fix and the inlined pixel converter in `RDRAMtoColorB
 | `new_dynarec/new_dynarec.c` | 0.9.5: `LDC1` always takes the uncached path (`fpr_cache_invalidate_alias` + `emit_fpr_writeword`) in `c1ls_assemble`: caching its value in the VFP register cache corrupted 3D matrices in the Acclaim / Iguana games (South Park, Turok 2 and 3, Shadow Man). |
 | `GLideN64/src/RSP.cpp` | 0.9.5: NBA in the Zone 2000 and StarCraft 64 run their display lists on the CPU thread (black screen, flashing with the second-core worker). |
 | `custom/GLideN64/mupenplus/Config_mupenplus.cpp` | 0.9.5: StarCraft 64 copies frames to RDRAM double-buffered (stale pictures read back); legacy blending is always on (Densha de GO! 64 fog, Bomberman 64 transparency). |
+| `GLideN64/src/Textures.cpp` | 0.9.6: a wrapped t mask taller than the tile (past maxTexels only because of the mask) takes the mask height, TMEM addresses wrapping as on the N64 (Blast Corps world-map vehicle). Texture cache hit/miss/size counters for stats.log. |
 | `GLideN64/src/gDP.h`, `asm_defines/asm_defines.c` | declarations of the no-op `LoadTLUT` / `LoadBlock` checks (`gDP.cpp`), and the recompiler's hot-state fields `address`, `wdword`, `wword`, `ram_offset` for the ARM assembly. |
 
 Regenerate the patch after editing the core: `git diff HEAD > ../../ctr64/patches/mupen64plus-libretro-nx.patch`.

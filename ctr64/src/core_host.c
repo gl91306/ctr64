@@ -62,8 +62,11 @@ static const struct { const char *key, *value; } k_overrides[] = {
     {"mupen64plus-txEnhancementMode", "None"},
     {"mupen64plus-aspect", "4:3"},
     {"mupen64plus-43screensize", "320x240"},
-    /* texture cache entries: textures live in the 12 MB GPU-visible linear heap */
-    {"mupen64plus-MaxTxCacheSize", "600"},
+    /* texture cache entries: textures live in the 12 MB GPU-visible linear heap; when it is full
+     * the least recently used ones go anyway (Textures.cpp evictForMemory). 600 was too few: Blast
+     * Corps' world map draws 608 textures a frame, so the LRU dropped each one just before its next
+     * use and every texture was converted again every frame (14 fps, 28 with room for them all) */
+    {"mupen64plus-MaxTxCacheSize", "1500"},
 };
 
 static struct {

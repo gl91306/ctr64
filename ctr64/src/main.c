@@ -1055,6 +1055,12 @@ static void run_game(void)
                         (float)ctr64_sp_ticks[1] * 1000.0f / SYSCLOCK_ARM11 / 60,
                         (float)ctr64_sp_ticks[2] * 1000.0f / SYSCLOCK_ARM11 / 60,
                         audio_ndsp_queued_ms(), audio_ndsp_rate());
+                {   /* texture cache totals (Textures.cpp): misses growing as fast as hits = too small */
+                    extern void ctr64_tex_counts(unsigned *, unsigned *, unsigned *);
+                    unsigned h, m, n;
+                    ctr64_tex_counts(&h, &m, &n);
+                    fprintf(g_stats, "  texcache hits %u misses %u textures %u\n", h, m, n);
+                }
                 {
                     /* the game's frames per second: VIs with a new origin (as DaedalusX64 counts), an
                      * interlaced field's one-line step not counted (gfx_async.c) */
