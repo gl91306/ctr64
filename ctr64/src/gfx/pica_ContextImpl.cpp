@@ -197,6 +197,7 @@ static inline u8 depth_bpp(u16 tw, u16 th)
 /* dev switches notmemsame.txt (gDP loads do not compare TMEM) and norot16.txt (16-bit RDRAM readback
  * without the word copy), defined in gDP.cpp; set below with the other switches */
 extern bool ctr64_notmemsame, ctr64_norot16;
+extern bool ctr64_tri_vpclip; /* GraphicsDrawer.cpp: N64 vertex triangles are being drawn */
 
 namespace {
 
@@ -3328,6 +3329,26 @@ bool ContextImplPica::applyState(bool depth_allowed)
         y1 = std::min(y1, m_vp[1] + m_vp[3]);
         if (x1 <= x0 || y1 <= y0)
             return false;
+    }
+    {   /* N64 vertex triangles: the RSP clips them to the viewport (GraphicsDrawer.cpp ctr64_tri_vpclip) */
+        const FrameBuffer *fb = ctr64_tri_vpclip ? frameBufferList().getCurrent() : nullptr;
+        if (fb && u32(fb->m_FBO) == m_drawFbo && gSP.viewport.width > 0.0f && gSP.viewport.height > 0.0f) {
+            const f32 s = fb->m_scale;
+            /* the microcode clips at the viewport times the clip ratio; the scissor trims the rest */
+            const f32 cr = gSP.clipRatio > 1 ? (f32)gSP.clipRatio : 1.0f;
+            const f32 hx = fabsf(gSP.viewport.vscale[0]) * cr, hy = fabsf(gSP.viewport.vscale[1]) * cr;
+            const f32 ox = gSP.viewport.vtrans[0] + fb->m_originX, oy = gSP.viewport.vtrans[1] + fb->m_originY;
+            const s32 vx0 = (s32)floorf((ox - hx) * s + 0.5f);
+            const s32 vy0 = (s32)floorf((oy - hy) * s + 0.5f);
+            const s32 vx1 = (s32)floorf((ox + hx) * s + 0.5f);
+            const s32 vy1 = (s32)floorf((oy + hy) * s + 0.5f);
+            x0 = std::max(x0, vx0);
+            y0 = std::max(y0, vy0);
+            x1 = std::min(x1, vx1);
+            y1 = std::min(y1, vy1);
+            if (x1 <= x0 || y1 <= y0)
+                return false;
+        }
     }
     if (turned())
         pica_scissor(GPU_SCISSOR_NORMAL, (u16)y0, (u16)(WINDOW_W - x1), (u16)y1, (u16)(WINDOW_W - x0));

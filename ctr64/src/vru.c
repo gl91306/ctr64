@@ -95,8 +95,9 @@ void vru_detect(const unsigned char *h)
     const bool pikachu = h[0x3B] == 'N' && h[0x3C] == 'P' && h[0x3D] == 'G';
     const bool densha = memcmp(h + 0x3B, "ND6", 3) == 0 ||
                         memcmp(h + 0x3B, "CD6Z", 4) == 0; /* English localization patch */
+    /* Hero of Law: game code CZL, NZL from later releases (stops Ares asking for the 64DD disk) */
     const bool hero = memcmp(h + 0x20, "HLZELDA MASTER QUEST", 20) == 0 &&
-                      memcmp(h + 0x3B, "CZL", 3) == 0;
+                      (memcmp(h + 0x3B, "CZL", 3) == 0 || memcmp(h + 0x3B, "NZL", 3) == 0);
     if (!pikachu && !densha && !hero)
         return;
     ctr64_vru_port = 3;

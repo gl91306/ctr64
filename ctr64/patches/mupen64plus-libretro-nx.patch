@@ -1848,7 +1848,7 @@ index 2041bac..35d026f 100644
  
  		void drawTriangles(const DrawTriangleParameters & _params);
 diff --git a/GLideN64/src/GraphicsDrawer.cpp b/GLideN64/src/GraphicsDrawer.cpp
-index a2fb0af..eede7d0 100644
+index a2fb0af..8f69248 100644
 --- a/GLideN64/src/GraphicsDrawer.cpp
 +++ b/GLideN64/src/GraphicsDrawer.cpp
 @@ -1,3 +1,8 @@
@@ -2018,7 +2018,7 @@ index a2fb0af..eede7d0 100644
  	m_texrectDrawer.draw();
  
  	if ((m_modifyVertices & MODIFY_XY) != 0)
-@@ -846,33 +902,147 @@ bool GraphicsDrawer::_canDraw() const
+@@ -846,33 +902,159 @@ bool GraphicsDrawer::_canDraw() const
  	return config.frameBufferEmulation.enable == 0 || frameBufferList().getCurrent() != nullptr;
  }
  
@@ -2077,10 +2077,22 @@ index a2fb0af..eede7d0 100644
 +}
 +#endif
 +
++#ifdef __3DS__
++/* ctr64: set while N64 vertex triangles are drawn. The PICA clips X/Y to the whole target, so
++ * the backend adds the N64 viewport to the scissor, where the RSP (and GLideN64's CPU clipper on
++ * PC, at +-w) clips them: Wipeout 64 draws its track inside a viewport inset from a black border. */
++bool ctr64_tri_vpclip = false;
++struct Ctr64TriVpClip {
++	Ctr64TriVpClip() { ctr64_tri_vpclip = true; }
++	~Ctr64TriVpClip() { ctr64_tri_vpclip = false; }
++};
++#endif
++
  void GraphicsDrawer::drawTriangles()
  {
 +	CTR64_PROF(2);
 +#ifdef __3DS__
++	Ctr64TriVpClip vpclip;
 +	/* triangles set aside by stashTriangles: draw them together with the current ones */
 +	const SPVertex *triVertices = triangles.vertices.data();
 +	const u16 *triElements = triangles.elements.data();
@@ -2172,7 +2184,7 @@ index a2fb0af..eede7d0 100644
  		}
  		frameBufferList().setBufferChanged(maxY);
  		if (config.frameBufferEmulation.copyDepthToRDRAM == Config::cdSoftwareRender &&
-@@ -882,11 +1052,22 @@ void GraphicsDrawer::drawTriangles()
+@@ -882,11 +1064,22 @@ void GraphicsDrawer::drawTriangles()
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2195,7 +2207,17 @@ index a2fb0af..eede7d0 100644
  	dropRenderState();
  }
  
-@@ -977,6 +1158,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -948,6 +1141,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+ {
+ 	if (_numVtx == 0 || !_canDraw())
+ 		return;
++#ifdef __3DS__
++	Ctr64TriVpClip vpclip;
++#endif
+ 	_prepareDrawTriangle(DrawingState::Triangle);
+ 
+ 	Context::DrawTriangleParameters triParams;
+@@ -977,6 +1173,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2207,7 +2229,7 @@ index a2fb0af..eede7d0 100644
  		gfxContext.drawTriangles(triParams);
  	}
  	dropRenderState();
-@@ -1072,6 +1258,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1072,6 +1273,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  {
@@ -2218,7 +2240,7 @@ index a2fb0af..eede7d0 100644
  	m_texrectDrawer.draw();
  	m_statistics.lines++;
  
-@@ -1108,6 +1298,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1108,6 +1313,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  {
@@ -2226,7 +2248,7 @@ index a2fb0af..eede7d0 100644
  	m_texrectDrawer.draw();
  	m_statistics.fillRects++;
  
-@@ -1125,7 +1316,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
+@@ -1125,7 +1331,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  
  	gfxContext.enable(enable::CULL_FACE, false);
  
@@ -2235,7 +2257,7 @@ index a2fb0af..eede7d0 100644
  	const float W = 1.0f;
  	m_rect[0].x = static_cast<f32>(_ulx);
  	m_rect[0].y = static_cast<f32>(_uly);
-@@ -1319,9 +1510,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
+@@ -1319,9 +1525,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
  // Return true if actuial rendering is not necessary
  static bool(*texturedRectSpecial)(const GraphicsDrawer::TexturedRectParams & _params) = nullptr;
  
@@ -2265,7 +2287,7 @@ index a2fb0af..eede7d0 100644
  	m_drawingState = DrawingState::TexRect;
  	m_statistics.texRects++;
  
-@@ -1336,9 +1547,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1336,9 +1562,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			m_texrectDrawer.draw();
  		gSP.changed &= ~CHANGED_GEOMETRYMODE; // Don't update cull mode
  		gSP.changed &= ~CHANGED_VIEWPORT; // Don't update viewport
@@ -2308,7 +2330,7 @@ index a2fb0af..eede7d0 100644
  
  		if (_params.texrectCmd && texturedRectSpecial != nullptr && texturedRectSpecial(_params)) {
  			gSP.changed |= CHANGED_GEOMETRYMODE | CHANGED_VIEWPORT;
-@@ -1369,7 +1613,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1369,7 +1628,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  		&& (cache.current[0] != nullptr)
  		//		&& (cache.current[0] == nullptr || cache.current[0]->format == G_IM_FMT_RGBA || cache.current[0]->format == G_IM_FMT_CI)
  		&& !bUseFbTexture && !bUseHdTexture);
@@ -2317,7 +2339,7 @@ index a2fb0af..eede7d0 100644
  	const float W = 1.0f;
  	const f32 ulx = _params.ulx;
  	const f32 uly = _params.uly;
-@@ -1514,6 +1758,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1514,6 +1773,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  	m_rect[3].bc1 = 1.0f;
  
  
@@ -2333,7 +2355,7 @@ index a2fb0af..eede7d0 100644
  	if (bUseTexrectDrawer) {
  		if (m_bBGMode) {
  			m_texrectDrawer.addBackgroundRect();
-@@ -1523,7 +1776,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1523,7 +1791,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			return;
  	}
  
@@ -2346,7 +2368,7 @@ index a2fb0af..eede7d0 100644
  	Context::DrawRectParameters rectParams;
  	rectParams.mode = drawmode::TRIANGLE_STRIP;
  	rectParams.verticesCount = 4;
-@@ -1848,6 +2106,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
+@@ -1848,6 +2121,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
  		texturedRectSpecial = texturedRectPaletteMod;
  	else
  		texturedRectSpecial = nullptr;
