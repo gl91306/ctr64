@@ -90,7 +90,8 @@ size_t audio_ndsp_write(const int16_t *frames, size_t count)
 
 /* Called by the core's audio backend with samples at the game's own rate (see the __3DS__
  * branch in audio_backend_libretro.c). The DSP resamples in hardware. */
-/* development aid: sdmc:/3ds/ctr64/audiodump.txt records the first 10 s to audio.raw (s16 stereo) */
+/* development aid: sdmc:/3ds/ctr64/audiodump.txt records the first 120 s to audio.raw (s16 stereo)
+ * and the game's rate changes to audiorate.log */
 static void dump_audio(const int16_t *frames, size_t count)
 {
     static int state; /* 0 unchecked, 1 dumping, 2 off */
@@ -108,7 +109,7 @@ static void dump_audio(const int16_t *frames, size_t count)
         return;
     fwrite(frames, 4, count, f);
     written += count;
-    if (written >= 10 * 32000) {
+    if (written >= 120 * 32000) {
         fclose(f);
         f = NULL;
         state = 2;
@@ -123,6 +124,20 @@ void ctr64_audio_push(const int16_t *frames, size_t count, unsigned rate)
     if (!g_ok)
         return;
     if (rate && rate != g_rate) {
+        static FILE *rl;
+        static int rl_state; /* 0 unchecked, 1 logging, 2 off */
+        if (rl_state == 0) {
+            FILE *t = fopen("sdmc:/3ds/ctr64/audiodump.txt", "r");
+            rl_state = t ? 1 : 2;
+            if (t) {
+                fclose(t);
+                rl = fopen("sdmc:/3ds/ctr64/audiorate.log", "w");
+            }
+        }
+        if (rl) {
+            fprintf(rl, "frame %u: %u -> %u Hz\n", ctr64_audio_in_frames, g_rate, rate);
+            fflush(rl);
+        }
         g_rate = rate;
         ndspChnSetRate(CHANNEL, (float)rate);
     }
