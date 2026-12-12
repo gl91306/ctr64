@@ -864,6 +864,18 @@ bool core_host_load(const char *rom_path)
         extern unsigned int ctr64_game_starts; /* core_compat/gln64_ctr.c: per-game choices (pica_ContextImpl) */
         ctr64_game_starts++;
     }
+    {   /* translated code kept from the last session (new_dynarec.c ctr64_pcache_*); dev switch
+         * nojitcache.txt: off (no file read or written) */
+        extern char ctr64_pcache_path[300];
+        char sw[300];
+        snprintf(sw, sizeof(sw), "%s/nojitcache.txt", H.data_dir);
+        FILE *nf = fopen(sw, "r");
+        if (nf) {
+            fclose(nf);
+            ctr64_pcache_path[0] = 0;
+        } else
+            snprintf(ctr64_pcache_path, sizeof(ctr64_pcache_path), "%s/jit/%s.jit", H.data_dir, H.rom_id);
+    }
     if (!retro_load_game(&info)) {
         rom_stream_close();
         return false;
@@ -1262,6 +1274,13 @@ void core_host_unload(void)
         ctr_jit_thread_stop();
     }
     retro_unload_game();
+    {   /* the translated code was saved when the emulation ended (new_dynarec_cleanup) */
+        extern unsigned ctr64_pcache_stat[4], ctr64_pcache_ms;
+        if (H.log)
+            fprintf(H.log, "jit cache: restored %u blocks at start (result %u); saved %d blocks (%u KB) in %u ms\n",
+                    ctr64_pcache_stat[0], ctr64_pcache_stat[3], (int)ctr64_pcache_stat[1], ctr64_pcache_stat[2],
+                    ctr64_pcache_ms);
+    }
     vru_shutdown();
     ctr64_gfx_async_stop();
     ctr64_audio_async_stop();

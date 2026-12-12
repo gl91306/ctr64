@@ -345,6 +345,9 @@ int ctr_jit_thread_start(void (*work)(void))
     tried = 1;
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);
+    extern bool ctr64_sim_o3ds(void);
+    if (ctr64_sim_o3ds())
+        new3ds = false; /* the Old 3DS simulation: no background compile thread, as there */
     FILE *f = fopen("sdmc:/3ds/ctr64/jitthread.txt", "r");
     ctr64_jit_thread_want = f != NULL;
     if (f)
@@ -782,6 +785,22 @@ void ctr_jit_init(void *base, unsigned int size)
         if (js) {
             ctr64_jal_stop = 1;
             fclose(js);
+        }
+    }
+    {   /* dev switch nocacheloop.txt: cache-line loops run in full (new_dynarec.c ctr64_cl) */
+        extern int ctr64_cacheloop;
+        FILE *cl = fopen("sdmc:/3ds/ctr64/nocacheloop.txt", "r");
+        if (cl) {
+            ctr64_cacheloop = 0;
+            fclose(cl);
+        }
+    }
+    {   /* dev switch nomtc0inline.txt: MTC0 Status always through the C call (new_dynarec.c) */
+        extern int ctr64_mtc0_inline;
+        FILE *mi = fopen("sdmc:/3ds/ctr64/nomtc0inline.txt", "r");
+        if (mi) {
+            ctr64_mtc0_inline = 0;
+            fclose(mi);
         }
     }
     extern int ctr64_interp_tier; /* new_dynarec.c: interpret first (off); dev switch tier.txt: on */

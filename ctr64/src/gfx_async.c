@@ -220,6 +220,8 @@ static void probe_main(void *arg)
     svcExitThread();
 }
 
+int ctr64_gfx_worker_core = -1; /* the video worker's core, or -1 (audio_async.c follows it on Old 3DS) */
+
 static bool start_worker(void)
 {
     bool new3ds = false;
@@ -229,11 +231,13 @@ static bool start_worker(void)
     /* New 3DS: core 2, the app's own. Old 3DS: core 1, shared with the system, which the app
      * may use for up to its CPU time limit (raised here to 80%; the system keeps the rest). */
     int core = 2;
-    if (!new3ds) {
+    if (!new3ds && !ctr64_sim_o3ds()) {
         if (!ctr64_core1_ready())
             return false;
         core = 1;
     }
+    /* Old 3DS simulation (sim_profile.txt o3ds_*): core 2 stands in for the Old 3DS's core 1, so
+     * the work split matches (video, and audio: audio_async.c, on the second core) */
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     LightLock_Init(&g_lock);
@@ -241,7 +245,7 @@ static bool start_worker(void)
     g_put = g_got = g_dlists_put = g_dlists_got = g_dlists_taken = 0;
     g_thread = threadCreate(worker, NULL, 256 * 1024, prio - 1, core, false);
     g_running = g_thread != NULL;
-    if (!g_running && core == 2 && ctr64_core1_ready()) {
+    if (!g_running && core == 2 && ctr64_core1_ready() && !ctr64_sim_o3ds()) {
         /* New 3DS whose core 2 refuses threads (C860180C; seen after many app launches, until the
          * console is switched off): core 1, shared with the compile thread, instead of none */
         extern void ctr64_log_line(const char *line);
@@ -250,6 +254,7 @@ static bool start_worker(void)
         g_thread = threadCreate(worker, NULL, 256 * 1024, prio - 1, core, false);
         g_running = g_thread != NULL;
     }
+    ctr64_gfx_worker_core = g_running ? core : -1;
     {   /* core.log: whether the video thread runs (Smash Remix on a New 3DS once ran without it,
          * with nothing to say why) */
         extern void ctr64_log_line(const char *line);

@@ -68,10 +68,35 @@ static bool start(void)
     tried = true;
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);
-    if (!new3ds)
-        return false;
+    extern bool ctr64_sim_o3ds(void);
+    extern int ctr64_gfx_worker_core; /* gfx_async.c */
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    if (!new3ds || ctr64_sim_o3ds()) {
+        /* Old 3DS: audio HLE inline on the CPU thread. Beside the video worker on the second core it
+         * was slower (HW Old 3DS simulation 12-12: SM64 -9%, SSB -15%, OoT -3%, MK64 -7%): that core
+         * is already busy with the display lists. development: o3dsaudiothread.txt puts it there. */
+        FILE *on = fopen("sdmc:/3ds/ctr64/o3dsaudiothread.txt", "r");
+        if (!on)
+            return false;
+        fclose(on);
+        if (ctr64_gfx_worker_core < 0) {
+            tried = false; /* the video worker may start later (gfx_async.c retries) */
+            return false;
+        }
+        LightLock_Init(&g_lock);
+        CondVar_Init(&g_changed);
+        g_thread = threadCreate(worker, NULL, 64 * 1024, prio - 2, ctr64_gfx_worker_core, false);
+        g_running = g_thread != NULL;
+        {
+            extern void ctr64_log_line(const char *line);
+            char line[96];
+            snprintf(line, sizeof(line), "audio thread (Old 3DS): %s on core %d", g_running ? "started" : "COULD NOT START",
+                     ctr64_gfx_worker_core);
+            ctr64_log_line(line);
+        }
+        return g_running;
+    }
     LightLock_Init(&g_lock);
     CondVar_Init(&g_changed);
     /* Core 1 (shared with the system, up to the app's CPU time limit) keeps audio off both the
