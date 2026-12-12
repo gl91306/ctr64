@@ -37,7 +37,7 @@ the `generic_jump_to` type fix and the inlined pixel converter in `RDRAMtoColorB
 | `custom/GLideN64/mupenplus/Config_mupenplus.cpp`, `GLideN64/src/VI.cpp` | present only VIs with new content (color-image change, VI origin change or CPU frame buffer write) instead of every VI |
 | `GLideN64/src/Graphics/ColorBufferReader.cpp` | no pixel buffers per frame buffer: the PICA reader reads into one shared buffer (two per frame buffer fragmented the heap until the OoT pause menu crashed with `bad_alloc`) |
 | `GLideN64/src/CRC_OPT.cpp` | texture/palette cache keys from two independent XXH32 lanes (XXH3-64 is slow on 32-bit ARM; one 32-bit hash collided in SSB); palettes hashed in one call |
-| `GLideN64/src/convert.cpp` | word-at-a-time RDRAM→TMEM copies when aligned |
+| `GLideN64/src/convert.cpp` | word-at-a-time RDRAMâ†’TMEM copies when aligned |
 | `GLideN64/src/gDP.cpp` | `gDPLoadBlock` with DXT: line-interleave swap per qword instead of per word (bit-exact with the original, kept under `#else`) |
 | `GLideN64/src/BufferCopy/RDRAMtoColorBuffer.cpp` | two-pixels-per-word conversion of 16-bit frame buffers (inlined converter elsewhere) |
 | `GLideN64/src/Ctr64Prof.h` + `CTR64_PROF` scopes in `gSP/gDP/GraphicsDrawer/Textures/FrameBuffer/Combiner/BufferCopy/SoftwareRender` | inclusive-time profiling scopes written to `stats.log` |
@@ -48,7 +48,7 @@ the `generic_jump_to` type fix and the inlined pixel converter in `RDRAMtoColorB
 | `custom/GLideN64/mupenplus/CommonAPIImpl_mupenplus.cpp` | skips the OpenGL headers (no GL on 3DS) |
 | `r4300/r4300_core.h`, `r4300_core.c`, `cached_interp.c`, `mips_instructions.def` | the cached interpreter's 4 MB block table is allocated only by that mode (new_dynarec only needs `invalid_code`); `TLBWrite` checks for it (GoldenEye's TLB writes crashed without) |
 | `device/memory/memory.c` | no 4 MB 64DD IPL ROM area in the compact mem base (no 64DD support); with the above, 8 MB more heap (Paper Mario's 40 MB ROM did not fit) |
-| `GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp`, `WriteToRDRAM.h` | frame buffer → RDRAM copies (Paper Mario every frame, MK64's title) with an inlined RGBA16 converter (`writeToRdramInline`) when not dithering |
+| `GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp`, `WriteToRDRAM.h` | frame buffer â†’ RDRAM copies (Paper Mario every frame, MK64's title) with an inlined RGBA16 converter (`writeToRdramInline`) when not dithering |
 | `GLideN64/src/GraphicsDrawer.cpp` | in a frame the backend skips (frameskip), triangles are dropped before render state / texture updates, CPU clipping and vertex copies; the backend is told (`ctr64_gfx_draw_skipped`) so it marks the frame buffer as missing draws |
 | `GLideN64/src/BufferCopy/ColorBufferToRDRAM.cpp` | 16-bit copies without dithering read back already converted to RGBA5551 (`g_ctr64ReadRgba16`, PICA backend), Paper Mario included (its subscreen blue fix via `g_ctr64ReadPmBlue`) |
 | `custom/GLideN64/mupenplus/Config_mupenplus.cpp` | ctr64 video settings override the per-game ini: frame buffer copy mode (`ctr64_setting_fb_copy`, also changed live via `ctr64_apply_fb_copy`) and frame buffer emulation (`ctr64_setting_fb_emulation`); async copy mode is served by the PICA reader without waiting for the GPU |
@@ -132,6 +132,8 @@ the `generic_jump_to` type fix and the inlined pixel converter in `RDRAMtoColorB
 | `GLideN64/src/RSP.cpp` | 0.9.5: NBA in the Zone 2000 and StarCraft 64 run their display lists on the CPU thread (black screen, flashing with the second-core worker). |
 | `custom/GLideN64/mupenplus/Config_mupenplus.cpp` | 0.9.5: StarCraft 64 copies frames to RDRAM double-buffered (stale pictures read back); legacy blending is always on (Densha de GO! 64 fog, Bomberman 64 transparency). |
 | `GLideN64/src/Textures.cpp` | 0.9.6: a wrapped t mask taller than the tile (past maxTexels only because of the mask) takes the mask height, TMEM addresses wrapping as on the N64 (Blast Corps world-map vehicle). Texture cache hit/miss/size counters for stats.log. |
+| `new_dynarec/new_dynarec.c` | 0.9.6: the recompiler's dispatch cache keeps one entry per guest address and removes every match before freeing a block. This fixes Banjo-Tooie's hang when the game replaces an overlay and restores its syscall trampoline. |
+| `new_dynarec/arm/assem_arm.c` | 0.9.6: float conversions and FPU operations done by C helpers first store a FCR31 still held in a host register, so they use the rounding mode the game just set with CTC1 (Mario Party 3 Star Lift stars blowing up at the end of each spin: cosdf truncates its angle reduction). |
 | `GLideN64/src/gDP.h`, `asm_defines/asm_defines.c` | declarations of the no-op `LoadTLUT` / `LoadBlock` checks (`gDP.cpp`), and the recompiler's hot-state fields `address`, `wdword`, `wword`, `ram_offset` for the ARM assembly. |
 
 Regenerate the patch after editing the core: `git diff HEAD > ../../ctr64/patches/mupen64plus-libretro-nx.patch`.
