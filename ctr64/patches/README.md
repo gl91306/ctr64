@@ -1,3 +1,5 @@
+| `GLideN64/src/Textures.cpp`, `RSP.cpp/.h`, `gDP.cpp` | 0.9.6: `_updateBackground` keeps the background's RDRAM hash within one display list and colour image (`ctr64_bg_crc_epoch`), unless the picture lies in the current frame buffer (Hamster Monogatari 64 draws text a letter at a time from a 512x504 font picture: 9% to 100% on the name entry) |
+| `custom/mupen64plus-core/main/mupen64plus.ini.h` | 0.9.6: GT 64 / City-Tour GP drop `CountPerOp=1` (default 2): races at ~87% on a New 3DS with it, full speed without |
 # ctr64 patches to Mupen64Plus-Next
 
 `third_party/mupen64plus-libretro-nx` is a git clone of
