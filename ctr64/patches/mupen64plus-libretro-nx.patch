@@ -1848,7 +1848,7 @@ index 2041bac..35d026f 100644
  
  		void drawTriangles(const DrawTriangleParameters & _params);
 diff --git a/GLideN64/src/GraphicsDrawer.cpp b/GLideN64/src/GraphicsDrawer.cpp
-index a2fb0af..6a742bf 100644
+index a2fb0af..6ab6214 100644
 --- a/GLideN64/src/GraphicsDrawer.cpp
 +++ b/GLideN64/src/GraphicsDrawer.cpp
 @@ -1,3 +1,8 @@
@@ -1956,7 +1956,65 @@ index a2fb0af..6a742bf 100644
  		case 0xC912: //40 winks, clr_in * a_fog + clr_mem * 1
  			sfactor = blend::SRC_ALPHA;
  			dfactor = blend::ONE;
-@@ -394,6 +433,12 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -376,10 +415,57 @@ void GraphicsDrawer::_legacyBlending() const
+ 			break;
+ 
+ 		default:
++#ifdef __3DS__
++		{
++			/* Symbolic fallback for unhandled blend modes: decode the active cycle's
++			 * (P*A + M*B) muxes instead of blindly assuming SRC_ALPHA / 1-SRC_ALPHA. */
++			const bool cyc2 = gDP.otherMode.cycleType == G_CYC_2CYCLE;
++			const u32 p = cyc2 ? gDP.otherMode.c2_m1a : gDP.otherMode.c1_m1a;
++			const u32 a = cyc2 ? gDP.otherMode.c2_m1b : gDP.otherMode.c1_m1b;
++			const u32 m = cyc2 ? gDP.otherMode.c2_m2a : gDP.otherMode.c1_m2a;
++			const u32 b = cyc2 ? gDP.otherMode.c2_m2b : gDP.otherMode.c1_m2b;
++			if (p == 0 && m == 0) {
++				sfactor = blend::ONE;
++				dfactor = blend::ZERO;
++			} else if (p == 1 && m == 1) {
++				sfactor = blend::ZERO;
++				dfactor = blend::ONE;
++			} else if (p == 0 && m == 1) {
++				if (a == 1) {
++					sfactor = blend::CONSTANT_ALPHA;
++					gfxContext.setBlendColor(gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a);
++					dfactor = b == 0 ? blend::ONE_MINUS_CONSTANT_ALPHA : b == 1 ? blend::DST_ALPHA : b == 2 ? blend::ONE : blend::ZERO;
++				} else if (a == 3) {
++					sfactor = blend::ZERO;
++					dfactor = (b == 0 || b == 2) ? blend::ONE : b == 1 ? blend::DST_ALPHA : blend::ZERO;
++				} else {
++					sfactor = blend::SRC_ALPHA;
++					dfactor = b == 0 ? blend::ONE_MINUS_SRC_ALPHA : b == 1 ? blend::DST_ALPHA : b == 2 ? blend::ONE : blend::ZERO;
++				}
++			} else if (p == 1 && m == 0) {
++				if (a == 1) {
++					dfactor = blend::CONSTANT_ALPHA;
++					gfxContext.setBlendColor(gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a);
++					sfactor = b == 0 ? blend::ONE_MINUS_CONSTANT_ALPHA : b == 2 ? blend::ONE : blend::ZERO;
++				} else if (a == 3) {
++					dfactor = blend::ZERO;
++					sfactor = (b == 0 || b == 2) ? blend::ONE : blend::ZERO;
++				} else {
++					dfactor = blend::SRC_ALPHA;
++					sfactor = b == 0 ? blend::ONE_MINUS_SRC_ALPHA : b == 2 ? blend::ONE : blend::ZERO;
++				}
++			} else {
++				sfactor = blend::SRC_ALPHA;
++				dfactor = blend::ONE_MINUS_SRC_ALPHA;
++			}
++			break;
++		}
++#else
+ 			//LOG(LOG_VERBOSE, "Unhandled blend mode=%x", gDP.otherMode.l >> 16);
+ 			sfactor = blend::SRC_ALPHA;
+ 			dfactor = blend::ONE_MINUS_SRC_ALPHA;
+ 			break;
++#endif
+ 		}
+ 
+ 		gfxContext.enable(enable::BLEND, true);
+@@ -394,6 +480,12 @@ void GraphicsDrawer::_legacyBlending() const
  			if (gDP.otherMode.c2_m2a == 1)
  				useMemColor = true;
  		}
@@ -1969,7 +2027,7 @@ index a2fb0af..6a742bf 100644
  		if (useMemColor) {
  			gfxContext.enable(enable::BLEND, true);
  			gfxContext.setBlending(blend::ZERO, blend::ONE);
-@@ -587,6 +632,7 @@ void GraphicsDrawer::_dualSourceBlending() const
+@@ -587,6 +679,7 @@ void GraphicsDrawer::_dualSourceBlending() const
  void GraphicsDrawer::setBlendMode(bool _forceLegacyBlending) const
  {
  	bool blastCorpsHack = (config.generalEmulation.hacks & hack_blastCorps) != 0 &&
@@ -1977,7 +2035,7 @@ index a2fb0af..6a742bf 100644
  						  gSP.texture.on == 0 && gDP.otherMode.cycleType < G_CYC_COPY && currentCombiner()->usesTexture();
  
  	if (blastCorpsHack) {
-@@ -632,8 +678,10 @@ void GraphicsDrawer::_updateTextures() const
+@@ -632,8 +725,10 @@ void GraphicsDrawer::_updateTextures() const
  		for (u32 t = 0; t < 2; ++t) {
  			if (pCurrentCombiner->usesTile(t))
  				textureCache().update(t);
@@ -1988,7 +2046,7 @@ index a2fb0af..6a742bf 100644
  		}
  	}
  	gDP.changed &= ~(CHANGED_TILE | CHANGED_TMEM);
-@@ -642,6 +690,7 @@ void GraphicsDrawer::_updateTextures() const
+@@ -642,6 +737,7 @@ void GraphicsDrawer::_updateTextures() const
  
  void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  {
@@ -1996,7 +2054,7 @@ index a2fb0af..6a742bf 100644
  	CombinerInfo & cmbInfo = CombinerInfo::get();
  	cmbInfo.setPolygonMode(_drawingState);
  	cmbInfo.update();
-@@ -666,10 +715,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -666,10 +762,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		_updateTextures();
  	}
  
@@ -2015,7 +2073,7 @@ index a2fb0af..6a742bf 100644
  
  	cmbInfo.updateParameters();
  
-@@ -785,7 +842,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -785,7 +889,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		}
  
  		setDepthCopyParameters();
@@ -2024,7 +2082,7 @@ index a2fb0af..6a742bf 100644
  	} else if (m_depthCopyMode != BgDepthCopyMode::eCopyDone &&
  		isCurrentColorImageDepthImage() &&
  		config.generalEmulation.enableFragmentDepthWrite != 0 &&
-@@ -819,6 +876,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -819,6 +923,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  
  void GraphicsDrawer::_prepareDrawTriangle(DrawingState _drawingState)
  {
@@ -2032,7 +2090,7 @@ index a2fb0af..6a742bf 100644
  	m_texrectDrawer.draw();
  
  	if ((m_modifyVertices & MODIFY_XY) != 0)
-@@ -846,33 +904,168 @@ bool GraphicsDrawer::_canDraw() const
+@@ -846,33 +951,168 @@ bool GraphicsDrawer::_canDraw() const
  	return config.frameBufferEmulation.enable == 0 || frameBufferList().getCurrent() != nullptr;
  }
  
@@ -2207,7 +2265,7 @@ index a2fb0af..6a742bf 100644
  		}
  		frameBufferList().setBufferChanged(maxY);
  		if (config.frameBufferEmulation.copyDepthToRDRAM == Config::cdSoftwareRender &&
-@@ -882,11 +1075,22 @@ void GraphicsDrawer::drawTriangles()
+@@ -882,11 +1122,22 @@ void GraphicsDrawer::drawTriangles()
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2230,7 +2288,7 @@ index a2fb0af..6a742bf 100644
  	dropRenderState();
  }
  
-@@ -948,6 +1152,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -948,6 +1199,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  {
  	if (_numVtx == 0 || !_canDraw())
  		return;
@@ -2240,7 +2298,7 @@ index a2fb0af..6a742bf 100644
  	_prepareDrawTriangle(DrawingState::Triangle);
  
  	Context::DrawTriangleParameters triParams;
-@@ -977,6 +1184,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -977,6 +1231,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2252,7 +2310,7 @@ index a2fb0af..6a742bf 100644
  		gfxContext.drawTriangles(triParams);
  	}
  	dropRenderState();
-@@ -1072,6 +1284,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1072,6 +1331,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  {
@@ -2263,7 +2321,7 @@ index a2fb0af..6a742bf 100644
  	m_texrectDrawer.draw();
  	m_statistics.lines++;
  
-@@ -1108,6 +1324,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1108,6 +1371,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  {
@@ -2271,7 +2329,7 @@ index a2fb0af..6a742bf 100644
  	m_texrectDrawer.draw();
  	m_statistics.fillRects++;
  
-@@ -1125,7 +1342,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
+@@ -1125,7 +1389,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  
  	gfxContext.enable(enable::CULL_FACE, false);
  
@@ -2280,7 +2338,7 @@ index a2fb0af..6a742bf 100644
  	const float W = 1.0f;
  	m_rect[0].x = static_cast<f32>(_ulx);
  	m_rect[0].y = static_cast<f32>(_uly);
-@@ -1319,9 +1536,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
+@@ -1319,9 +1583,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
  // Return true if actuial rendering is not necessary
  static bool(*texturedRectSpecial)(const GraphicsDrawer::TexturedRectParams & _params) = nullptr;
  
@@ -2310,7 +2368,7 @@ index a2fb0af..6a742bf 100644
  	m_drawingState = DrawingState::TexRect;
  	m_statistics.texRects++;
  
-@@ -1336,9 +1573,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1336,9 +1620,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			m_texrectDrawer.draw();
  		gSP.changed &= ~CHANGED_GEOMETRYMODE; // Don't update cull mode
  		gSP.changed &= ~CHANGED_VIEWPORT; // Don't update viewport
@@ -2353,7 +2411,7 @@ index a2fb0af..6a742bf 100644
  
  		if (_params.texrectCmd && texturedRectSpecial != nullptr && texturedRectSpecial(_params)) {
  			gSP.changed |= CHANGED_GEOMETRYMODE | CHANGED_VIEWPORT;
-@@ -1369,7 +1639,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1369,7 +1686,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  		&& (cache.current[0] != nullptr)
  		//		&& (cache.current[0] == nullptr || cache.current[0]->format == G_IM_FMT_RGBA || cache.current[0]->format == G_IM_FMT_CI)
  		&& !bUseFbTexture && !bUseHdTexture);
@@ -2362,7 +2420,7 @@ index a2fb0af..6a742bf 100644
  	const float W = 1.0f;
  	const f32 ulx = _params.ulx;
  	const f32 uly = _params.uly;
-@@ -1514,6 +1784,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1514,6 +1831,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  	m_rect[3].bc1 = 1.0f;
  
  
@@ -2378,7 +2436,7 @@ index a2fb0af..6a742bf 100644
  	if (bUseTexrectDrawer) {
  		if (m_bBGMode) {
  			m_texrectDrawer.addBackgroundRect();
-@@ -1523,7 +1802,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1523,7 +1849,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			return;
  	}
  
@@ -2391,7 +2449,7 @@ index a2fb0af..6a742bf 100644
  	Context::DrawRectParameters rectParams;
  	rectParams.mode = drawmode::TRIANGLE_STRIP;
  	rectParams.verticesCount = 4;
-@@ -1848,6 +2132,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
+@@ -1848,6 +2179,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
  		texturedRectSpecial = texturedRectPaletteMod;
  	else
  		texturedRectSpecial = nullptr;
@@ -7250,7 +7308,7 @@ index c3a4acf..8ff5e97 100644
                      }
                  }
 diff --git a/mupen64plus-core/src/device/r4300/new_dynarec/arm/assem_arm.c b/mupen64plus-core/src/device/r4300/new_dynarec/arm/assem_arm.c
-index 8acef67..4767f51 100644
+index 8acef67..da89da0 100644
 --- a/mupen64plus-core/src/device/r4300/new_dynarec/arm/assem_arm.c
 +++ b/mupen64plus-core/src/device/r4300/new_dynarec/arm/assem_arm.c
 @@ -31,6 +31,10 @@
@@ -7878,8 +7936,8 @@ index 8acef67..4767f51 100644
 +    if (fpr_slots[j].dirty)
 +      fpr_slot_flush(j, temp);
 +  }
- }
- 
++}
++
 +static int fpr_cache_find_s(int n64)
 +{
 +  int j;
@@ -7920,8 +7978,8 @@ index 8acef67..4767f51 100644
 +{
 +  char *pa = fpr_mem(a, adbl), *pb = fpr_mem(b, bdbl);
 +  return pa >= pb && pa + (adbl ? 8 : 4) <= pb + (bdbl ? 8 : 4);
-+}
-+
+ }
+ 
 +/* Flush & drop any cached entries that alias (n64, dbl) across single/double views */
 +static void fpr_cache_flush_alias(int n64, int dbl, int temp)
 +{
@@ -8833,7 +8891,7 @@ index 8acef67..4767f51 100644
 +      if(op==7) { if(dbl) emit_fnegd(a,a); else emit_fnegs(a,a); }   // neg
 +      emit_fpr_store(CTR64_FPR(r_d),a,dbl,temp);
 +      return;
-     }
++    }
 +    emit_fpr_load(CTR64_FPR(r_s),a,dbl,temp);
 +    const int c=r_s!=r_t?b:a;
 +    if(r_s!=r_t) emit_fpr_load(CTR64_FPR(r_t),b,dbl,HOST_TEMPREG);
@@ -8847,7 +8905,7 @@ index 8acef67..4767f51 100644
 +      if(op==1) emit_fsubs(a,c,a);
 +      if(op==2) emit_fmuls(a,c,a);
 +      if(op==3) emit_fdivs(a,c,a);
-+    }
+     }
 +    emit_fpr_store(CTR64_FPR(r_d),a,dbl,temp);
 +#undef CTR64_FPR
      return;
@@ -8916,7 +8974,46 @@ index 8acef67..4767f51 100644
          break;
      }
      switch(source[i]&0x3f)
-@@ -3899,12 +4501,23 @@ static void do_preload_rhtbl(int ht) {
+@@ -3691,7 +4293,7 @@ static void multdiv_assemble_arm(int i,struct regstat *i_regs)
+             emit_movs(d1,remainder);
+             emit_negmi(remainder,remainder);
+             emit_movs(d2,HOST_TEMPREG);
+-            emit_jeq((int)out+52); // Division by zero
++            emit_jeq((int)out+64); // Division by zero
+             emit_negmi(HOST_TEMPREG,HOST_TEMPREG);
+             emit_clz(HOST_TEMPREG,quotient);
+             emit_shl(HOST_TEMPREG,quotient,HOST_TEMPREG);
+@@ -3706,6 +4308,10 @@ static void multdiv_assemble_arm(int i,struct regstat *i_regs)
+             emit_negmi(quotient,quotient);
+             emit_test(d1,d1);
+             emit_negmi(remainder,remainder);
++            emit_jmp((int)out+16);
++            emit_movs(d1,remainder);
++            emit_movimm(0xffffffff,quotient);
++            emit_negmi(quotient,quotient);
+           }
+         }
+         else if(opcode2[i]==0x1B) //DIVU
+@@ -3721,7 +4327,7 @@ static void multdiv_assemble_arm(int i,struct regstat *i_regs)
+           }
+           else
+           {
+-            emit_jeq((int)out+44); // Division by zero
++            emit_jeq((int)out+48); // Division by zero
+             emit_clz(d2,HOST_TEMPREG);
+             emit_movimm(1<<31,quotient);
+             emit_shl(d2,HOST_TEMPREG,d2);
+@@ -3732,6 +4338,9 @@ static void multdiv_assemble_arm(int i,struct regstat *i_regs)
+             emit_adcs(quotient,quotient,quotient);
+             emit_shrcc_imm(d2,1,d2);
+             emit_jcc((int)out-16); // -4
++            emit_jmp((int)out+12);
++            emit_mov(d1,remainder);
++            emit_movimm(0xffffffff,quotient);
+           }
+         }
+       }
+@@ -3899,12 +4508,23 @@ static void do_preload_rhtbl(int ht) {
  }
  
  static void do_rhash(int rs,int rh) {
@@ -8940,7 +9037,7 @@ index 8acef67..4767f51 100644
  }
  
  static void do_miniht_jump(int rs,int rh,int ht) {
-@@ -3923,15 +4536,15 @@ static void do_miniht_insert(u_int return_address,int rt,int temp) {
+@@ -3923,15 +4543,15 @@ static void do_miniht_insert(u_int return_address,int rt,int temp) {
    emit_movimm(return_address,rt); // PC into link register
    add_to_linker((int)out,return_address,1);
    emit_pcreladdr(temp);
@@ -8960,7 +9057,7 @@ index 8acef67..4767f51 100644
    #endif
  }
  
-@@ -3940,6 +4553,12 @@ static void do_miniht_insert(u_int return_address,int rt,int temp) {
+@@ -3940,6 +4560,12 @@ static void do_miniht_insert(u_int return_address,int rt,int temp) {
  static void do_clear_cache(void)
  {
    int i,j;
@@ -8973,7 +9070,7 @@ index 8acef67..4767f51 100644
    for (i=0;i<(1<<(TARGET_SIZE_2-17));i++)
    {
      u_int bitmap=needs_clear_cache[i];
-@@ -3956,10 +4575,11 @@ static void do_clear_cache(void)
+@@ -3956,10 +4582,11 @@ static void do_clear_cache(void)
                end+=4096;
                j++;
              }else{
@@ -8986,7 +9083,7 @@ index 8acef67..4767f51 100644
          }
        }
        needs_clear_cache[i]=0;
-@@ -3969,7 +4589,11 @@ static void do_clear_cache(void)
+@@ -3969,7 +4596,11 @@ static void do_clear_cache(void)
  
  static void invalidate_addr(u_int addr)
  {
@@ -17139,10 +17236,32 @@ index e0246bb..dd7ce5f 100644
      if (!gfx.initiateGFX(gfx_info))
          return M64ERR_PLUGIN_FAIL;
 diff --git a/mupen64plus-rsp-hle/src/alist.c b/mupen64plus-rsp-hle/src/alist.c
-index 84860e7..15e4cda 100644
+index 84860e7..5ff4011 100644
 --- a/mupen64plus-rsp-hle/src/alist.c
 +++ b/mupen64plus-rsp-hle/src/alist.c
-@@ -111,8 +111,21 @@ void alist_process(struct hle_t* hle, const acmd_callback_t abi[], unsigned int
+@@ -63,6 +63,21 @@ static int16_t* alist_s16(struct hle_t* hle, uint16_t dmem)
+     return (int16_t*)(hle->alist_buffer + ((dmem ^ S16) & 0xfff));
+ }
+ 
++#if defined(__3DS__)
++/* Write 16 samples into alist_buffer as 8 word stores when 4-byte aligned. */
++static inline void alist_write16(struct hle_t* hle, uint16_t dmemo, const int16_t* src)
++{
++    if ((dmemo & 3) == 0 && (dmemo & 0xfff) <= 0xfe0) {
++        uint32_t* dst = (uint32_t*)(hle->alist_buffer + (dmemo & 0xfff));
++        for (size_t k = 0; k < 8; ++k)
++            dst[k] = ((uint32_t)(uint16_t)src[2 * k] << 16) | (uint16_t)src[2 * k + 1];
++        return;
++    }
++    for (size_t i = 0; i < 16; ++i, dmemo += 2)
++        *alist_s16(hle, dmemo) = src[i];
++}
++#endif
++
+ 
+ static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
+ {
+@@ -111,8 +126,21 @@ void alist_process(struct hle_t* hle, const acmd_callback_t abi[], unsigned int
  
          acmd = (w1 >> 24) & 0x7f;
  
@@ -17165,7 +17284,7 @@ index 84860e7..15e4cda 100644
          else
              HleWarnMessage(hle->user_defined, "Invalid ABI command %u", acmd);
      }
-@@ -146,6 +159,22 @@ void alist_set_address(struct hle_t* hle, uint32_t so, uint32_t *segments, size_
+@@ -146,6 +174,22 @@ void alist_set_address(struct hle_t* hle, uint32_t so, uint32_t *segments, size_
  
  void alist_clear(struct hle_t* hle, uint16_t dmem, uint16_t count)
  {
@@ -17188,7 +17307,7 @@ index 84860e7..15e4cda 100644
      while(count != 0) {
          *alist_u8(hle, dmem++) = 0;
          --count;
-@@ -172,6 +201,24 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
+@@ -172,6 +216,24 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
  
  void alist_move(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count)
  {
@@ -17213,7 +17332,7 @@ index 84860e7..15e4cda 100644
      while (count != 0) {
          *alist_u8(hle, dmemo++) = *alist_u8(hle, dmemi++);
          --count;
-@@ -509,6 +556,12 @@ void alist_envmix_lin(
+@@ -509,6 +571,12 @@ void alist_envmix_lin(
      memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
  }
  
@@ -17226,7 +17345,7 @@ index 84860e7..15e4cda 100644
  void alist_envmix_nead(
          struct hle_t* hle,
          bool swap_wet_LR,
-@@ -534,6 +587,38 @@ void alist_envmix_nead(
+@@ -534,6 +602,38 @@ void alist_envmix_nead(
      if (swap_wet_LR)
          swap(&wl, &wr);
  
@@ -17265,7 +17384,7 @@ index 84860e7..15e4cda 100644
      while (count != 0) {
          size_t i;
          for(i = 0; i < 8; ++i) {
-@@ -663,6 +748,37 @@ void alist_resample(
+@@ -663,6 +763,37 @@ void alist_resample(
      else
          alist_resample_load(hle, address, ipos, &pitch_accu);
  
@@ -17303,6 +17422,34 @@ index 84860e7..15e4cda 100644
      while (count != 0) {
          const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
  
+@@ -767,8 +898,13 @@ void alist_adpcm(
+     else
+         dram_load_u16(hle, (uint16_t*)last_frame, (loop) ? loop_address : last_frame_address, 16);
+ 
++#if defined(__3DS__)
++    alist_write16(hle, dmemo, last_frame);
++    dmemo += 32;
++#else
+     for(i = 0; i < 16; ++i, dmemo += 2)
+         *alist_s16(hle, dmemo) = last_frame[i];
++#endif
+ 
+     while (count != 0) {
+         int16_t frame[16];
+@@ -781,8 +917,13 @@ void alist_adpcm(
+         adpcm_compute_residuals(last_frame    , frame    , cb_entry, last_frame + 14, 8);
+         adpcm_compute_residuals(last_frame + 8, frame + 8, cb_entry, last_frame + 6 , 8);
+ 
++#if defined(__3DS__)
++        alist_write16(hle, dmemo, last_frame);
++        dmemo += 32;
++#else
+         for(i = 0; i < 16; ++i, dmemo += 2)
+             *alist_s16(hle, dmemo) = last_frame[i];
++#endif
+ 
+         count -= 32;
+     }
 diff --git a/mupen64plus-rsp-hle/src/arithmetics.h b/mupen64plus-rsp-hle/src/arithmetics.h
 index 2250b24..79d45da 100644
 --- a/mupen64plus-rsp-hle/src/arithmetics.h
