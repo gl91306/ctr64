@@ -153,3 +153,4 @@ Regenerate the patch after editing the core: `git diff HEAD > ../../ctr64/patche
 | `GLideN64/src/GraphicsDrawer.cpp` | 0.9.6: symbolic RDP blender fallback in `_legacyBlending()` (`c1_m*/c2_m*`) instead of blind `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`. |
 | `new_dynarec/arm/assem_arm.c` | 0.9.6: ARM11 (`!IDIVa`) `DIV`/`DIVU` divide-by-zero sets `HI = d1`, `LO = (d1 < 0) ? 1 : -1` (`DIV`) or `-1` (`DIVU`), passing all 7 `krom` CPU tests. |
 | `mupen64plus-rsp-hle/src/alist.c` | 0.9.6: `alist_write16()` writes 16-sample ADPCM frames as 8 aligned 32-bit words when 4-byte aligned. |
+| `device/r4300/mips_instructions.def` | 0.9.6: `SRA`/`SRAV` cast `(int32_t) rrt32` before shifting right (matching `SRL` and dynarec) so upper 32 bits of non-sign-extended `rt` do not shift into the 32-bit result in `pure_interp`. |

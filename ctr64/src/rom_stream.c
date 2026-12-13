@@ -52,14 +52,15 @@ static bool g_stress;
 static struct {
     FILE *f;
     int order; /* file byte order: 0 .z64, 1 .v64, 2 .n64 */
-    uint32_t size, npages;
-    uint8_t *page0;
+    uint32_t size, npages, file_off, headroom;
+    uint8_t *page0, *ra_buf;
+    int last_fault_page, ra_max;
     Slot slot[RS_MAX_PAGES];
     int nslots;
     /* counters */
-    uint32_t faults, evictions, trims, read_errors;
+    uint32_t faults, ra_pages, evictions, trims, read_errors;
     uint64_t fault_ticks, max_fault_ticks;
-    char report[200];
+    char report[220];
 } S;
 
 extern char *fake_heap_end;
@@ -102,19 +103,33 @@ static void to_z64_order(uint8_t *p, uint32_t n, int order)
             w[i] = __builtin_bswap32(w[i]);
 }
 
-static bool read_page(int page, uint8_t *dst)
+static bool read_pages(int page, int count, uint8_t *dst)
 {
     const uint32_t off = (uint32_t)page << RS_SHIFT;
-    const uint32_t n = S.size - off < RS_PAGE ? S.size - off : RS_PAGE;
-    if (fseek(S.f, (long)off, SEEK_SET) != 0 || fread(dst, 1, n, S.f) != n) {
+    const uint32_t total = (uint32_t)count << RS_SHIFT;
+    const uint32_t n = S.size - off < total ? S.size - off : total;
+    if (S.file_off != off && fseek(S.f, (long)off, SEEK_SET) != 0) {
         S.read_errors++;
-        memset(dst, 0, RS_PAGE);
+        S.file_off = UINT32_MAX;
+        memset(dst, 0, total);
         return false;
     }
-    if (n < RS_PAGE)
-        memset(dst + n, 0, RS_PAGE - n);
+    if (fread(dst, 1, n, S.f) != n) {
+        S.read_errors++;
+        S.file_off = UINT32_MAX;
+        memset(dst, 0, total);
+        return false;
+    }
+    S.file_off = off + n;
+    if (n < total)
+        memset(dst + n, 0, total - n);
     to_core_order(dst, n, S.order);
     return true;
+}
+
+static bool read_page(int page, uint8_t *dst)
+{
+    return read_pages(page, 1, dst);
 }
 
 static Slot *new_slot(void)
@@ -148,15 +163,10 @@ static Slot *lru_slot(void)
     return best;
 }
 
-/* the core missed page `page` (memory.h ctr64_rs_page) */
-const uint8_t *ctr64_rs_fault(uint32_t page)
+static Slot *alloc_or_evict_slot(void)
 {
-    static uint8_t zero[RS_PAGE] __attribute__((aligned(64)));
-    if (page >= S.npages || !ctr64_rs_active)
-        return zero; /* the core checks the ROM size first; never happens */
-    const u64 t0 = svcGetSystemTick();
     Slot *s = NULL;
-    if (heap_free() > RS_HEADROOM + RS_PAGE)
+    if (heap_free() > S.headroom + RS_PAGE)
         s = new_slot();
     if (!s) {
         s = lru_slot();
@@ -165,15 +175,50 @@ const uint8_t *ctr64_rs_fault(uint32_t page)
             S.evictions++;
         }
     }
-    read_page((int)page, s->buf);
-    s->page = (int)page;
-    ctr64_rs_map[page] = s->buf;
+    return s;
+}
+
+/* the core missed page `page` (memory.h ctr64_rs_page) */
+const uint8_t *ctr64_rs_fault(uint32_t page)
+{
+    static uint8_t zero[RS_PAGE] __attribute__((aligned(64)));
+    if (page >= S.npages || !ctr64_rs_active)
+        return zero; /* the core checks the ROM size first; never happens */
+    const u64 t0 = svcGetSystemTick();
+    int count = 1;
+    if ((int)page == S.last_fault_page + 1 && S.ra_buf && S.ra_max > 1) {
+        while (count < S.ra_max && page + (uint32_t)count < S.npages &&
+               ctr64_rs_map[page + (uint32_t)count] == NULL)
+            count++;
+    }
+    uint8_t *ret = NULL;
+    if (count == 1) {
+        Slot *s = alloc_or_evict_slot();
+        read_page((int)page, s->buf);
+        s->page = (int)page;
+        ctr64_rs_map[page] = s->buf;
+        ret = s->buf;
+    } else {
+        read_pages((int)page, count, S.ra_buf);
+        for (int k = 0; k < count; k++) {
+            Slot *s = alloc_or_evict_slot();
+            const uint32_t p = page + (uint32_t)k;
+            memcpy(s->buf, S.ra_buf + ((uint32_t)k << RS_SHIFT), RS_PAGE);
+            s->page = (int)p;
+            ctr64_rs_stamp[p] = ctr64_rs_clock;
+            ctr64_rs_map[p] = s->buf;
+            if (k == 0)
+                ret = s->buf;
+        }
+        S.ra_pages += (uint32_t)(count - 1);
+    }
+    S.last_fault_page = (int)(page + (uint32_t)count - 1);
     const u64 dt = svcGetSystemTick() - t0;
     S.faults++;
     S.fault_ticks += dt;
     if (dt > S.max_fault_ticks)
         S.max_fault_ticks = dt;
-    return s->buf;
+    return ret;
 }
 
 void rom_stream_trim(void)
@@ -186,7 +231,7 @@ void rom_stream_trim(void)
     else if (heap_free() >= RS_LOW)
         return;
     /* free the least recently used pages until the heap has its headroom again */
-    while (S.nslots > keep && (g_stress || heap_free() < RS_HEADROOM)) {
+    while (S.nslots > keep && (g_stress || heap_free() < S.headroom)) {
         Slot *v = lru_slot();
         Slot *last = &S.slot[S.nslots - 1];
         if (v->page >= 0)
@@ -254,10 +299,15 @@ static bool md5_cached(const char *path)
     return ok;
 }
 
-/* the whole file once, through a page-sized buffer */
+/* the whole file once, through a 256 KB (4-page) buffer */
 static bool md5_compute(void (*progress)(int pct))
 {
-    uint8_t *buf = (uint8_t *)memalign(64, RS_PAGE);
+    uint32_t chunk = 4u * RS_PAGE;
+    uint8_t *buf = (uint8_t *)memalign(64, chunk);
+    if (!buf) {
+        chunk = RS_PAGE;
+        buf = (uint8_t *)memalign(64, chunk);
+    }
     if (!buf)
         return false;
     md5_state_t st;
@@ -265,8 +315,8 @@ static bool md5_compute(void (*progress)(int pct))
     md5_init(&st);
     bool ok = fseek(S.f, 0, SEEK_SET) == 0;
     int shown = -1;
-    for (uint32_t off = 0; ok && off < S.size; off += RS_PAGE) {
-        const uint32_t n = S.size - off < RS_PAGE ? S.size - off : RS_PAGE;
+    for (uint32_t off = 0; ok && off < S.size; off += chunk) {
+        const uint32_t n = S.size - off < chunk ? S.size - off : chunk;
         ok = fread(buf, 1, n, S.f) == n;
         if (!ok)
             break;
@@ -279,6 +329,7 @@ static bool md5_compute(void (*progress)(int pct))
         }
     }
     free(buf);
+    S.file_off = UINT32_MAX;
     if (!ok)
         return false;
     md5_finish(&st, d);
@@ -294,6 +345,21 @@ const uint8_t *rom_stream_open(FILE *f, long size, const char *data_dir, void (*
     S.f = f;
     S.size = (uint32_t)size;
     S.npages = (S.size + RS_PAGE - 1) >> RS_SHIFT;
+    S.file_off = UINT32_MAX;
+    S.last_fault_page = -2;
+    {
+        bool new3ds = false;
+        APT_CheckNew3DS(&new3ds);
+        if (ctr64_sim_o3ds())
+            new3ds = false;
+        S.headroom = new3ds ? RS_HEADROOM_NEW : RS_HEADROOM;
+        S.ra_max = (g_stress || ctr64_app_mem_size() <= 64u * 1024 * 1024) ? 1 : (new3ds ? 4 : 2);
+        if (S.ra_max > 1) {
+            S.ra_buf = (uint8_t *)memalign(64, (size_t)S.ra_max * RS_PAGE);
+            if (!S.ra_buf)
+                S.ra_max = 1;
+        }
+    }
     setvbuf(f, NULL, _IONBF, 0); /* whole pages go straight to the SD card */
 
     uint8_t *p0 = (uint8_t *)memalign(64, RS_PAGE);
@@ -348,10 +414,10 @@ const char *rom_stream_report(void)
         return "";
     const double ms = 1000.0 / SYSCLOCK_ARM11;
     snprintf(S.report, sizeof(S.report),
-             "ROM stream: %d pages (%d KB), %lu misses (%.0f ms, max %.1f ms), %lu evicted, %lu trimmed, %lu errors, heap free %lu KB",
-             S.nslots, S.nslots * (int)(RS_PAGE / 1024), (unsigned long)S.faults, (double)S.fault_ticks * ms,
-             (double)S.max_fault_ticks * ms, (unsigned long)S.evictions, (unsigned long)S.trims,
-             (unsigned long)S.read_errors, (unsigned long)(heap_free() / 1024));
+             "ROM stream: %d pages (%d KB), %lu misses (ra %lu, %.0f ms, max %.1f ms), %lu evicted, %lu trimmed, %lu errors, heap free %lu KB",
+             S.nslots, S.nslots * (int)(RS_PAGE / 1024), (unsigned long)S.faults, (unsigned long)S.ra_pages,
+             (double)S.fault_ticks * ms, (double)S.max_fault_ticks * ms, (unsigned long)S.evictions,
+             (unsigned long)S.trims, (unsigned long)S.read_errors, (unsigned long)(heap_free() / 1024));
     return S.report;
 }
 
@@ -361,6 +427,8 @@ void rom_stream_close(void)
     for (int i = 0; i < S.nslots; i++)
         free(S.slot[i].buf);
     S.nslots = 0;
+    free(S.ra_buf);
+    S.ra_buf = NULL;
     free(S.page0);
     S.page0 = NULL;
     if (S.f)

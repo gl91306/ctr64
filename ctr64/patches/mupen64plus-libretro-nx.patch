@@ -7233,9 +7233,26 @@ index 9c81a18..3cc3211 100644
      }
  
 diff --git a/mupen64plus-core/src/device/r4300/mips_instructions.def b/mupen64plus-core/src/device/r4300/mips_instructions.def
-index c3a4acf..8ff5e97 100644
+index c3a4acf..0745684 100644
 --- a/mupen64plus-core/src/device/r4300/mips_instructions.def
 +++ b/mupen64plus-core/src/device/r4300/mips_instructions.def
+@@ -710,14 +710,14 @@ DECLARE_INSTRUCTION(DSRL32)
+ DECLARE_INSTRUCTION(SRA)
+ {
+     DECLARE_R4300
+-    rrd = SE32(rrt >> rsa);
++    rrd = SE32((int32_t) rrt32 >> rsa);
+     ADD_TO_PC(1);
+ }
+ 
+ DECLARE_INSTRUCTION(SRAV)
+ {
+     DECLARE_R4300
+-    rrd = SE32(rrt >> (rrs32 & 0x1F));
++    rrd = SE32((int32_t) rrt32 >> (rrs32 & 0x1F));
+     ADD_TO_PC(1);
+ }
+ 
 @@ -1103,6 +1103,12 @@ DECLARE_INSTRUCTION(TLBR)
      ADD_TO_PC(1);
  }
