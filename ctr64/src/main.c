@@ -1,4 +1,4 @@
-﻿/* ctr64 - Mupen64Plus-Next for Nintendo 3DS.
+/* ctr64 - Mupen64Plus-Next for Nintendo 3DS.
  *
  * The core (ARM dynarec, RSP HLE, audio) runs with GLideN64 on the PICA200 backend (src/gfx),
  * which presents to the top screen from inside each frame. Hold SELECT while starting (or press
@@ -1238,6 +1238,12 @@ static void run_game(void)
                                 ctr64_dyn_cnt[0], ctr64_dyn_cnt[1], ctr64_dyn_cnt[2], ctr64_dyn_cnt[3], ctr64_dyn_cnt[4],
                                 ctr64_dyn_cnt[5], ctr64_icache_absorbs, (unsigned)ctr_jit_flush_calls);
                         memset(ctr64_dyn_cnt, 0, sizeof(ctr64_dyn_cnt));
+                        {   /* new_dynarec.c 32-bit register mode */
+                            extern unsigned ctr64_r32_stat[4];
+                            fprintf(g_stats, "\n  32-bit register mode: guard misses %u (cleared %u), 64-bit copies compiled %u, full upper word rebuilds %u",
+                                    ctr64_r32_stat[0], ctr64_r32_stat[1], ctr64_r32_stat[2], ctr64_r32_stat[3]);
+                            memset(ctr64_r32_stat, 0, sizeof(ctr64_r32_stat));
+                        }
                         extern unsigned int ctr64_junk_stops, ctr64_junk_first, ctr64_junk_first_vi, stop_after_jal;
                         extern unsigned int ctr64_waitloops;
                         fprintf(g_stats, ", wait loops %u", ctr64_waitloops);

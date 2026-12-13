@@ -787,6 +787,20 @@ void ctr_jit_init(void *base, unsigned int size)
             fclose(js);
         }
     }
+    {   /* dev switch nor32.txt: no 32-bit register mode (new_dynarec.c ctr64_r32_*) */
+        extern int ctr64_r32_on;
+        FILE *r32 = fopen("sdmc:/3ds/ctr64/nor32.txt", "r");
+        ctr64_r32_on = r32 == NULL;
+        if (r32)
+            fclose(r32);
+    }
+    {   /* dev switch bbcount.txt: basic block counters in compiled code (new_dynarec.c, profiling) */
+        extern int ctr64_bbcount;
+        FILE *bb = fopen("sdmc:/3ds/ctr64/bbcount.txt", "r");
+        ctr64_bbcount = bb != NULL;
+        if (bb)
+            fclose(bb);
+    }
     {   /* dev switch nocacheloop.txt: cache-line loops run in full (new_dynarec.c ctr64_cl) */
         extern int ctr64_cacheloop;
         FILE *cl = fopen("sdmc:/3ds/ctr64/nocacheloop.txt", "r");
