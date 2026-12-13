@@ -17253,17 +17253,20 @@ index e0246bb..dd7ce5f 100644
      if (!gfx.initiateGFX(gfx_info))
          return M64ERR_PLUGIN_FAIL;
 diff --git a/mupen64plus-rsp-hle/src/alist.c b/mupen64plus-rsp-hle/src/alist.c
-index 84860e7..5ff4011 100644
+index 84860e7..4ffc902 100644
 --- a/mupen64plus-rsp-hle/src/alist.c
 +++ b/mupen64plus-rsp-hle/src/alist.c
-@@ -63,6 +63,21 @@ static int16_t* alist_s16(struct hle_t* hle, uint16_t dmem)
+@@ -63,18 +63,25 @@ static int16_t* alist_s16(struct hle_t* hle, uint16_t dmem)
      return (int16_t*)(hle->alist_buffer + ((dmem ^ S16) & 0xfff));
  }
  
+-
+-static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
 +#if defined(__3DS__)
 +/* Write 16 samples into alist_buffer as 8 word stores when 4-byte aligned. */
 +static inline void alist_write16(struct hle_t* hle, uint16_t dmemo, const int16_t* src)
-+{
+ {
+-    *dst = clamp_s16(*dst + ((src * gain) >> 15));
 +    if ((dmemo & 3) == 0 && (dmemo & 0xfff) <= 0xfe0) {
 +        uint32_t* dst = (uint32_t*)(hle->alist_buffer + (dmemo & 0xfff));
 +        for (size_t k = 0; k < 8; ++k)
@@ -17272,13 +17275,22 @@ index 84860e7..5ff4011 100644
 +    }
 +    for (size_t i = 0; i < 16; ++i, dmemo += 2)
 +        *alist_s16(hle, dmemo) = src[i];
-+}
+ }
 +#endif
-+
  
- static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
- {
-@@ -111,8 +126,21 @@ void alist_process(struct hle_t* hle, const acmd_callback_t abi[], unsigned int
+-static void alist_envmix_mix(size_t n, int16_t** dst, const int16_t* gains, int16_t src)
+-{
+-    size_t i;
+ 
+-    for(i = 0; i < n; ++i)
+-        sample_mix(dst[i], src, gains[i]);
++static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
++{
++    *dst = clamp_s16(*dst + ((src * gain) >> 15));
+ }
+ 
+ static int16_t ramp_step(struct ramp_t* ramp)
+@@ -111,8 +118,21 @@ void alist_process(struct hle_t* hle, const acmd_callback_t abi[], unsigned int
  
          acmd = (w1 >> 24) & 0x7f;
  
@@ -17301,7 +17313,7 @@ index 84860e7..5ff4011 100644
          else
              HleWarnMessage(hle->user_defined, "Invalid ABI command %u", acmd);
      }
-@@ -146,6 +174,22 @@ void alist_set_address(struct hle_t* hle, uint32_t so, uint32_t *segments, size_
+@@ -146,6 +166,22 @@ void alist_set_address(struct hle_t* hle, uint32_t so, uint32_t *segments, size_
  
  void alist_clear(struct hle_t* hle, uint16_t dmem, uint16_t count)
  {
@@ -17324,7 +17336,7 @@ index 84860e7..5ff4011 100644
      while(count != 0) {
          *alist_u8(hle, dmem++) = 0;
          --count;
-@@ -172,6 +216,24 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
+@@ -172,6 +208,24 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
  
  void alist_move(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count)
  {
@@ -17349,7 +17361,147 @@ index 84860e7..5ff4011 100644
      while (count != 0) {
          *alist_u8(hle, dmemo++) = *alist_u8(hle, dmemi++);
          --count;
-@@ -509,6 +571,12 @@ void alist_envmix_lin(
+@@ -231,6 +285,22 @@ void alist_interleave(struct hle_t* hle, uint16_t dmemo, uint16_t left, uint16_t
+ 
+     count >>= 2;
+ 
++#if defined(__3DS__)
++    if ((((uintptr_t)dst | (uintptr_t)srcL | (uintptr_t)srcR) & 3) == 0) {
++        uint32_t *dst32 = (uint32_t *)dst;
++        const uint32_t *srcL32 = (const uint32_t *)srcL;
++        const uint32_t *srcR32 = (const uint32_t *)srcR;
++        while (count != 0) {
++            const uint32_t lw = *(srcL32++);
++            const uint32_t rw = *(srcR32++);
++            *(dst32++) = (rw >> 16) | (lw & 0xFFFF0000u);
++            *(dst32++) = (rw & 0xFFFFu) | (lw << 16);
++            --count;
++        }
++        return;
++    }
++#endif
++
+     while(count != 0) {
+         uint16_t l1 = *(srcL++);
+         uint16_t l2 = *(srcL++);
+@@ -266,8 +336,6 @@ void alist_envmix_exp(
+         const int32_t *rate,
+         uint32_t address)
+ {
+-    size_t n = (aux) ? 4 : 2;
+-
+     const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
+     int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
+     int16_t* const dr = (int16_t*)(hle->alist_buffer + dmem_dr);
+@@ -324,22 +392,17 @@ void alist_envmix_exp(
+         }
+ 
+         for (x = 0; x < 8; ++x) {
+-            int16_t  gains[4];
+-            int16_t* buffers[4];
+-            int16_t l_vol = ramp_step(&ramps[0]);
+-            int16_t r_vol = ramp_step(&ramps[1]);
+-
+-            buffers[0] = dl + (ptr^S);
+-            buffers[1] = dr + (ptr^S);
+-            buffers[2] = wl + (ptr^S);
+-            buffers[3] = wr + (ptr^S);
+-
+-            gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+-            gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+-            gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+-            gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+-
+-            alist_envmix_mix(n, buffers, gains, in[ptr^S]);
++            const int16_t l_vol = ramp_step(&ramps[0]);
++            const int16_t r_vol = ramp_step(&ramps[1]);
++            const size_t idx = ptr ^ S;
++            const int16_t s = in[idx];
++
++            sample_mix(dl + idx, s, clamp_s16((l_vol * dry + 0x4000) >> 15));
++            sample_mix(dr + idx, s, clamp_s16((r_vol * dry + 0x4000) >> 15));
++            if (aux) {
++                sample_mix(wl + idx, s, clamp_s16((l_vol * wet + 0x4000) >> 15));
++                sample_mix(wr + idx, s, clamp_s16((r_vol * wet + 0x4000) >> 15));
++            }
+             ++ptr;
+         }
+     }
+@@ -371,7 +434,6 @@ void alist_envmix_ge(
+         uint32_t address)
+ {
+     unsigned k;
+-    size_t n = (aux) ? 4 : 2;
+ 
+     const int16_t* const in = (int16_t*)(hle->alist_buffer + dmemi);
+     int16_t* const dl = (int16_t*)(hle->alist_buffer + dmem_dl);
+@@ -405,22 +467,17 @@ void alist_envmix_ge(
+ 
+     count >>= 1;
+     for (k = 0; k < count; ++k) {
+-        int16_t  gains[4];
+-        int16_t* buffers[4];
+-        int16_t l_vol = ramp_step(&ramps[0]);
+-        int16_t r_vol = ramp_step(&ramps[1]);
+-
+-        buffers[0] = dl + (k^S);
+-        buffers[1] = dr + (k^S);
+-        buffers[2] = wl + (k^S);
+-        buffers[3] = wr + (k^S);
+-
+-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+-
+-        alist_envmix_mix(n, buffers, gains, in[k^S]);
++        const int16_t l_vol = ramp_step(&ramps[0]);
++        const int16_t r_vol = ramp_step(&ramps[1]);
++        const size_t idx = k ^ S;
++        const int16_t s = in[idx];
++
++        sample_mix(dl + idx, s, clamp_s16((l_vol * dry + 0x4000) >> 15));
++        sample_mix(dr + idx, s, clamp_s16((r_vol * dry + 0x4000) >> 15));
++        if (aux) {
++            sample_mix(wl + idx, s, clamp_s16((l_vol * wet + 0x4000) >> 15));
++            sample_mix(wr + idx, s, clamp_s16((r_vol * wet + 0x4000) >> 15));
++        }
+     }
+ 
+     *(int16_t *)(save_buffer +  0) = wet;               /* 0-1 */
+@@ -480,22 +537,15 @@ void alist_envmix_lin(
+ 
+     count >>= 1;
+     for(k = 0; k < count; ++k) {
+-        int16_t  gains[4];
+-        int16_t* buffers[4];
+-        int16_t l_vol = ramp_step(&ramps[0]);
+-        int16_t r_vol = ramp_step(&ramps[1]);
+-
+-        buffers[0] = dl + (k^S);
+-        buffers[1] = dr + (k^S);
+-        buffers[2] = wl + (k^S);
+-        buffers[3] = wr + (k^S);
+-
+-        gains[0] = clamp_s16((l_vol * dry + 0x4000) >> 15);
+-        gains[1] = clamp_s16((r_vol * dry + 0x4000) >> 15);
+-        gains[2] = clamp_s16((l_vol * wet + 0x4000) >> 15);
+-        gains[3] = clamp_s16((r_vol * wet + 0x4000) >> 15);
+-
+-        alist_envmix_mix(4, buffers, gains, in[k^S]);
++        const int16_t l_vol = ramp_step(&ramps[0]);
++        const int16_t r_vol = ramp_step(&ramps[1]);
++        const size_t idx = k ^ S;
++        const int16_t s = in[idx];
++
++        sample_mix(dl + idx, s, clamp_s16((l_vol * dry + 0x4000) >> 15));
++        sample_mix(dr + idx, s, clamp_s16((r_vol * dry + 0x4000) >> 15));
++        sample_mix(wl + idx, s, clamp_s16((l_vol * wet + 0x4000) >> 15));
++        sample_mix(wr + idx, s, clamp_s16((r_vol * wet + 0x4000) >> 15));
+     }
+ 
+     *(int16_t *)(save_buffer +  0) = wet;            /* 0-1 */
+@@ -509,6 +559,12 @@ void alist_envmix_lin(
      memcpy(hle->dram + address, (uint8_t *)save_buffer, 80);
  }
  
@@ -17362,7 +17514,7 @@ index 84860e7..5ff4011 100644
  void alist_envmix_nead(
          struct hle_t* hle,
          bool swap_wet_LR,
-@@ -534,6 +602,38 @@ void alist_envmix_nead(
+@@ -534,6 +590,38 @@ void alist_envmix_nead(
      if (swap_wet_LR)
          swap(&wl, &wr);
  
@@ -17401,7 +17553,47 @@ index 84860e7..5ff4011 100644
      while (count != 0) {
          size_t i;
          for(i = 0; i < 8; ++i) {
-@@ -663,6 +763,37 @@ void alist_resample(
+@@ -569,6 +657,21 @@ void alist_mix(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count
+ 
+     count >>= 1;
+ 
++#if defined(__3DS__)
++    if ((((uintptr_t)dst | (uintptr_t)src) & 3) == 0 && gain != INT16_MIN) {
++        const int32_t g2 = (int32_t)gain << 1;
++        while (count >= 2) {
++            const int32_t w = *(const int32_t *)src;
++            const uint32_t p = ((uint32_t)ctr64_smulwb(g2, w) & 0xFFFFu) |
++                               ((uint32_t)ctr64_smulwt(g2, w) << 16);
++            *(int32_t *)dst = __qadd16(*(const int32_t *)dst, (int32_t)p);
++            dst += 2;
++            src += 2;
++            count -= 2;
++        }
++    }
++#endif
++
+     while(count != 0) {
+         sample_mix(dst, *src, gain);
+ 
+@@ -599,6 +702,17 @@ void alist_add(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count
+ 
+     count >>= 1;
+ 
++#if defined(__3DS__)
++    if ((((uintptr_t)dst | (uintptr_t)src) & 3) == 0) {
++        while (count >= 2) {
++            *(int32_t *)dst = __qadd16(*(const int32_t *)dst, *(const int32_t *)src);
++            dst += 2;
++            src += 2;
++            count -= 2;
++        }
++    }
++#endif
++
+     while(count != 0) {
+         *dst = clamp_s16(*dst + *src);
+ 
+@@ -663,6 +777,37 @@ void alist_resample(
      else
          alist_resample_load(hle, address, ipos, &pitch_accu);
  
@@ -17439,7 +17631,7 @@ index 84860e7..5ff4011 100644
      while (count != 0) {
          const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
  
-@@ -767,8 +898,13 @@ void alist_adpcm(
+@@ -767,8 +912,13 @@ void alist_adpcm(
      else
          dram_load_u16(hle, (uint16_t*)last_frame, (loop) ? loop_address : last_frame_address, 16);
  
@@ -17453,7 +17645,7 @@ index 84860e7..5ff4011 100644
  
      while (count != 0) {
          int16_t frame[16];
-@@ -781,8 +917,13 @@ void alist_adpcm(
+@@ -781,8 +931,13 @@ void alist_adpcm(
          adpcm_compute_residuals(last_frame    , frame    , cb_entry, last_frame + 14, 8);
          adpcm_compute_residuals(last_frame + 8, frame + 8, cb_entry, last_frame + 6 , 8);
  
@@ -17495,7 +17687,7 @@ index 2250b24..79d45da 100644
  static inline int32_t vmulf(int16_t x, int16_t y)
  {
 diff --git a/mupen64plus-rsp-hle/src/audio.c b/mupen64plus-rsp-hle/src/audio.c
-index fac2a10..9e05b26 100644
+index fac2a10..00f67b1 100644
 --- a/mupen64plus-rsp-hle/src/audio.c
 +++ b/mupen64plus-rsp-hle/src/audio.c
 @@ -25,6 +25,9 @@
@@ -17508,23 +17700,49 @@ index fac2a10..9e05b26 100644
  const int16_t RESAMPLE_LUT[64 * 4] = {
      (int16_t)0x0c39, (int16_t)0x66ad, (int16_t)0x0d46, (int16_t)0xffdf,
      (int16_t)0x0b39, (int16_t)0x6696, (int16_t)0x0e5f, (int16_t)0xffd8,
-@@ -119,6 +122,23 @@ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
+@@ -106,6 +109,15 @@ int32_t rdot(size_t n, const int16_t *x, const int16_t *y)
+     return accu;
+ }
+ 
++#if defined(__3DS__)
++static inline int32_t ctr64_smladx(uint32_t a, uint32_t b, int32_t acc)
++{
++    int32_t r;
++    __asm__("smladx %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(acc));
++    return r;
++}
++#endif
++
+ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
+         const int16_t* cb_entry, const int16_t* last_samples, size_t count)
+ {
+@@ -119,6 +131,33 @@ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
  
      assert(count <= 8);
  
 +#if defined(__3DS__)
-+    /* ctr64: the 8-sample case with the dot product inlined (same integer sums) */
++    /* ctr64: the 8-sample case with ARMv6 SMLADX dot products (same integer sums) */
 +    if (count == 8) {
-+        int32_t s[8];
-+        for (i = 0; i < 8; ++i)
-+            s[i] = src[i];
-+        for (i = 0; i < 8; ++i) {
-+            int32_t accu = (s[i] << 11) + book1[i] * l1 + book2[i] * l2;
-+            size_t k;
-+            for (k = 0; k < i; ++k)
-+                accu += book2[k] * s[i - 1 - k];
-+            dst[i] = clamp_s16(accu >> 11);
-+        }
++        const int32_t s0 = src[0], s1 = src[1], s2 = src[2], s3 = src[3];
++        const int32_t s4 = src[4], s5 = src[5], s6 = src[6], s7 = src[7];
++        const uint32_t s01 = (uint16_t)s0 | ((uint32_t)(uint16_t)s1 << 16);
++        const uint32_t s12 = (uint16_t)s1 | ((uint32_t)(uint16_t)s2 << 16);
++        const uint32_t s23 = (uint16_t)s2 | ((uint32_t)(uint16_t)s3 << 16);
++        const uint32_t s34 = (uint16_t)s3 | ((uint32_t)(uint16_t)s4 << 16);
++        const uint32_t s45 = (uint16_t)s4 | ((uint32_t)(uint16_t)s5 << 16);
++        const uint32_t s56 = (uint16_t)s5 | ((uint32_t)(uint16_t)s6 << 16);
++        const uint32_t b01 = (uint16_t)book2[0] | ((uint32_t)(uint16_t)book2[1] << 16);
++        const uint32_t b23 = (uint16_t)book2[2] | ((uint32_t)(uint16_t)book2[3] << 16);
++        const uint32_t b45 = (uint16_t)book2[4] | ((uint32_t)(uint16_t)book2[5] << 16);
++
++        dst[0] = clamp_s16(((s0 << 11) + book1[0] * l1 + book2[0] * l2) >> 11);
++        dst[1] = clamp_s16(((s1 << 11) + book1[1] * l1 + book2[1] * l2 + book2[0] * s0) >> 11);
++        dst[2] = clamp_s16(ctr64_smladx(b01, s01, (s2 << 11) + book1[2] * l1 + book2[2] * l2) >> 11);
++        dst[3] = clamp_s16(ctr64_smladx(b01, s12, (s3 << 11) + book1[3] * l1 + book2[3] * l2 + book2[2] * s0) >> 11);
++        dst[4] = clamp_s16(ctr64_smladx(b01, s23, ctr64_smladx(b23, s01, (s4 << 11) + book1[4] * l1 + book2[4] * l2)) >> 11);
++        dst[5] = clamp_s16(ctr64_smladx(b01, s34, ctr64_smladx(b23, s12, (s5 << 11) + book1[5] * l1 + book2[5] * l2 + book2[4] * s0)) >> 11);
++        dst[6] = clamp_s16(ctr64_smladx(b01, s45, ctr64_smladx(b23, s23, ctr64_smladx(b45, s01, (s6 << 11) + book1[6] * l1 + book2[6] * l2))) >> 11);
++        dst[7] = clamp_s16(ctr64_smladx(b01, s56, ctr64_smladx(b23, s34, ctr64_smladx(b45, s12, (s7 << 11) + book1[7] * l1 + book2[7] * l2 + book2[6] * s0))) >> 11);
 +        return;
 +    }
 +#endif
