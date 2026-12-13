@@ -1848,7 +1848,7 @@ index 2041bac..35d026f 100644
  
  		void drawTriangles(const DrawTriangleParameters & _params);
 diff --git a/GLideN64/src/GraphicsDrawer.cpp b/GLideN64/src/GraphicsDrawer.cpp
-index a2fb0af..8f69248 100644
+index a2fb0af..6a742bf 100644
 --- a/GLideN64/src/GraphicsDrawer.cpp
 +++ b/GLideN64/src/GraphicsDrawer.cpp
 @@ -1,3 +1,8 @@
@@ -1872,7 +1872,21 @@ index a2fb0af..8f69248 100644
  	const u32 firstIndex = triangles.num;
  	triangles.elements[triangles.num++] = static_cast<u16>(_v0);
  	triangles.elements[triangles.num++] = static_cast<u16>(_v1);
-@@ -83,7 +93,7 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
+@@ -50,11 +60,13 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
+ 		triangles.vertices[_v1].modify |
+ 		triangles.vertices[_v2].modify;
+ 
++#ifndef __3DS__ /* ctr64: the PICA backend has no barycentric attributes */
+ 	for (u32 i = firstIndex; i < triangles.num; ++i) {
+ 		SPVertex& vtx = triangles.vertices[triangles.elements[i]];
+ 		vtx.bc0 = i - firstIndex == 0 ? 1.0f : 0.0f;
+ 		vtx.bc1 = i - firstIndex == 1 ? 1.0f : 0.0f;
+ 	}
++#endif
+ 
+ 	if ((gSP.geometryMode & G_LIGHTING) == 0) {
+ 		if ((gSP.geometryMode & G_SHADE) == 0) {
+@@ -83,7 +95,7 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
  	if (gDP.otherMode.depthSource == G_ZS_PRIM) {
  		for (u32 i = firstIndex; i < triangles.num; ++i) {
  			SPVertex & vtx = triangles.vertices[triangles.elements[i]];
@@ -1881,7 +1895,7 @@ index a2fb0af..8f69248 100644
  		}
  	}
  }
-@@ -265,6 +275,19 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -265,6 +277,19 @@ void GraphicsDrawer::_legacyBlending() const
  	if (gDP.otherMode.forceBlender != 0 && gDP.otherMode.cycleType < G_CYC_COPY) {
  		BlendParam sfactor, dfactor;
  
@@ -1901,7 +1915,7 @@ index a2fb0af..8f69248 100644
  		switch (blendmode)
  		{
  			// Mace objects
-@@ -317,8 +340,12 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -317,8 +342,12 @@ void GraphicsDrawer::_legacyBlending() const
  			//Space Invaders
  		case 0x0448: // Add
  		case 0x055A:
@@ -1915,7 +1929,7 @@ index a2fb0af..8f69248 100644
  			break;
  
  		case 0xc712: // Pokemon Stadium?
-@@ -336,14 +363,24 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -336,14 +365,24 @@ void GraphicsDrawer::_legacyBlending() const
  			dfactor = blend::ONE_MINUS_SRC_ALPHA;
  			break;
  
@@ -1942,7 +1956,7 @@ index a2fb0af..8f69248 100644
  		case 0xC912: //40 winks, clr_in * a_fog + clr_mem * 1
  			sfactor = blend::SRC_ALPHA;
  			dfactor = blend::ONE;
-@@ -394,6 +431,12 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -394,6 +433,12 @@ void GraphicsDrawer::_legacyBlending() const
  			if (gDP.otherMode.c2_m2a == 1)
  				useMemColor = true;
  		}
@@ -1955,7 +1969,7 @@ index a2fb0af..8f69248 100644
  		if (useMemColor) {
  			gfxContext.enable(enable::BLEND, true);
  			gfxContext.setBlending(blend::ZERO, blend::ONE);
-@@ -587,6 +630,7 @@ void GraphicsDrawer::_dualSourceBlending() const
+@@ -587,6 +632,7 @@ void GraphicsDrawer::_dualSourceBlending() const
  void GraphicsDrawer::setBlendMode(bool _forceLegacyBlending) const
  {
  	bool blastCorpsHack = (config.generalEmulation.hacks & hack_blastCorps) != 0 &&
@@ -1963,7 +1977,7 @@ index a2fb0af..8f69248 100644
  						  gSP.texture.on == 0 && gDP.otherMode.cycleType < G_CYC_COPY && currentCombiner()->usesTexture();
  
  	if (blastCorpsHack) {
-@@ -632,8 +676,10 @@ void GraphicsDrawer::_updateTextures() const
+@@ -632,8 +678,10 @@ void GraphicsDrawer::_updateTextures() const
  		for (u32 t = 0; t < 2; ++t) {
  			if (pCurrentCombiner->usesTile(t))
  				textureCache().update(t);
@@ -1974,7 +1988,7 @@ index a2fb0af..8f69248 100644
  		}
  	}
  	gDP.changed &= ~(CHANGED_TILE | CHANGED_TMEM);
-@@ -642,6 +688,7 @@ void GraphicsDrawer::_updateTextures() const
+@@ -642,6 +690,7 @@ void GraphicsDrawer::_updateTextures() const
  
  void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  {
@@ -1982,7 +1996,7 @@ index a2fb0af..8f69248 100644
  	CombinerInfo & cmbInfo = CombinerInfo::get();
  	cmbInfo.setPolygonMode(_drawingState);
  	cmbInfo.update();
-@@ -666,10 +713,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -666,10 +715,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		_updateTextures();
  	}
  
@@ -2001,7 +2015,7 @@ index a2fb0af..8f69248 100644
  
  	cmbInfo.updateParameters();
  
-@@ -785,7 +840,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -785,7 +842,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		}
  
  		setDepthCopyParameters();
@@ -2010,7 +2024,7 @@ index a2fb0af..8f69248 100644
  	} else if (m_depthCopyMode != BgDepthCopyMode::eCopyDone &&
  		isCurrentColorImageDepthImage() &&
  		config.generalEmulation.enableFragmentDepthWrite != 0 &&
-@@ -819,6 +874,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -819,6 +876,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  
  void GraphicsDrawer::_prepareDrawTriangle(DrawingState _drawingState)
  {
@@ -2018,7 +2032,7 @@ index a2fb0af..8f69248 100644
  	m_texrectDrawer.draw();
  
  	if ((m_modifyVertices & MODIFY_XY) != 0)
-@@ -846,33 +902,159 @@ bool GraphicsDrawer::_canDraw() const
+@@ -846,33 +904,168 @@ bool GraphicsDrawer::_canDraw() const
  	return config.frameBufferEmulation.enable == 0 || frameBufferList().getCurrent() != nullptr;
  }
  
@@ -2061,15 +2075,24 @@ index a2fb0af..8f69248 100644
 +		memset(seen, 0, sizeof(seen));
 +		gen = 1;
 +	}
++	/* the elements written through a pointer (push_back checked the capacity per element) */
++	const size_t base = m_stashElements.size();
++	m_stashElements.resize(base + triangles.num);
++	u16 *out = m_stashElements.data() + base;
++	const u16 *el = triangles.elements.data();
++	SPVertex *sv = m_stashVertices.data();
++	const SPVertex *tv = triangles.vertices.data();
++	u32 count = m_stashCount;
 +	for (u32 i = 0; i < triangles.num; ++i) {
-+		const u32 e = triangles.elements[i];
++		const u32 e = el[i];
 +		if (seen[e] != gen) {
 +			seen[e] = gen;
-+			at[e] = static_cast<u16>(m_stashCount);
-+			ctr64_copy_spvertex(&m_stashVertices[m_stashCount++], &triangles.vertices[e]);
++			at[e] = static_cast<u16>(count);
++			ctr64_copy_spvertex(&sv[count++], &tv[e]);
 +		}
-+		m_stashElements.push_back(at[e]);
++		out[i] = at[e];
 +	}
++	m_stashCount = count;
 +	triangles.num = 0;
 +	triangles.maxElement = 0;
 +	g_ctr64TrianglesStashed = true;
@@ -2184,7 +2207,7 @@ index a2fb0af..8f69248 100644
  		}
  		frameBufferList().setBufferChanged(maxY);
  		if (config.frameBufferEmulation.copyDepthToRDRAM == Config::cdSoftwareRender &&
-@@ -882,11 +1064,22 @@ void GraphicsDrawer::drawTriangles()
+@@ -882,11 +1075,22 @@ void GraphicsDrawer::drawTriangles()
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2207,7 +2230,7 @@ index a2fb0af..8f69248 100644
  	dropRenderState();
  }
  
-@@ -948,6 +1141,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -948,6 +1152,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  {
  	if (_numVtx == 0 || !_canDraw())
  		return;
@@ -2217,7 +2240,7 @@ index a2fb0af..8f69248 100644
  	_prepareDrawTriangle(DrawingState::Triangle);
  
  	Context::DrawTriangleParameters triParams;
-@@ -977,6 +1173,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -977,6 +1184,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2229,7 +2252,7 @@ index a2fb0af..8f69248 100644
  		gfxContext.drawTriangles(triParams);
  	}
  	dropRenderState();
-@@ -1072,6 +1273,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1072,6 +1284,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  {
@@ -2240,7 +2263,7 @@ index a2fb0af..8f69248 100644
  	m_texrectDrawer.draw();
  	m_statistics.lines++;
  
-@@ -1108,6 +1313,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1108,6 +1324,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  {
@@ -2248,7 +2271,7 @@ index a2fb0af..8f69248 100644
  	m_texrectDrawer.draw();
  	m_statistics.fillRects++;
  
-@@ -1125,7 +1331,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
+@@ -1125,7 +1342,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  
  	gfxContext.enable(enable::CULL_FACE, false);
  
@@ -2257,7 +2280,7 @@ index a2fb0af..8f69248 100644
  	const float W = 1.0f;
  	m_rect[0].x = static_cast<f32>(_ulx);
  	m_rect[0].y = static_cast<f32>(_uly);
-@@ -1319,9 +1525,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
+@@ -1319,9 +1536,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
  // Return true if actuial rendering is not necessary
  static bool(*texturedRectSpecial)(const GraphicsDrawer::TexturedRectParams & _params) = nullptr;
  
@@ -2287,7 +2310,7 @@ index a2fb0af..8f69248 100644
  	m_drawingState = DrawingState::TexRect;
  	m_statistics.texRects++;
  
-@@ -1336,9 +1562,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1336,9 +1573,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			m_texrectDrawer.draw();
  		gSP.changed &= ~CHANGED_GEOMETRYMODE; // Don't update cull mode
  		gSP.changed &= ~CHANGED_VIEWPORT; // Don't update viewport
@@ -2330,7 +2353,7 @@ index a2fb0af..8f69248 100644
  
  		if (_params.texrectCmd && texturedRectSpecial != nullptr && texturedRectSpecial(_params)) {
  			gSP.changed |= CHANGED_GEOMETRYMODE | CHANGED_VIEWPORT;
-@@ -1369,7 +1628,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1369,7 +1639,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  		&& (cache.current[0] != nullptr)
  		//		&& (cache.current[0] == nullptr || cache.current[0]->format == G_IM_FMT_RGBA || cache.current[0]->format == G_IM_FMT_CI)
  		&& !bUseFbTexture && !bUseHdTexture);
@@ -2339,7 +2362,7 @@ index a2fb0af..8f69248 100644
  	const float W = 1.0f;
  	const f32 ulx = _params.ulx;
  	const f32 uly = _params.uly;
-@@ -1514,6 +1773,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1514,6 +1784,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  	m_rect[3].bc1 = 1.0f;
  
  
@@ -2355,7 +2378,7 @@ index a2fb0af..8f69248 100644
  	if (bUseTexrectDrawer) {
  		if (m_bBGMode) {
  			m_texrectDrawer.addBackgroundRect();
-@@ -1523,7 +1791,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1523,7 +1802,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			return;
  	}
  
@@ -2368,7 +2391,7 @@ index a2fb0af..8f69248 100644
  	Context::DrawRectParameters rectParams;
  	rectParams.mode = drawmode::TRIANGLE_STRIP;
  	rectParams.verticesCount = 4;
-@@ -1848,6 +2121,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
+@@ -1848,6 +2132,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
  		texturedRectSpecial = texturedRectPaletteMod;
  	else
  		texturedRectSpecial = nullptr;

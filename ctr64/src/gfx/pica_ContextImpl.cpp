@@ -1099,6 +1099,12 @@ inline u8 to_u8(float v)
     return (u8)__usat((int)(v * 255.0f + 0.5f), 8);
 }
 
+inline u32 pack_rgba8(const float *c)
+{
+    return (u32)to_u8(c[0]) | ((u32)to_u8(c[1]) << 8) |
+           ((u32)to_u8(c[2]) << 16) | ((u32)to_u8(c[3]) << 24);
+}
+
 /* floorf without the libm call (VFPv2 has no rounding instruction); |v| < 2^31 */
 inline float fast_floor(float v)
 {
@@ -5044,6 +5050,14 @@ bool ContextImplPica::setupCombiner(bool rect)
                     tev[i].func_alpha = GPU_REPLACE;
                     tev[i].scale_alpha = GPU_TEVSCALE_1;
                 }
+            } else if (pr.alpha2_scale_gci != 0) {
+                /* Blending needs alpha2 = alpha1 * K: scale the alpha-test threshold by K so
+                 * alpha2 > ref * K preserves the RDP's cycle-1 compare alpha1 > ref. */
+                const f32 k = pica_cmb::alpha_const(pr.alpha2_scale_gci);
+                if (k <= 0.0f)
+                    return false;
+                const int r = (int)floorf(ref * k * 255.0f);
+                alpha_ref = (u8)(r < 0 ? 0 : r > 255 ? 255 : r);
             }
         }
         break;
@@ -5298,6 +5312,11 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     float guardPl[GB_PLANES][3];
     if (checkGuard)
         guard_planes(m_vp, guardPl);
+    const float maxOx = (fabsf(vs0) + fabsf(vt0)) * invHalfDim + fabsf(offW) + 0.02f;
+    const float maxOy = (fabsf(vs1) + fabsf(vt1)) * invHalfDim + fabsf(offW) + 0.02f;
+    const bool vpInGuard = checkGuard && config.frameBufferEmulation.aspect <= 1 &&
+                           maxOx <= guardPl[0][2] && maxOx <= guardPl[1][2] &&
+                           maxOy <= guardPl[2][2] && maxOy <= guardPl[3][2];
     Ctr64ProfScope vtx_scope(33);
     const bool needColor = (m_kind != Kind::Combiner) || !m_program || m_program->usesShade() || fogUsage != 0;
     const u32 loopCount = compact ? compactCount : p.verticesCount;
@@ -5343,13 +5362,17 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             if (!(w > 1e-4f))
                 wPos = false;
             if (checkGuard) {
-                if (!guardAny && guard_out(guardPl, o)) guardAny = true;
-                if (!farAny && w > GB_WFAR) farAny = true;
+                if (vpInGuard && mod == 0 && s.clip == 0) {
+                    if (w > GB_WFAR) { guardAny = true; farAny = true; }
+                } else {
+                    if (!guardAny && guard_out(guardPl, o)) guardAny = true;
+                    if (!farAny && w > GB_WFAR) farAny = true;
+                }
             }
 
             if (needColor) {
-                const float *col = flatCol ? &s.flat_r : &s.r;
-                o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
+                const u32 rgba = pack_rgba8(flatCol ? &s.flat_r : &s.r);
+                memcpy(o.c, &rgba, 4);
             }
             if (texMode == 1) {
                 o.s0 = s.s; o.t0 = s.t;
@@ -5402,13 +5425,17 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (!(w > 1e-4f)) /* 1/w in the shader: no infinities (float24) */
             wPos = false;
         if (checkGuard) {
-            if (!guardAny && guard_out(guardPl, o)) guardAny = true;
-            if (!farAny && w > GB_WFAR) farAny = true;
+            if (vpInGuard && mod == 0 && s.clip == 0) {
+                if (w > GB_WFAR) { guardAny = true; farAny = true; }
+            } else {
+                if (!guardAny && guard_out(guardPl, o)) guardAny = true;
+                if (!farAny && w > GB_WFAR) farAny = true;
+            }
         }
 
         if (needColor) {
-            const float *col = p.flatColors ? &s.flat_r : &s.r;
-            o.c[0] = to_u8(col[0]); o.c[1] = to_u8(col[1]); o.c[2] = to_u8(col[2]); o.c[3] = to_u8(col[3]);
+            const u32 rgba = pack_rgba8(p.flatColors ? &s.flat_r : &s.r);
+            memcpy(o.c, &rgba, 4);
         }
         if (fogUsage && !hwFog) {
             float fp = (s.z < -s.w && !(mod & MODIFY_Z)) ? (-fogMul + fogOff) : (s.z / s.w * fogMul + fogOff);

@@ -422,6 +422,8 @@ void log_program(u64 mux, u32 cycle_type, u32 cc[2][4], u32 ac[2][4], int ncycle
 
 } // namespace
 
+f32 alpha_const(u8 gci) { return input_value(gci, 3); }
+
 u32 constant(const KRef &k_rgb, const KRef &k_a)
 {
     u32 v = 0;
@@ -512,6 +514,12 @@ void compile(u64 mux, u32 cycle_type, Program &out)
         /* (A - B) * C + COMBINED with A == B or C == 0 leaves alpha1 */
         const bool pass = ac[1][3] == G_GCI_COMBINED && (ac[1][0] == ac[1][1] || ac[1][2] == G_GCI_ZERO);
         out.alpha2_differs = !pass;
+        if (out.alpha2_differs && ac[1][1] == G_GCI_ZERO && ac[1][3] == G_GCI_ZERO) {
+            if (ac[1][0] == G_GCI_COMBINED && arg_of(ac[1][2]).kind == K_CONST && ac[1][2] != G_GCI_NOISE)
+                out.alpha2_scale_gci = (u8)ac[1][2];
+            else if (ac[1][2] == G_GCI_COMBINED && arg_of(ac[1][0]).kind == K_CONST && ac[1][0] != G_GCI_NOISE)
+                out.alpha2_scale_gci = (u8)ac[1][0];
+        }
     }
     if (comb_buf) {
         /* written by stage k, the buffer is visible from stage k + 2: cycle 2's first stage

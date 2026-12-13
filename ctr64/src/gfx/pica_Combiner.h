@@ -56,6 +56,7 @@ struct Program {
      * the TEV output: setupCombiner passes alpha1 through cycle 2 when that matters. */
     s8 cycle2_first = -1;
     bool alpha2_differs = false;
+    u8 alpha2_scale_gci = 0; /* G_GCI_* constant when cycle 2 alpha is alpha1 * K */
 };
 
 /* Compiles the combiner for `mux` in `cycle_type` (G_CYC_*), with GLideN64's parameter
@@ -65,5 +66,8 @@ void compile(u64 mux, u32 cycle_type, Program &out);
 
 /* TEV constant (0xAABBGGRR) with `k_rgb` in rgb and `k_a` in alpha, from the current gDP state. */
 u32 constant(const KRef &k_rgb, const KRef &k_a);
+
+/* Evaluate a single G_GCI_* constant in the alpha channel (0..1). */
+f32 alpha_const(u8 gci);
 
 } // namespace pica_cmb
