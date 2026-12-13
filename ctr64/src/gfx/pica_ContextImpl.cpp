@@ -1542,6 +1542,7 @@ void ContextImplPica::init()
     pica_tc1_reg = -1;
     pica_vpr_bool_bit = -1;
     pica_vpmap_reg = -1;
+    pica_vpt_bool_bit = -1;
     if (m_shader.vertexShader) {
         int loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "proj");
         if (loc >= 0x68 && loc < 0x78)
@@ -1555,6 +1556,9 @@ void ContextImplPica::init()
         if (loc >= 0x68 && loc < 0x78)
             pica_vpr_bool_bit = loc - 0x68;
         pica_vpmap_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpmap");
+        loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "vp_turn");
+        if (loc >= 0x68 && loc < 0x78)
+            pica_vpt_bool_bit = loc - 0x68;
     }
     shaderProgramInit(&m_rectGshShader);
     if (DVLE_s *rv = ctru_dvle(lib, 2)) {
@@ -5151,10 +5155,16 @@ void ContextImplPica::flushRectBatch()
     memcpy(v, m_rbVerts, nv * sizeof(GVtx));
     noteCoverage(v, nv);
     noteDrawnRows(v, nv);
-    if (m_remapViewport && !turned() && pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0)
-        pica_vp_remap(true, m_viewportMap);
-    else
+    const bool vshRemap = !m_remapViewport || (pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0);
+    const bool vshTurn = !turned() || pica_vpt_bool_bit >= 0;
+    if (vshRemap && vshTurn) {
+        if (m_remapViewport)
+            pica_vp_remap(true, m_viewportMap);
+        if (turned())
+            pica_vp_turn(true);
+    } else {
         turnVertices(v, nv);
+    }
     pica_vertex_buffer(v);
     pica_draw_elements(GPU_TRIANGLES, m_quadIdx, count * 6);
 }
@@ -5598,10 +5608,16 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     }
     if (m_enPolyOffset && m_enDepth)
         pica_depth_map(k_depth_scale, poly_off);
-    if (m_remapViewport && !turned() && pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0)
-        pica_vp_remap(true, m_viewportMap);
-    else
+    const bool vshRemap = !m_remapViewport || (pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0);
+    const bool vshTurn = !turned() || pica_vpt_bool_bit >= 0;
+    if (vshRemap && vshTurn) {
+        if (m_remapViewport)
+            pica_vp_remap(true, m_viewportMap);
+        if (turned())
+            pica_vp_turn(true);
+    } else {
         turnVertices(v, count);
+    }
     pica_projective(proj);
     if (vshTex) {
         const float tc0[4] = {usesTex0 ? as0 : 1.0f, usesTex0 ? at0 : 1.0f, usesTex0 ? bs0 : 0.0f, usesTex0 ? bt0 : 0.0f};

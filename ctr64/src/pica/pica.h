@@ -197,6 +197,10 @@ extern int pica_tcx_bool_bit, pica_tc0_reg, pica_tc1_reg;
 void pica_vp_remap(bool on, const float vpmap[4]);
 extern int pica_vpr_bool_bit, pica_vpmap_reg;
 
+/* The next draw only: rotate clip-space (x, y) -> (y, -x) in gfx.v.pica (turned window). */
+void pica_vp_turn(bool on);
+extern int pica_vpt_bool_bit;
+
 /* Hardware fog unit (GPUREG_FOG_MODE): lut computed from N64 (mul, off) over depth [0,1]. */
 void pica_fog(bool on, u32 rgba, float mul, float off);
 

@@ -22,6 +22,7 @@
 .bool proj
 .bool tc_xform
 .bool vp_remap
+.bool vp_turn
 
 .out outpos position
 .out outclr color
@@ -52,6 +53,11 @@
 		mov r4.zw, v0.zw
 	.else
 		mov r4, v0
+	.end
+	ifu vp_turn
+		mov r0.x, r4.y
+		mov r0.y, -r4.x
+		mov r4.xy, r0.xy
 	.end
 	ifu proj
 		rcp r0.x, r4.w
