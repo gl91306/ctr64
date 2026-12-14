@@ -5345,6 +5345,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     const bool needColor = (m_kind != Kind::Combiner) || !m_program || m_program->usesShade() || fogUsage != 0;
     const u32 loopCount = compact ? compactCount : p.verticesCount;
     bool fastVpSnap = false;
+    const Tex *ct = m_drawFbo ? tex(drawFbo().color) : nullptr;
+    const bool noTargetShadow = !ct || ct->sh_gen == ~0u || !needs_shadow(*ct);
     const bool canVpSnap = !g_novpsnap && compact && vpInGuard && !vpz.set && !fogUsage && !p.vertices2 &&
                            (vshTex || persp || (!usesTex0 && !usesTex1)) &&
                            pica_vps_bool_bit >= 0 && pica_vpscale_reg >= 0 && pica_vpoff_reg >= 0 &&
@@ -5352,7 +5354,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
                            (!turned() || pica_vpt_bool_bit >= 0) &&
                            !(m_enPolyOffset && m_enDepth) &&
                            !(m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]) &&
-                           m_shadows.empty() &&
+                           noTargetShadow &&
                            (g_settings.frameskip == 0 || ctr64_frame_cleared) &&
                            (g_noshadelin || m_kind != Kind::Combiner || !m_program || !m_program->usesShade() ||
                             (!g_noproj && pica_proj_bool_bit >= 0 &&
@@ -5377,7 +5379,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             o.z = s.z;
             o.w = s.w;
             if (needColor) {
-                const u32 rgba = pack_rgba8(flatCol ? &s.flat_r : &s.r);
+                const u32 rgba = (!flatCol && s.colorPacked) ? s.packedColor : pack_rgba8(flatCol ? &s.flat_r : &s.r);
                 memcpy(o.c, &rgba, 4);
             }
             if (texMode == 1) {
@@ -5447,7 +5449,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             }
 
             if (needColor) {
-                const u32 rgba = pack_rgba8(flatCol ? &s.flat_r : &s.r);
+                const u32 rgba = (!flatCol && s.colorPacked) ? s.packedColor : pack_rgba8(flatCol ? &s.flat_r : &s.r);
                 memcpy(o.c, &rgba, 4);
             }
             if (texMode == 1) {
@@ -5510,7 +5512,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         }
 
         if (needColor) {
-            const u32 rgba = pack_rgba8(p.flatColors ? &s.flat_r : &s.r);
+            const u32 rgba = (!p.flatColors && s.colorPacked) ? s.packedColor : pack_rgba8(p.flatColors ? &s.flat_r : &s.r);
             memcpy(o.c, &rgba, 4);
         }
         if (fogUsage && !hwFog) {
