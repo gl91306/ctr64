@@ -293,6 +293,7 @@ bool g_novpz;      /* dev switch novpz.txt: the N64 viewport's z scale and trans
 bool g_noproj;     /* dev switch noproj.txt: screen-linear shade by subdivision, not projective draws */
 bool g_nohwfog;    /* dev switch nohwfog.txt: legacy TEV fog instead of PICA200 GPUREG_FOG_MODE */
 bool g_notcx;      /* dev switch notcx.txt: CPU texcoord xform instead of gfx.v.pica */
+bool g_novpsnap;   /* dev switch novpsnap.txt: CPU viewport snap + depth remap instead of gfx.v.pica */
 bool g_nogsh;      /* dev switch nogsh.txt: 4-vtx RectBatch instead of rect.g.pica 2-vtx GSH */
 bool g_noalphaover; /* dev switch noalphaover.txt: alpha blended with the colour's factors (setBlending) */
 bool g_noidxdraw;  /* dev switch noidxdraw.txt: indexed triangle lists drawn as plain lists (A/B) */
@@ -1543,6 +1544,9 @@ void ContextImplPica::init()
     pica_vpr_bool_bit = -1;
     pica_vpmap_reg = -1;
     pica_vpt_bool_bit = -1;
+    pica_vps_bool_bit = -1;
+    pica_vpscale_reg = -1;
+    pica_vpoff_reg = -1;
     if (m_shader.vertexShader) {
         int loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "proj");
         if (loc >= 0x68 && loc < 0x78)
@@ -1559,6 +1563,11 @@ void ContextImplPica::init()
         loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "vp_turn");
         if (loc >= 0x68 && loc < 0x78)
             pica_vpt_bool_bit = loc - 0x68;
+        loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "vp_snap");
+        if (loc >= 0x68 && loc < 0x78)
+            pica_vps_bool_bit = loc - 0x68;
+        pica_vpscale_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpscale");
+        pica_vpoff_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpoff");
     }
     shaderProgramInit(&m_rectGshShader);
     if (DVLE_s *rv = ctru_dvle(lib, 2)) {
@@ -1684,6 +1693,11 @@ void ContextImplPica::init()
     if (FILE *ntx = fopen("sdmc:/3ds/ctr64/notcx.txt", "r")) {
         fclose(ntx);
         g_notcx = true;
+    }
+    g_novpsnap = false;
+    if (FILE *nvps = fopen("sdmc:/3ds/ctr64/novpsnap.txt", "r")) {
+        fclose(nvps);
+        g_novpsnap = true;
     }
     g_nogsh = false;
     if (FILE *ngsh = fopen("sdmc:/3ds/ctr64/nogsh.txt", "r")) {
@@ -5330,7 +5344,59 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     Ctr64ProfScope vtx_scope(33);
     const bool needColor = (m_kind != Kind::Combiner) || !m_program || m_program->usesShade() || fogUsage != 0;
     const u32 loopCount = compact ? compactCount : p.verticesCount;
-    if (compact && !vpz.set && !fogUsage && !p.vertices2 && (vshTex || persp || (!usesTex0 && !usesTex1))) {
+    bool fastVpSnap = false;
+    const bool canVpSnap = !g_novpsnap && compact && vpInGuard && !vpz.set && !fogUsage && !p.vertices2 &&
+                           (vshTex || persp || (!usesTex0 && !usesTex1)) &&
+                           pica_vps_bool_bit >= 0 && pica_vpscale_reg >= 0 && pica_vpoff_reg >= 0 &&
+                           (!m_remapViewport || (pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0)) &&
+                           (!turned() || pica_vpt_bool_bit >= 0) &&
+                           !(m_enPolyOffset && m_enDepth) &&
+                           !(m_tileClamp[0] || m_tileClamp[1] || m_tileClamp[2] || m_tileClamp[3]) &&
+                           m_shadows.empty() &&
+                           (g_settings.frameskip == 0 || ctr64_frame_cleared) &&
+                           (g_noshadelin || m_kind != Kind::Combiner || !m_program || !m_program->usesShade() ||
+                            (!g_noproj && pica_proj_bool_bit >= 0 &&
+                             !static_cast<const PicaCombinerProgram *>(m_program)->tev().uses_tex[1]));
+    if (canVpSnap) {
+        const SPVertex *__restrict verts = p.vertices;
+        const u16 *__restrict order = m_idxOrder.data();
+        const bool flatCol = p.flatColors;
+        const int texMode = !(usesTex0 || usesTex1) ? 0
+                            : vshTex ? (usesTex1 ? 2 : 1)
+                            : (usesTex1 ? 4 : 3);
+        bool ok = true;
+        for (u32 c = 0; c < loopCount; c++) {
+            const SPVertex &s = verts[order[c]];
+            if (__builtin_expect((s.modify | s.clip) != 0 || s.w > GB_WFAR || !(s.w > 1e-4f), 0)) {
+                ok = false;
+                break;
+            }
+            GVtx &o = v[c];
+            o.x = s.x;
+            o.y = s.y;
+            o.z = s.z;
+            o.w = s.w;
+            if (needColor) {
+                const u32 rgba = pack_rgba8(flatCol ? &s.flat_r : &s.r);
+                memcpy(o.c, &rgba, 4);
+            }
+            if (texMode == 1) {
+                o.s0 = s.s; o.t0 = s.t;
+            } else if (texMode == 3) {
+                o.s0 = s.s * as0 + bs0; o.t0 = s.t * at0 + bt0;
+            } else if (texMode == 2) {
+                if (usesTex0) { o.s0 = s.s; o.t0 = s.t; }
+                o.s1 = s.s; o.t1 = s.t;
+            } else if (texMode == 4) {
+                if (usesTex0) { o.s0 = s.s * as0 + bs0; o.t0 = s.t * at0 + bt0; }
+                o.s1 = s.s * as1 + bs1; o.t1 = s.t * at1 + bt1;
+            }
+        }
+        fastVpSnap = ok;
+    }
+    if (fastVpSnap) {
+        /* Handled in gfx.v.pica via vp_snap */
+    } else if (compact && !vpz.set && !fogUsage && !p.vertices2 && (vshTex || persp || (!usesTex0 && !usesTex1))) {
         const SPVertex *__restrict verts = p.vertices;
         const u16 *__restrict order = m_idxOrder.data();
         const bool flatCol = p.flatColors;
@@ -5611,6 +5677,11 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
     const bool vshRemap = !m_remapViewport || (pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0);
     const bool vshTurn = !turned() || pica_vpt_bool_bit >= 0;
     if (vshRemap && vshTurn) {
+        if (fastVpSnap) {
+            const float vpscale[4] = {vs0_4, vs1_4, vt0_4, vt1_4};
+            const float vpoff[4] = {invHalfDimQ, offW, -0.5f, 0.0f};
+            pica_vp_snap(true, vpscale, vpoff);
+        }
         if (m_remapViewport)
             pica_vp_remap(true, m_viewportMap);
         if (turned())

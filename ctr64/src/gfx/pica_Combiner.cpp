@@ -224,6 +224,16 @@ void emit_cycle(u32 A, u32 B, u32 C, u32 D, Chain &ch)
         ch.push(F_MULADD, 3, karg(kref(KRef::K_POSDIFF, A, B)), c, d);
         ch.push(F_MULADD, 3, karg(kref(KRef::K_NEGDIFF, A, B)), c, one_minus(simple(K_PREV)));
         ch.push(F_REPLACE, 1, one_minus(simple(K_PREV)));
+    } else if (B == C && (B == G_GCI_COMBINED || B == G_GCI_COMBINED_ALPHA)) {
+        /* X = (A - B)*B + D without touching the combiner buffer (which COMBINED reads from). */
+        ch.push(F_INTERPOLATE, 3, a, one_minus(b), simple(K_HALF));
+        ch.push(F_MODULATE, 2, simple(K_PREV), b);
+        if (!varying(D))
+            ch.push(F_ADD, 2, simple(K_PREV), karg(kref(KRef::K_HALF, D, 0)));
+        else
+            ch.push(F_MULADD, 3, d, simple(K_HALF), simple(K_PREV));
+        ch.push(F_MULADD, 3, one_minus(b), simple(K_HALF), simple(K_PREV));
+        ch.push(F_SUBTRACT, 2, simple(K_PREV), simple(K_HALF)).scale = 1;
     } else {
         /* General: H = (A - B + 1)/2, J = (D - C + 1)/2, (X + 1)/2 = H*C + J, then expand */
         ch.push(F_INTERPOLATE, 3, a, one_minus(b), simple(K_HALF)).write_buf = true;

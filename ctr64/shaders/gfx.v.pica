@@ -18,11 +18,14 @@
 .fvec u_tc0
 .fvec u_tc1
 .fvec u_vpmap
+.fvec u_vpscale
+.fvec u_vpoff
 
 .bool proj
 .bool tc_xform
 .bool vp_remap
 .bool vp_turn
+.bool vp_snap
 
 .out outpos position
 .out outclr color
@@ -46,13 +49,27 @@
 		mov r2.zw, zeros
 		mov outtc1, v3
 	.end
-	ifu vp_remap
-		mul r4.xy, u_vpmap.xy, v0.xy
-		mul r3.xy, u_vpmap.zw, v0.ww
-		add r4.xy, r4.xy, r3.xy
-		mov r4.zw, v0.zw
+	ifu vp_snap
+		mul r0.xy, u_vpscale.xy, v0.xy
+		mul r3.xy, u_vpscale.zw, v0.ww
+		add r0.xy, r0.xy, r3.xy
+		flr r0.xy, r0.xy
+		mul r5.xy, u_vpoff.xx, r0.xy
+		mul r3.xy, u_vpoff.yy, v0.ww
+		add r5.xy, r5.xy, r3.xy
+		add r0.z, v0.z, v0.w
+		mul r5.z, u_vpoff.z, r0.z
+		mov r5.w, v0.w
 	.else
-		mov r4, v0
+		mov r5, v0
+	.end
+	ifu vp_remap
+		mul r4.xy, u_vpmap.xy, r5.xy
+		mul r3.xy, u_vpmap.zw, r5.ww
+		add r4.xy, r4.xy, r3.xy
+		mov r4.zw, r5.zw
+	.else
+		mov r4, r5
 	.end
 	ifu vp_turn
 		mov r0.x, r4.y

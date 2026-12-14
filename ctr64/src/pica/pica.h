@@ -201,6 +201,10 @@ extern int pica_vpr_bool_bit, pica_vpmap_reg;
 void pica_vp_turn(bool on);
 extern int pica_vpt_bool_bit;
 
+/* The next draw only: viewport snap + depth remap in gfx.v.pica. */
+void pica_vp_snap(bool on, const float vpscale[4], const float vpoff[4]);
+extern int pica_vps_bool_bit, pica_vpscale_reg, pica_vpoff_reg;
+
 /* Hardware fog unit (GPUREG_FOG_MODE): lut computed from N64 (mul, off) over depth [0,1]. */
 void pica_fog(bool on, u32 rgba, float mul, float off);
 

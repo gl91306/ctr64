@@ -60,6 +60,10 @@ static struct {
     /* VSH viewport turn (pica_vp_turn) */
     bool vpt_req, vpt_bool;
 
+    /* VSH viewport snap + depth remap (pica_vp_snap) */
+    bool vps_req, vps_bool, vps_u_valid;
+    float vpscale_u[4], vpoff_u[4];
+
     /* Hardware fog (pica_fog) */
     u32 fog_mode;
     u32 fog_color;
@@ -72,6 +76,7 @@ int pica_tcx_bool_bit = -1;  /* the vertex shader's "tc_xform" bool uniform */
 int pica_tc0_reg = -1, pica_tc1_reg = -1; /* float4 uniform registers c0..c95 */
 int pica_vpr_bool_bit = -1, pica_vpmap_reg = -1; /* "vp_remap" bool + "u_vpmap" float4 */
 int pica_vpt_bool_bit = -1; /* "vp_turn" bool */
+int pica_vps_bool_bit = -1, pica_vpscale_reg = -1, pica_vpoff_reg = -1; /* "vp_snap" + uniforms */
 
 /* ---- reset / framebuffer ------------------------------------------------------------------ */
 
@@ -243,6 +248,8 @@ void pica_bind_program(shaderProgram_s *prog)
     S.vpr_bool = false;
     S.vpmap_valid = false;
     S.vpt_bool = false;
+    S.vps_bool = false;
+    S.vps_u_valid = false;
     S.layout_dirty = true; /* input configuration must follow the program */
 }
 
@@ -357,6 +364,24 @@ void pica_vp_turn(bool on)
     S.vpt_req = on && pica_vpt_bool_bit >= 0;
 }
 
+void pica_vp_snap(bool on, const float vpscale[4], const float vpoff[4])
+{
+    if (!on || pica_vps_bool_bit < 0 || pica_vpscale_reg < 0 || pica_vpoff_reg < 0) {
+        S.vps_req = false;
+        return;
+    }
+    S.vps_req = true;
+    if (!S.vps_u_valid || memcmp(S.vpscale_u, vpscale, 16) != 0) {
+        memcpy(S.vpscale_u, vpscale, 16);
+        pica_uniform4fv(pica_vpscale_reg, S.vpscale_u, 1);
+    }
+    if (!S.vps_u_valid || memcmp(S.vpoff_u, vpoff, 16) != 0) {
+        memcpy(S.vpoff_u, vpoff, 16);
+        pica_uniform4fv(pica_vpoff_reg, S.vpoff_u, 1);
+    }
+    S.vps_u_valid = true;
+}
+
 void pica_fog(bool on, u32 rgba, float mul, float off)
 {
     const u32 mode = on ? (u32)GPU_FOG : 0u;
@@ -409,9 +434,9 @@ void pica_state_prepare_draw(void)
                             (S.target.depth && addr == osConvertVirtToPhys(S.target.depth))),
                        "render feedback unit %d texture %08lx", u, (unsigned long)addr);
         }
-    /* projective draw + VSH texcoord xform + VSH viewport remap/turn: bool uniforms updated together */
+    /* projective draw + VSH texcoord xform + VSH viewport remap/turn/snap: bool uniforms updated together */
     if (S.proj_req != S.proj_bool || S.tcx_req != S.tcx_bool ||
-        S.vpr_req != S.vpr_bool || S.vpt_req != S.vpt_bool) {
+        S.vpr_req != S.vpr_bool || S.vpt_req != S.vpt_bool || S.vps_req != S.vps_bool) {
         const shaderInstance_s *si = S.program ? S.program->vertexShader : NULL;
         u32 b = si ? (si->boolUniforms & si->boolUniformMask) : 0;
         if (S.proj_req && pica_proj_bool_bit >= 0)
@@ -422,11 +447,14 @@ void pica_state_prepare_draw(void)
             b |= BIT(pica_vpr_bool_bit);
         if (S.vpt_req && pica_vpt_bool_bit >= 0)
             b |= BIT(pica_vpt_bool_bit);
+        if (S.vps_req && pica_vps_bool_bit >= 0)
+            b |= BIT(pica_vps_bool_bit);
         GPUCMD_AddWrite(GPUREG_VSH_BOOLUNIFORM, 0x7FFF0000 | b);
         S.proj_bool = S.proj_req;
         S.tcx_bool = S.tcx_req;
         S.vpr_bool = S.vpr_req;
         S.vpt_bool = S.vpt_req;
+        S.vps_bool = S.vps_req;
     }
     if (S.tex_valid[0] && S.proj_req != S.proj_tex) {
         S.tex[0][2] = (S.tex[0][2] & ~GPU_TEXTURE_MODE(7)) | (S.proj_req ? GPU_TEXTURE_MODE(GPU_TEX_PROJECTION) : 0);
@@ -437,6 +465,7 @@ void pica_state_prepare_draw(void)
     S.tcx_req = false;
     S.vpr_req = false;
     S.vpt_req = false;
+    S.vps_req = false;
     if (S.layout_dirty) {
         GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFERS_FORMAT_LOW, S.attr_format, 2);
         GPUCMD_AddMaskedWrite(GPUREG_VSH_INPUTBUFFER_CONFIG, 0xB, 0xA0000000u | (S.attr_count - 1));
@@ -803,6 +832,8 @@ void pica_state_save(void)
 {
     Ssave = S;
     S.vpr_req = false;
+    S.vpt_req = false;
+    S.vps_req = false;
     pica_stencil(false, GPU_ALWAYS, 0); /* internal draws: no stencil (the next game draw sets it again) */
     pica_fog(false, 0, 0, 0);
 }
@@ -887,6 +918,7 @@ void pica_state_restore(void)
     S.tcx_req = Ssave.tcx_req;
     S.vpr_req = Ssave.vpr_req;
     S.vpt_req = Ssave.vpt_req;
+    S.vps_req = Ssave.vps_req;
     S.fog_mode = Ssave.fog_mode;
     if (Ssave.fog_color_valid && (!S.fog_color_valid || S.fog_color != Ssave.fog_color))
         GPUCMD_AddWrite(GPUREG_FOG_COLOR, Ssave.fog_color);
