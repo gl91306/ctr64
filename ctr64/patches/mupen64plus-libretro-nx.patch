@@ -6507,7 +6507,7 @@ index fb51f34..81c36c9 100644
 +}
 +#endif
 diff --git a/custom/mupen64plus-core/main/mupen64plus.ini.h b/custom/mupen64plus-core/main/mupen64plus.ini.h
-index 4d05aa3..148760e 100644
+index 4d05aa3..a900d82 100644
 --- a/custom/mupen64plus-core/main/mupen64plus.ini.h
 +++ b/custom/mupen64plus-core/main/mupen64plus.ini.h
 @@ -2980,7 +2980,7 @@ char inifile[] =
@@ -6537,6 +6537,15 @@ index 4d05aa3..148760e 100644
  "Mempak=Yes\n"
  "Rumble=Yes\n"
  "\n"
+@@ -6184,7 +6184,7 @@ char inifile[] =
+ "CRC=95A80114 E0B72A7F\n"
+ "Players=1\n"
+ "Mempak=Yes\n"
+-"CountPerOp=1\n"
++/* ctr64: CountPerOp=1 dropped (default 2) */
+ "\n"
+ "[617197EF2B6B51E58488C9F6B75F112E]\n"
+ "GoodName=Hard Coded Demo by Silo and Fractal (PD) [a1]\n"
 diff --git a/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c b/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c
 index 15a490f..a085ffa 100644
 --- a/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c
@@ -9621,7 +9630,7 @@ index adcae2d..64625c3 100644
      .inst 0xe7f001f0
      mov    pc, lr
 diff --git a/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c b/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
-index 1e8f261..787e881 100644
+index 1e8f261..72ca74c 100644
 --- a/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
 +++ b/mupen64plus-core/src/device/r4300/new_dynarec/new_dynarec.c
 @@ -55,7 +55,10 @@
@@ -12098,7 +12107,7 @@ index 1e8f261..787e881 100644
    int r=new_recompile_block(vaddr);
    if(r==0) return get_addr(vaddr);
    // Execute in unmapped page, generate pagefault execption
-@@ -2758,28 +4371,241 @@ void *get_addr(u_int vaddr)
+@@ -2758,28 +4371,260 @@ void *get_addr(u_int vaddr)
  // Look up address in hash table first
  void *get_addr_ht(u_int vaddr)
  {
@@ -12234,10 +12243,29 @@ index 1e8f261..787e881 100644
 +  }
 +  return 0;
 +}
++static int ctr64_r32_insn_writes64(u_int w)
++{
++  const u_int op=w>>26;
++  switch(op) {
++    case 0x18: case 0x19: case 0x1a: case 0x1b: case 0x27: case 0x34: case 0x37:
++      return 1;
++    case 0x00:
++      switch(w&63) {
++        case 0x10: case 0x12: /* MFHI MFLO */
++        case 0x14: case 0x16: case 0x17: case 0x1c: case 0x1d: case 0x1e: case 0x1f:
++        case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x38: case 0x3a: case 0x3b:
++        case 0x3c: case 0x3e: case 0x3f: return 1;
++      }
++      return 0;
++    case 0x10: case 0x11: { const u_int rs=(w>>21)&31; return rs==1||rs==5; }
++  }
++  return 0;
++}
 +static u_int ctr64_r32_written(void)
 +{
 +  u_int m=0;
 +  for(int i=0;i<slen;i++) {
++    if(!ctr64_r32_insn_writes64(source[i])) continue;
 +    const int t[2]={rt1[i],rt2[i]};
 +    for(int k=0;k<2;k++) {
 +      if(t[k]>0&&t[k]<32) m|=1u<<t[k];
@@ -12349,7 +12377,7 @@ index 1e8f261..787e881 100644
      }
      return (void*)(((intptr_t)head->addr-(intptr_t)base_addr)+(intptr_t)base_addr_rx);
    }
-@@ -2787,15 +4613,18 @@ void *get_addr_32(u_int vaddr,u_int flags)
+@@ -2787,15 +4632,18 @@ void *get_addr_32(u_int vaddr,u_int flags)
    head=get_dirty(r4300,vaddr,flags);
    if(head!=NULL){
       if(head->reg32==0) {
@@ -12373,7 +12401,7 @@ index 1e8f261..787e881 100644
    int r=new_recompile_block(vaddr);
    if(r==0) return get_addr(vaddr);
    // Execute in unmapped page, generate pagefault execption
-@@ -2811,14 +4640,11 @@ void *get_addr_32(u_int vaddr,u_int flags)
+@@ -2811,14 +4659,11 @@ void *get_addr_32(u_int vaddr,u_int flags)
  static void *check_addr(u_int vaddr)
  {
    struct ll_entry **ht_bin=hash_table[((vaddr>>16)^vaddr)&0xFFFF];
@@ -12393,7 +12421,7 @@ index 1e8f261..787e881 100644
    }
  
    struct r4300_core* r4300 = &g_dev.r4300;
-@@ -2826,22 +4652,18 @@ static void *check_addr(u_int vaddr)
+@@ -2826,22 +4671,18 @@ static void *check_addr(u_int vaddr)
    head=get_clean(r4300,vaddr,~0);
    if(head!=NULL){
      if((((uintptr_t)head->addr-(uintptr_t)out)<<(32-TARGET_SIZE_2))>0x60000000+(MAX_OUTPUT_BLOCK_SIZE<<(32-TARGET_SIZE_2))) {
@@ -12428,7 +12456,7 @@ index 1e8f261..787e881 100644
        }
        return head->addr;
      }
-@@ -2849,6 +4671,157 @@ static void *check_addr(u_int vaddr)
+@@ -2849,6 +4690,157 @@ static void *check_addr(u_int vaddr)
    return NULL;
  }
  
@@ -12586,7 +12614,7 @@ index 1e8f261..787e881 100644
  // This is called when we write to a compiled block (see do_invstub)
  static void invalidate_page(u_int page)
  {
-@@ -2856,6 +4829,10 @@ static void invalidate_page(u_int page)
+@@ -2856,6 +4848,10 @@ static void invalidate_page(u_int page)
    struct ll_entry *next;
    head=jump_in[page];
    jump_in[page]=0;
@@ -12597,7 +12625,7 @@ index 1e8f261..787e881 100644
    while(head!=NULL) {
      inv_debug("INVALIDATE: %x\n",head->vaddr);
      remove_hash(head->vaddr);
-@@ -2869,7 +4846,11 @@ static void invalidate_page(u_int page)
+@@ -2869,7 +4865,11 @@ static void invalidate_page(u_int page)
      inv_debug("INVALIDATE: kill pointer to %x (%x)\n",head->vaddr,(intptr_t)head->addr);
        uintptr_t host_addr=(intptr_t)kill_pointer(head->addr);
      #if NEW_DYNAREC == NEW_DYNAREC_ARM
@@ -12609,7 +12637,7 @@ index 1e8f261..787e881 100644
      #else
        /* avoid unused variable warning */
        (void)host_addr;
-@@ -2880,8 +4861,42 @@ static void invalidate_page(u_int page)
+@@ -2880,8 +4880,42 @@ static void invalidate_page(u_int page)
    }
  }
  
@@ -12652,7 +12680,7 @@ index 1e8f261..787e881 100644
    u_int page;
    page=block^0x80000;
    if(block<0x100000&&page>262143&&g_dev.r4300.cp0.tlb.LUT_r[block]) page=(g_dev.r4300.cp0.tlb.LUT_r[block]^0x80000000)>>12;
-@@ -2902,11 +4917,22 @@ void invalidate_block(u_int block)
+@@ -2902,11 +4936,22 @@ void invalidate_block(u_int block)
      }
      if((signed int)head->vaddr>=(signed int)0xC0000000) {
        assert(page<2048);
@@ -12675,7 +12703,7 @@ index 1e8f261..787e881 100644
      }
      else if((signed int)head->vaddr>=(signed int)0x80800000) {
        assert(page>=2048);
-@@ -2924,9 +4950,13 @@ void invalidate_block(u_int block)
+@@ -2924,9 +4969,13 @@ void invalidate_block(u_int block)
      head=head->next;
    }
  
@@ -12689,7 +12717,7 @@ index 1e8f261..787e881 100644
    // Invalidate the adjacent pages if a block crosses a 4K boundary
    while(first<page) {
      invalidate_page(first);
-@@ -2943,6 +4973,11 @@ void invalidate_block(u_int block)
+@@ -2943,6 +4992,11 @@ void invalidate_block(u_int block)
    if(block<0x100000) {
      g_dev.r4300.cached_interp.invalid_code[block]=1;
    }
@@ -12701,7 +12729,7 @@ index 1e8f261..787e881 100644
    // If there is a valid TLB entry for this page, remove write protect
    if(block<0x100000&&g_dev.r4300.cp0.tlb.LUT_w[block]) {
      assert(g_dev.r4300.cp0.tlb.LUT_r[block]==g_dev.r4300.cp0.tlb.LUT_w[block]);
-@@ -2953,7 +4988,44 @@ void invalidate_block(u_int block)
+@@ -2953,7 +5007,44 @@ void invalidate_block(u_int block)
    }
    else if(block>=0x80000&&block<0x80800) g_dev.r4300.new_dynarec_hot_state.memory_map[block]=((uintptr_t)g_dev.rdram.dram-(uintptr_t)0x80000000)>>2;
    #ifdef USE_MINI_HT
@@ -12746,7 +12774,7 @@ index 1e8f261..787e881 100644
    #endif
  }
  
-@@ -2961,6 +5033,11 @@ void invalidate_block(u_int block)
+@@ -2961,6 +5052,11 @@ void invalidate_block(u_int block)
  // Anything could have changed, so invalidate everything.
  static void invalidate_all_pages(void)
  {
@@ -12758,7 +12786,7 @@ index 1e8f261..787e881 100644
    u_int page;
    for(page=0;page<4096;page++)
      invalidate_page(page);
-@@ -2976,12 +5053,19 @@ static void invalidate_all_pages(void)
+@@ -2976,12 +5072,19 @@ static void invalidate_all_pages(void)
    #endif
    #ifdef USE_MINI_HT
    memset(g_dev.r4300.new_dynarec_hot_state.mini_ht,-1,sizeof(g_dev.r4300.new_dynarec_hot_state.mini_ht));
@@ -12779,7 +12807,7 @@ index 1e8f261..787e881 100644
          g_dev.r4300.new_dynarec_hot_state.memory_map[page]|=WRITE_PROTECT; // Write protect
      }
      else g_dev.r4300.new_dynarec_hot_state.memory_map[page]=(uintptr_t)-1;
-@@ -2996,14 +5080,25 @@ void invalidate_cached_code_new_dynarec(struct r4300_core* r4300, uint32_t addre
+@@ -2996,14 +5099,25 @@ void invalidate_cached_code_new_dynarec(struct r4300_core* r4300, uint32_t addre
      size_t begin;
      size_t end;
  
@@ -12805,7 +12833,7 @@ index 1e8f261..787e881 100644
  
          for(i = begin; i <= end; ++i) {
              if(r4300->cached_interp.invalid_code[i] == 0) {
-@@ -3065,11 +5160,9 @@ void clean_blocks(u_int page)
+@@ -3065,11 +5179,9 @@ void clean_blocks(u_int page)
                struct ll_entry *clean_head=ll_add_32(jump_in+ppage,head->vaddr,head->reg32,head->clean_addr,head->clean_addr,head->start,head->copy,head->length);
                struct ll_entry **ht_bin=hash_table[((head->vaddr>>16)^head->vaddr)&0xFFFF];
                if(!head->reg32) {
@@ -12820,7 +12848,7 @@ index 1e8f261..787e881 100644
                  }
                }
              }
-@@ -3092,17 +5185,35 @@ void* cop1_unusable(void)
+@@ -3092,17 +5204,35 @@ void* cop1_unusable(void)
      return get_addr_ht(state->pcaddr);
  }
  
@@ -12857,7 +12885,7 @@ index 1e8f261..787e881 100644
      {
          for(int i=0;i<32;i++)
          {
-@@ -3692,7 +5803,7 @@ static void delayslot_alloc(struct regstat *current,int i)
+@@ -3692,7 +5822,7 @@ static void delayslot_alloc(struct regstat *current,int i)
      case SPAN:
        assem_debug("jump in the delay slot.  this shouldn't happen.");//exit(1);
        DebugMessage(M64MSG_VERBOSE, "Disabled speculative precompilation");
@@ -12866,7 +12894,7 @@ index 1e8f261..787e881 100644
        ccadj[i-1]+=1;
        break;
      case IMM16:
-@@ -3794,9 +5905,56 @@ static void pagespan_alloc(struct regstat *current,int i)
+@@ -3794,9 +5924,56 @@ static void pagespan_alloc(struct regstat *current,int i)
  }
  
  /**** Assembler utils ****/
@@ -12924,7 +12952,7 @@ index 1e8f261..787e881 100644
    for(hr=0;hr<HOST_REGS;hr++) {
      if(hr!=EXCLUDE_REG) {
        if(pre[hr]!=entry[hr]) {
-@@ -3807,8 +5965,8 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
+@@ -3807,8 +5984,8 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
                  if(!((u>>pre[hr])&1)) {
                    emit_storereg(pre[hr],hr);
                    if( ((is32>>pre[hr])&1) && !((uu>>pre[hr])&1) ) {
@@ -12935,7 +12963,7 @@ index 1e8f261..787e881 100644
                    }
                  }
                }else{
-@@ -3839,13 +5997,18 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
+@@ -3839,13 +6016,18 @@ static void wb_invalidate(signed char pre[],signed char entry[],uint64_t dirty,u
        }
      }
    }
@@ -12955,7 +12983,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG) {
        if(((i_regmap[hr]&63)>0)&&((i_regmap[hr]&63)<CSREG)) {
          if((i_dirty>>hr)&1) {
-@@ -3853,11 +6016,11 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
+@@ -3853,11 +6035,11 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
              emit_storereg(i_regmap[hr],hr);
              if(((i_is32>>i_regmap[hr])&1)) {
                #ifdef DESTRUCTIVE_WRITEBACK
@@ -12971,7 +12999,7 @@ index 1e8f261..787e881 100644
                #endif
              }
            }else{
-@@ -3873,7 +6036,7 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
+@@ -3873,7 +6055,7 @@ static void wb_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty)
  
  // Write out dirty registers that we need to reload (pair with load_needed_regs)
  // This writes the registers not written by store_regs_bt
@@ -12980,7 +13008,7 @@ index 1e8f261..787e881 100644
  {
    int hr;
    int t=(addr-start)>>2;
-@@ -3886,11 +6049,11 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
+@@ -3886,11 +6068,11 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
                emit_storereg(i_regmap[hr],hr);
                if(((i_is32>>i_regmap[hr])&1)) {
                  #ifdef DESTRUCTIVE_WRITEBACK
@@ -12996,7 +13024,7 @@ index 1e8f261..787e881 100644
                  #endif
                }
              }else{
-@@ -3910,18 +6073,22 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
+@@ -3910,18 +6092,22 @@ static void wb_needed_dirtys(signed char i_regmap[],uint64_t i_is32,uint64_t i_d
  // This is useful where we have a 32-bit value in a register, and want to
  // keep it in a 32-bit register, but can't guarantee that it won't be read
  // as a 64-bit value later.
@@ -13022,7 +13050,7 @@ index 1e8f261..787e881 100644
              }
            }
          }
-@@ -3934,7 +6101,11 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
+@@ -3934,7 +6120,11 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
  {
    //if(dirty_pre==dirty) return;
    int hr,reg;
@@ -13034,7 +13062,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG) {
        reg=pre[hr];
        if(((~u)>>(reg&63))&1) {
-@@ -3943,8 +6114,8 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
+@@ -3943,8 +6133,8 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
              if(reg<64) {
                emit_storereg(reg,hr);
                if( ((is32_pre&~uu)>>reg)&1 ) {
@@ -13045,7 +13073,7 @@ index 1e8f261..787e881 100644
                }
              } else {
                emit_storereg(reg,hr);
-@@ -3958,18 +6129,22 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
+@@ -3958,18 +6148,22 @@ static void wb_valid(signed char pre[],signed char entry[],u_int dirty_pre,u_int
  #endif
  
  // Write out a single register
@@ -13071,7 +13099,7 @@ index 1e8f261..787e881 100644
              }
            }else{
              emit_storereg(r|64,hr);
-@@ -3981,7 +6156,7 @@ static void wb_register(signed char r,signed char regmap[],uint64_t dirty,uint64
+@@ -3981,7 +6175,7 @@ static void wb_register(signed char r,signed char regmap[],uint64_t dirty,uint64
  }
  
  // Store dirty registers prior to branch
@@ -13080,7 +13108,7 @@ index 1e8f261..787e881 100644
  {
    if(internal_branch(i_is32,addr))
    {
-@@ -3997,11 +6172,11 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
+@@ -3997,11 +6191,11 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
                    emit_storereg(i_regmap[hr],hr);
                    if(((i_is32>>i_regmap[hr])&1) && !((unneeded_reg_upper[t]>>i_regmap[hr])&1)) {
                      #ifdef DESTRUCTIVE_WRITEBACK
@@ -13096,7 +13124,7 @@ index 1e8f261..787e881 100644
                      #endif
                    }
                  }
-@@ -4024,7 +6199,7 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
+@@ -4024,7 +6218,7 @@ static void store_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirt
  }
  
  // Load all needed registers for branch target
@@ -13105,7 +13133,7 @@ index 1e8f261..787e881 100644
  {
    //if(addr>=start && addr<(start+slen*4))
    if(internal_branch(i_is32,addr))
-@@ -4064,7 +6239,7 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
+@@ -4064,7 +6258,7 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
            if((i_is32>>(regs[t].regmap_entry[hr]&63))&1) {
              int lr=get_reg(regs[t].regmap_entry,regs[t].regmap_entry[hr]-64);
              if(lr<0) {
@@ -13114,7 +13142,7 @@ index 1e8f261..787e881 100644
              }
              else
              {
-@@ -4079,7 +6254,7 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
+@@ -4079,7 +6273,7 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
          else if((i_is32>>(regs[t].regmap_entry[hr]&63))&1) {
            int lr=get_reg(regs[t].regmap_entry,regs[t].regmap_entry[hr]-64);
            if(lr<0) {
@@ -13123,7 +13151,7 @@ index 1e8f261..787e881 100644
            }
            else
            {
-@@ -4097,6 +6272,54 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
+@@ -4097,6 +6291,54 @@ static void load_regs_bt(signed char i_regmap[],uint64_t i_is32,uint64_t i_dirty
  static void load_regs(signed char entry[],signed char regmap[],int is32,int rs1,int rs2)
  {
    int hr;
@@ -13178,7 +13206,7 @@ index 1e8f261..787e881 100644
    // Load 32-bit regs
    for(hr=0;hr<HOST_REGS;hr++) {
      if(hr!=EXCLUDE_REG&&regmap[hr]>=0) {
-@@ -4126,7 +6349,7 @@ static void load_regs(signed char entry[],signed char regmap[],int is32,int rs1,
+@@ -4126,7 +6368,7 @@ static void load_regs(signed char entry[],signed char regmap[],int is32,int rs1,
              if(lr>=0)
                emit_sarimm(lr,31,hr);
              else
@@ -13187,7 +13215,7 @@ index 1e8f261..787e881 100644
            }
            else
            {
-@@ -4143,7 +6366,11 @@ static void load_consts(signed char pre[],signed char regmap[],int is32,int i)
+@@ -4143,7 +6385,11 @@ static void load_consts(signed char pre[],signed char regmap[],int is32,int i)
  {
    int hr;
    // Load 32-bit regs
@@ -13199,7 +13227,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG&&regmap[hr]>=0) {
        //if(entry[hr]!=regmap[hr]) {
        if(i==0||!((regs[i-1].isconst>>hr)&1)||pre[hr]!=regmap[hr]||bt[i]) {
-@@ -4162,7 +6389,11 @@ static void load_consts(signed char pre[],signed char regmap[],int is32,int i)
+@@ -4162,7 +6408,11 @@ static void load_consts(signed char pre[],signed char regmap[],int is32,int i)
      }
    }
    // Load 64-bit regs
@@ -13211,7 +13239,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG&&regmap[hr]>=0) {
        //if(entry[hr]!=regmap[hr]) {
        if(i==0||!((regs[i-1].isconst>>hr)&1)||pre[hr]!=regmap[hr]||bt[i]) {
-@@ -4194,7 +6425,11 @@ static void load_all_consts(signed char regmap[],int is32,u_int dirty,u_int isco
+@@ -4194,7 +6444,11 @@ static void load_all_consts(signed char regmap[],int is32,u_int dirty,u_int isco
  {
    int hr;
    // Load 32-bit regs
@@ -13223,7 +13251,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG&&regmap[hr]>=0&&((dirty>>hr)&1)) {
        if(((isconst>>hr)&1)&&regmap[hr]<64&&regmap[hr]>0) {
          int value=constmap[i][hr];
-@@ -4208,7 +6443,11 @@ static void load_all_consts(signed char regmap[],int is32,u_int dirty,u_int isco
+@@ -4208,7 +6462,11 @@ static void load_all_consts(signed char regmap[],int is32,u_int dirty,u_int isco
      }
    }
    // Load 64-bit regs
@@ -13235,7 +13263,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG&&regmap[hr]>=0&&((dirty>>hr)&1)) {
        if(((isconst>>hr)&1)&&regmap[hr]>64) {
          if((is32>>(regmap[hr]&63))&1) {
-@@ -4297,7 +6536,7 @@ static void load_regs_entry(int t)
+@@ -4297,7 +6555,7 @@ static void load_regs_entry(int t)
        if((regs[t].was32>>(regs[t].regmap_entry[hr]&63))&1) {
          int lr=get_reg(regs[t].regmap_entry,regs[t].regmap_entry[hr]-64);
          if(lr<0) {
@@ -13244,7 +13272,7 @@ index 1e8f261..787e881 100644
          }
          else
          {
-@@ -4317,7 +6556,11 @@ static void load_regs_entry(int t)
+@@ -4317,7 +6575,11 @@ static void load_regs_entry(int t)
  static void loop_preload(signed char pre[],signed char entry[])
  {
    int hr;
@@ -13256,7 +13284,7 @@ index 1e8f261..787e881 100644
      if(hr!=EXCLUDE_REG) {
        if(pre[hr]!=entry[hr]) {
          if(entry[hr]>=0) {
-@@ -4548,6 +6791,21 @@ static void do_cc(int i,signed char i_regmap[],int *adj,int addr,int taken,int i
+@@ -4548,6 +6810,21 @@ static void do_cc(int i,signed char i_regmap[],int *adj,int addr,int taken,int i
      *adj=0;
    }
    count=ccadj[i];
@@ -13278,7 +13306,7 @@ index 1e8f261..787e881 100644
    if(taken==TAKEN && i==(ba[i]-start)>>2 && source[i+1]==0) {
      // Idle loop
      idle=(intptr_t)out;
-@@ -4974,6 +7232,32 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
+@@ -4974,6 +7251,32 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
    int rth=get_reg(i_regs->regmap,target|64);
    int rt=get_reg(i_regs->regmap,target);
  
@@ -13311,7 +13339,7 @@ index 1e8f261..787e881 100644
  #if NEW_DYNAREC <= NEW_DYNAREC_X64
    if(addr_const)
      emit_writeword_imm(addr_const,(intptr_t)&g_dev.r4300.new_dynarec_hot_state.address);
-@@ -5104,20 +7388,35 @@ static void do_writestub(int n)
+@@ -5104,20 +7407,35 @@ static void do_writestub(int n)
    emit_writeword(addr,(intptr_t)&g_dev.r4300.new_dynarec_hot_state.address);
  
    intptr_t ftable=0;
@@ -13347,7 +13375,7 @@ index 1e8f261..787e881 100644
      emit_writeword(rt,(intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword);
      emit_writeword(r?rth:rt,((intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword)+4);
    }
-@@ -5140,6 +7439,13 @@ static void do_writestub(int n)
+@@ -5140,6 +7458,13 @@ static void do_writestub(int n)
      emit_writeword(r?rth:rt,((intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword)+4);
    }
  
@@ -13361,7 +13389,7 @@ index 1e8f261..787e881 100644
    int cc=get_reg(i_regmap,CCREG);
    if(cc>=0) {
      emit_storereg(CCREG,cc);
-@@ -5177,6 +7483,21 @@ static void do_writestub(int n)
+@@ -5177,6 +7502,21 @@ static void do_writestub(int n)
    emit_jmp(stubs[n][2]); // return address
  }
  
@@ -13383,7 +13411,7 @@ index 1e8f261..787e881 100644
  static void inline_writestub(int type, int i, u_int addr_const, char addr, struct regstat *i_regs, int target, int adj, u_int reglist)
  {
    assem_debug("inline_writestub");
-@@ -5184,6 +7505,40 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
+@@ -5184,6 +7524,40 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
    int rt=get_reg(i_regs->regmap,target);
    assert(rt>=0);
  
@@ -13424,7 +13452,7 @@ index 1e8f261..787e881 100644
  #if NEW_DYNAREC <= NEW_DYNAREC_X64
    if(addr_const)
      emit_writeword_imm(addr_const,(intptr_t)&g_dev.r4300.new_dynarec_hot_state.address);
-@@ -5195,20 +7550,37 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
+@@ -5195,20 +7569,37 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
    }
  
    intptr_t ftable=0;
@@ -13462,7 +13490,7 @@ index 1e8f261..787e881 100644
      emit_writeword(rt,(intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword);
      emit_writeword(target?rth:rt,((intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword)+4);
    }
-@@ -5231,6 +7603,14 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
+@@ -5231,6 +7622,14 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
      emit_writeword(target?rth:rt,((intptr_t)&g_dev.r4300.new_dynarec_hot_state.wdword)+4);
    }
  
@@ -13477,7 +13505,7 @@ index 1e8f261..787e881 100644
    int cc=get_reg(i_regs->regmap,CCREG);
    if(cc>=0) {
      emit_storereg(CCREG,cc);
-@@ -5271,6 +7651,10 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
+@@ -5271,6 +7670,10 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
    if(cc>=0) {
      emit_loadreg(CCREG,cc);
    }
@@ -13488,7 +13516,7 @@ index 1e8f261..787e881 100644
  }
  
  /**** Assemble ****/
-@@ -5286,6 +7670,14 @@ static void cop0_assemble(int i,struct regstat *i_regs)
+@@ -5286,6 +7689,14 @@ static void cop0_assemble(int i,struct regstat *i_regs)
      if(rt1[i]) {
        signed char t=get_reg(i_regs->regmap,rt1[i]);
        char copr=(source[i]>>11)&0x1f;
@@ -13503,7 +13531,7 @@ index 1e8f261..787e881 100644
        if(t>=0) {
          reglist&=~(1<<t);
  
-@@ -5318,6 +7710,47 @@ static void cop0_assemble(int i,struct regstat *i_regs)
+@@ -5318,6 +7729,47 @@ static void cop0_assemble(int i,struct regstat *i_regs)
      signed char s=get_reg(i_regs->regmap,rs1[i]);
      char copr=(source[i]>>11)&0x1f;
      assert(s>=0);
@@ -13551,7 +13579,7 @@ index 1e8f261..787e881 100644
  
      emit_writeword(s,(uintptr_t)&g_dev.r4300.new_dynarec_hot_state.rt);
  
-@@ -5361,6 +7794,9 @@ static void cop0_assemble(int i,struct regstat *i_regs)
+@@ -5361,6 +7813,9 @@ static void cop0_assemble(int i,struct regstat *i_regs)
          emit_loadreg(CCREG,cc);
        }
      }
@@ -13561,7 +13589,7 @@ index 1e8f261..787e881 100644
  
      cop1_usable=0;
    }
-@@ -5451,32 +7887,56 @@ static void cop1_assemble(int i,struct regstat *i_regs)
+@@ -5451,32 +7906,56 @@ static void cop1_assemble(int i,struct regstat *i_regs)
    if (opcode2[i]==0) { // MFC1
      signed char tl=get_reg(i_regs->regmap,rt1[i]);
      if(tl>=0) {
@@ -13628,7 +13656,7 @@ index 1e8f261..787e881 100644
    }
    else if (opcode2[i]==2) // CFC1
    {
-@@ -5501,8 +7961,11 @@ static void cop1_assemble(int i,struct regstat *i_regs)
+@@ -5501,8 +7980,11 @@ static void cop1_assemble(int i,struct regstat *i_regs)
      assert(sl>=0);
      if(copr==31)
      {
@@ -13641,7 +13669,7 @@ index 1e8f261..787e881 100644
        set_rounding_mode(sl,temp);
      }
    }
-@@ -5510,6 +7973,23 @@ static void cop1_assemble(int i,struct regstat *i_regs)
+@@ -5510,6 +7992,23 @@ static void cop1_assemble(int i,struct regstat *i_regs)
  
  static void alu_assemble(int i,struct regstat *i_regs)
  {
@@ -13665,7 +13693,7 @@ index 1e8f261..787e881 100644
    if(opcode2[i]>=0x20&&opcode2[i]<=0x23) { // ADD/ADDU/SUB/SUBU
      if(rt1[i]) {
        signed char s1,s2,t;
-@@ -5899,11 +8379,18 @@ static void imm16_assemble(int i,struct regstat *i_regs)
+@@ -5899,11 +8398,18 @@ static void imm16_assemble(int i,struct regstat *i_regs)
        sl=get_reg(i_regs->regmap,rs1[i]);
        if(tl>=0) {
          if(rs1[i]) {
@@ -13686,7 +13714,7 @@ index 1e8f261..787e881 100644
            else {
              emit_addimm(sl,imm[i],tl);
            }
-@@ -6123,15 +8610,21 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
+@@ -6123,15 +8629,21 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
        th=get_reg(i_regs->regmap,rt1[i]|64);
        sl=get_reg(i_regs->regmap,rs1[i]);
        if(th>=0||tl>=0){
@@ -13716,7 +13744,7 @@ index 1e8f261..787e881 100644
        }
      }
    }
-@@ -6143,13 +8636,16 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
+@@ -6143,13 +8655,16 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
        th=get_reg(i_regs->regmap,rt1[i]|64);
        sh=get_reg(i_regs->regmap,rs1[i]|64);
        if(tl>=0){
@@ -13734,7 +13762,7 @@ index 1e8f261..787e881 100644
        }
      }
    }
-@@ -6160,12 +8656,15 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
+@@ -6160,12 +8675,15 @@ static void shiftimm_assemble(int i,struct regstat *i_regs)
        tl=get_reg(i_regs->regmap,rt1[i]);
        sh=get_reg(i_regs->regmap,rs1[i]|64);
        if(tl>=0){
@@ -13750,7 +13778,7 @@ index 1e8f261..787e881 100644
        }
      }
    }
-@@ -6465,7 +8964,7 @@ static void store_assemble(int i,struct regstat *i_regs)
+@@ -6465,7 +8983,7 @@ static void store_assemble(int i,struct regstat *i_regs)
        }
      }
  
@@ -13759,7 +13787,7 @@ index 1e8f261..787e881 100644
        #ifdef DESTRUCTIVE_SHIFT
        // The x86 shift operation is 'destructive'; it overwrites the
        // source register, so we need to make a copy first and use that.
-@@ -6835,13 +9334,34 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
+@@ -6835,13 +9353,34 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
      cop1_usable=1;
    }
    if (opcode[i]==0x39) { // SWC1 (get float address)
@@ -13799,7 +13827,7 @@ index 1e8f261..787e881 100644
    }
  
  #ifndef INTERPRET_C1LS
-@@ -6909,7 +9429,7 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
+@@ -6909,7 +9448,7 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
        emit_writedword_indexed_tlb(th,tl,0,addr,map);
      }
  
@@ -13808,7 +13836,7 @@ index 1e8f261..787e881 100644
        if (opcode[i]==0x39||opcode[i]==0x3D) { // SWC1/SDC1
          #ifdef DESTRUCTIVE_SHIFT
          addr=temp;
-@@ -6947,13 +9467,29 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
+@@ -6947,13 +9486,29 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
  #endif
  
    if (opcode[i]==0x31) { // LWC1 (write float)
@@ -13843,7 +13871,7 @@ index 1e8f261..787e881 100644
    }
  }
  
-@@ -8706,10 +11242,251 @@ static void pagespan_ds(void)
+@@ -8706,10 +11261,251 @@ static void pagespan_ds(void)
  #ifdef HAVE_LIBNX
  ALIGN(4096, char jit_memory[33554432]) __attribute__((section(".text")));
  #endif
@@ -14095,7 +14123,7 @@ index 1e8f261..787e881 100644
  
  #if defined(RECOMPILER_DEBUG) && !defined(RECOMP_DBG)
    recomp_dbg_init();
-@@ -8768,8 +11545,15 @@ void new_dynarec_init(void)
+@@ -8768,8 +11564,15 @@ void new_dynarec_init(void)
    base_addr_rx = base_addr;
  #endif
  #elif NEW_DYNAREC == NEW_DYNAREC_ARM
@@ -14111,7 +14139,7 @@ index 1e8f261..787e881 100644
    base_addr = g_dev.r4300.extra_memory;
    base_addr_rx = base_addr;
  #else
-@@ -8798,9 +11582,15 @@ void new_dynarec_init(void)
+@@ -8798,9 +11601,15 @@ void new_dynarec_init(void)
    int n;
    for(n=0x80000;n<0x80800;n++)
      g_dev.r4300.cached_interp.invalid_code[n]=1;
@@ -14129,7 +14157,7 @@ index 1e8f261..787e881 100644
    memset(restore_candidate,0,sizeof(restore_candidate));
    copy_size=0;
    expirep=16384; // Expiry pointer, +2 blocks
-@@ -8810,8 +11600,14 @@ void new_dynarec_init(void)
+@@ -8810,8 +11619,14 @@ void new_dynarec_init(void)
    // Copy this into local area so we don't have to put it in every literal pool
    g_dev.r4300.new_dynarec_hot_state.invc_ptr=g_dev.r4300.cached_interp.invalid_code;
  #endif
@@ -14145,7 +14173,7 @@ index 1e8f261..787e881 100644
  #else
    stop_after_jal=1;
  #endif
-@@ -8826,6 +11622,15 @@ void new_dynarec_init(void)
+@@ -8826,6 +11641,15 @@ void new_dynarec_init(void)
  
    tlb_speed_hacks();
    arch_init();
@@ -14161,7 +14189,7 @@ index 1e8f261..787e881 100644
  }
  
  void new_dynarec_cleanup(void)
-@@ -8835,6 +11640,18 @@ void new_dynarec_cleanup(void)
+@@ -8835,6 +11659,18 @@ void new_dynarec_cleanup(void)
  #endif
  
    int n;
@@ -14180,7 +14208,7 @@ index 1e8f261..787e881 100644
    for(n=0;n<4096;n++) ll_clear(jump_in+n);
    for(n=0;n<4096;n++) ll_clear(jump_out+n);
    for(n=0;n<4096;n++) ll_clear(jump_dirty+n);
-@@ -8844,6 +11661,8 @@ void new_dynarec_cleanup(void)
+@@ -8844,6 +11680,8 @@ void new_dynarec_cleanup(void)
      VirtualFree(base_addr, 0, MEM_RELEASE);
    #elif NEW_DYNAREC == NEW_DYNAREC_ARM64 && CACHE_ADDR!=FIXED_CACHE_ADDR
      if (munmap (base_addr_rx, 1<<TARGET_SIZE_2) < 0) {DebugMessage(M64MSG_ERROR, "munmap() failed");}
@@ -14189,7 +14217,7 @@ index 1e8f261..787e881 100644
    #else
      mprotect(base_addr, 1<<TARGET_SIZE_2, PROT_READ | PROT_WRITE);
    #endif
-@@ -8853,6 +11672,605 @@ void new_dynarec_cleanup(void)
+@@ -8853,6 +11691,605 @@ void new_dynarec_cleanup(void)
  #endif
  }
  
@@ -14795,7 +14823,7 @@ index 1e8f261..787e881 100644
  int new_recompile_block(int addr)
  {
  #if defined(RECOMPILER_DEBUG) && !defined(RECOMP_DBG)
-@@ -8903,8 +12321,20 @@ int new_recompile_block(int addr)
+@@ -8903,8 +12340,20 @@ int new_recompile_block(int addr)
    }
    else {
      //DebugMessage(M64MSG_VERBOSE, "Compile at bogus memory address: %x ", (int)addr);
@@ -14816,7 +14844,7 @@ index 1e8f261..787e881 100644
    }
  
    /* Pass 1: disassemble */
-@@ -8925,6 +12355,7 @@ int new_recompile_block(int addr)
+@@ -8925,6 +12374,7 @@ int new_recompile_block(int addr)
    //DebugMessage(M64MSG_VERBOSE, "addr = %x source = %x %x", addr,source,source[0]);
  
    /* Pass 1 disassembly */
@@ -14824,7 +14852,7 @@ index 1e8f261..787e881 100644
  
    for(i=0;!done;i++) {
      bt[i]=0;likely[i]=0;ooo[i]=0;op2=0;
-@@ -9429,7 +12860,7 @@ int new_recompile_block(int addr)
+@@ -9429,7 +12879,7 @@ int new_recompile_block(int addr)
          // Stop if we're compiling junk
          if(type==UJUMP||type==CJUMP||type==SJUMP||type==RJUMP||type==FJUMP)
          {
@@ -14833,7 +14861,7 @@ index 1e8f261..787e881 100644
            itype[i]=NOP;
            DebugMessage(M64MSG_VERBOSE, "Disabled speculative precompilation");
          }
-@@ -9440,22 +12871,71 @@ int new_recompile_block(int addr)
+@@ -9440,22 +12890,71 @@ int new_recompile_block(int addr)
          if((source[i+1]&0xfc00003f)==0x0d) done=1;
        }
        // Don't recompile stuff that's already compiled
@@ -14906,7 +14934,7 @@ index 1e8f261..787e881 100644
    if(itype[i-1]==UJUMP||itype[i-1]==CJUMP||itype[i-1]==SJUMP||itype[i-1]==RJUMP||itype[i-1]==FJUMP) {
      if(start+i*4==pagelimit) {
        itype[i-1]=SPAN;
-@@ -9464,13 +12944,20 @@ int new_recompile_block(int addr)
+@@ -9464,13 +12963,20 @@ int new_recompile_block(int addr)
    assert(slen>0);
  
    /* Pass 2 - Register dependencies and branch targets */
@@ -14928,7 +14956,7 @@ index 1e8f261..787e881 100644
    current.dirty=0;
    current.u=unneeded_reg[0];
    current.uu=unneeded_reg_upper[0];
-@@ -9828,7 +13315,11 @@ int new_recompile_block(int addr)
+@@ -9828,7 +13334,11 @@ int new_recompile_block(int addr)
                  if(rs2[i]) alloc_reg64(&current,i,rs2[i]);
                }
              }
@@ -14941,7 +14969,7 @@ index 1e8f261..787e881 100644
              {
                ooo[i]=1;
                delayslot_alloc(&current,i+1);
-@@ -10051,7 +13542,11 @@ int new_recompile_block(int addr)
+@@ -10051,7 +13561,11 @@ int new_recompile_block(int addr)
        }
  
        // Make sure the allocator didn't do anything bad
@@ -14953,7 +14981,7 @@ index 1e8f261..787e881 100644
        {
          int r;
          r=current.regmap[hr];
-@@ -10063,7 +13558,7 @@ int new_recompile_block(int addr)
+@@ -10063,7 +13577,7 @@ int new_recompile_block(int addr)
                {
                  //FIXME: delayslot_alloc realloc registers removed from cache by jump instruction, thus the missing dirty flag
                  assert(itype[i]==CJUMP);
@@ -14962,7 +14990,7 @@ index 1e8f261..787e881 100644
                }
                //assert (((current.dirty>>hr)&1)!=0);
              }
-@@ -10086,7 +13581,21 @@ int new_recompile_block(int addr)
+@@ -10086,7 +13600,21 @@ int new_recompile_block(int addr)
        }
  
        // Create entry (branch target) regmap
@@ -14984,7 +15012,7 @@ index 1e8f261..787e881 100644
        {
          int r,or;
          r=current.regmap[hr];
-@@ -10388,7 +13897,7 @@ int new_recompile_block(int addr)
+@@ -10388,7 +13916,7 @@ int new_recompile_block(int addr)
          if(rt1[i-1]==31) // JAL/JALR
          {
            // Subroutine call will return here, don't alloc any registers
@@ -14993,7 +15021,7 @@ index 1e8f261..787e881 100644
            current.dirty=0;
            clear_all_regs(current.regmap);
            alloc_reg(&current,i,CCREG);
-@@ -10445,6 +13954,10 @@ int new_recompile_block(int addr)
+@@ -10445,6 +13973,10 @@ int new_recompile_block(int addr)
        regs[i].isconst=current.isconst;
        memcpy(constmap[i],current.constmap,sizeof(current.constmap));
      }
@@ -15004,7 +15032,7 @@ index 1e8f261..787e881 100644
      for(hr=0;hr<HOST_REGS;hr++) {
        if(hr!=EXCLUDE_REG&&regs[i].regmap[hr]>=0) {
          if(regmap_pre[i][hr]!=regs[i].regmap[hr]) {
-@@ -10452,12 +13965,14 @@ int new_recompile_block(int addr)
+@@ -10452,12 +13984,14 @@ int new_recompile_block(int addr)
          }
        }
      }
@@ -15020,7 +15048,7 @@ index 1e8f261..787e881 100644
  
    for (i=slen-1;i>=0;i--)
    {
-@@ -10467,18 +13982,18 @@ int new_recompile_block(int addr)
+@@ -10467,18 +14001,18 @@ int new_recompile_block(int addr)
        if(ba[i]<start || ba[i]>=(start+slen*4))
        {
          // Branch out of this block, don't need anything
@@ -15042,7 +15070,7 @@ index 1e8f261..787e881 100644
            }
          }
        }
-@@ -10487,95 +14002,149 @@ int new_recompile_block(int addr)
+@@ -10487,95 +14021,149 @@ int new_recompile_block(int addr)
        {
          if(i<slen-2) {
            nr|=needed_reg[i+2];
@@ -15235,7 +15263,7 @@ index 1e8f261..787e881 100644
        }
        // Don't store a register immediately after writing it,
        // may prevent dual-issue.
-@@ -10584,25 +14153,87 @@ int new_recompile_block(int addr)
+@@ -10584,25 +14172,87 @@ int new_recompile_block(int addr)
        if(i>0&&!bt[i]&&((regs[i].wasdirty>>hr)&1)) {
          if((regmap_pre[i][hr]>0&&regmap_pre[i][hr]<64&&!((unneeded_reg[i]>>regmap_pre[i][hr])&1)) ||
             (regmap_pre[i][hr]>64&&!((unneeded_reg_upper[i]>>(regmap_pre[i][hr]&63))&1)) ) {
@@ -15329,7 +15357,7 @@ index 1e8f261..787e881 100644
      for(hr=0;hr<HOST_REGS;hr++)
      {
        if(!((nr>>hr)&1)) {
-@@ -10685,7 +14316,8 @@ int new_recompile_block(int addr)
+@@ -10685,7 +14335,8 @@ int new_recompile_block(int addr)
            if(i>0)
            {
              int d1=0,d2=0,map=-1,temp=-1;
@@ -15339,7 +15367,7 @@ index 1e8f261..787e881 100644
              {
                d1=dep1[i];
                d2=dep2[i];
-@@ -10730,6 +14362,17 @@ int new_recompile_block(int addr)
+@@ -10730,6 +14381,17 @@ int new_recompile_block(int addr)
    }
  
    /* Pass 5 - Pre-allocate registers */
@@ -15357,7 +15385,7 @@ index 1e8f261..787e881 100644
  
    // If a register is allocated during a loop, try to allocate it for the
    // entire loop, if possible.  This avoids loading/storing registers
-@@ -10762,10 +14405,15 @@ int new_recompile_block(int addr)
+@@ -10762,10 +14424,15 @@ int new_recompile_block(int addr)
              if(f_regmap[hr]!=regs[i].regmap[hr]) {
                // dealloc old register
                int n;
@@ -15373,7 +15401,7 @@ index 1e8f261..787e881 100644
                // and alloc new one
                f_regmap[hr]=regs[i].regmap[hr];
              }
-@@ -10779,10 +14427,15 @@ int new_recompile_block(int addr)
+@@ -10779,10 +14446,15 @@ int new_recompile_block(int addr)
              if(f_regmap[hr]!=branch_regs[i].regmap[hr]) {
                // dealloc old register
                int n;
@@ -15389,7 +15417,7 @@ index 1e8f261..787e881 100644
                // and alloc new one
                f_regmap[hr]=branch_regs[i].regmap[hr];
              }
-@@ -10872,10 +14525,10 @@ int new_recompile_block(int addr)
+@@ -10872,10 +14544,10 @@ int new_recompile_block(int addr)
                          regs[k].regmap_entry[hr]=f_regmap[hr];
                          regs[k].regmap[hr]=f_regmap[hr];
                          regmap_pre[k+1][hr]=f_regmap[hr];
@@ -15404,7 +15432,7 @@ index 1e8f261..787e881 100644
                          regs[k].wasconst&=~(1LL<<hr);
                          regs[k].isconst&=~(1LL<<hr);
                          k++;
-@@ -10890,24 +14543,24 @@ int new_recompile_block(int addr)
+@@ -10890,24 +14562,24 @@ int new_recompile_block(int addr)
                        //DebugMessage(M64MSG_VERBOSE, "OK fill %x (r%d)",start+i*4,hr);
                        regs[i].regmap_entry[hr]=f_regmap[hr];
                        regs[i].regmap[hr]=f_regmap[hr];
@@ -15439,7 +15467,7 @@ index 1e8f261..787e881 100644
                          assert((branch_regs[i].is32&(1LL<<(f_regmap[hr]&63)))==
                            (regs[i+2].was32&(1LL<<(f_regmap[hr]&63))));
                        }
-@@ -10918,18 +14571,18 @@ int new_recompile_block(int addr)
+@@ -10918,18 +14590,18 @@ int new_recompile_block(int addr)
                      // but may dirty it in pass 6
                      regs[k].regmap_entry[hr]=f_regmap[hr];
                      regs[k].regmap[hr]=f_regmap[hr];
@@ -15461,7 +15489,7 @@ index 1e8f261..787e881 100644
                          assert((branch_regs[k].is32&(1LL<<(f_regmap[hr]&63)))==
                            (regs[k+2].was32&(1LL<<(f_regmap[hr]&63))));//DebugMessage(M64MSG_VERBOSE, "Extend CC, %x -> %x",start+k*4,start+j*4);
                        }
-@@ -10937,7 +14590,7 @@ int new_recompile_block(int addr)
+@@ -10937,7 +14609,7 @@ int new_recompile_block(int addr)
                      else
                      {
                        regmap_pre[k+1][hr]=f_regmap[hr];
@@ -15470,7 +15498,7 @@ index 1e8f261..787e881 100644
                      }
                    }
                    if(regs[j].regmap[hr]==f_regmap[hr])
-@@ -10998,7 +14651,11 @@ int new_recompile_block(int addr)
+@@ -10998,7 +14670,11 @@ int new_recompile_block(int addr)
        }
      }else{
        // Non branch or undetermined branch target
@@ -15482,7 +15510,7 @@ index 1e8f261..787e881 100644
        {
          if(hr!=EXCLUDE_REG) {
            if(regs[i].regmap[hr]>64) {
-@@ -11009,10 +14666,15 @@ int new_recompile_block(int addr)
+@@ -11009,10 +14685,15 @@ int new_recompile_block(int addr)
              if(f_regmap[hr]!=regs[i].regmap[hr]) {
                // dealloc old register
                int n;
@@ -15498,7 +15526,7 @@ index 1e8f261..787e881 100644
                // and alloc new one
                f_regmap[hr]=regs[i].regmap[hr];
              }
-@@ -11035,8 +14697,8 @@ int new_recompile_block(int addr)
+@@ -11035,8 +14716,8 @@ int new_recompile_block(int addr)
              regs[k].regmap_entry[HOST_CCREG]=CCREG;
              regs[k].regmap[HOST_CCREG]=CCREG;
              regmap_pre[k+1][HOST_CCREG]=CCREG;
@@ -15509,7 +15537,7 @@ index 1e8f261..787e881 100644
              regs[k].wasconst&=~(1<<HOST_CCREG);
              regs[k].isconst&=~(1<<HOST_CCREG);
              k++;
-@@ -11062,8 +14724,8 @@ int new_recompile_block(int addr)
+@@ -11062,8 +14743,8 @@ int new_recompile_block(int addr)
                regs[k].regmap_entry[HOST_CCREG]=CCREG;
                regs[k].regmap[HOST_CCREG]=CCREG;
                regmap_pre[k+1][HOST_CCREG]=CCREG;
@@ -15520,7 +15548,7 @@ index 1e8f261..787e881 100644
                regs[k].wasconst&=~(1<<HOST_CCREG);
                regs[k].isconst&=~(1<<HOST_CCREG);
                k++;
-@@ -11084,6 +14746,10 @@ int new_recompile_block(int addr)
+@@ -11084,6 +14765,10 @@ int new_recompile_block(int addr)
      }
    }
  
@@ -15531,7 +15559,7 @@ index 1e8f261..787e881 100644
    // Cache memory offset or tlb map pointer if a register is available
    #ifndef HOST_IMM_ADDR32
    #ifndef RAM_OFFSET
-@@ -11224,18 +14890,18 @@ int new_recompile_block(int addr)
+@@ -11224,18 +14909,18 @@ int new_recompile_block(int addr)
              assert(regs[j].regmap[maxscore]<0);
              if(j>loop_start[maxscore]) regs[j].regmap_entry[maxscore]=reg;
              regs[j].regmap[maxscore]=reg;
@@ -15554,7 +15582,7 @@ index 1e8f261..787e881 100644
                }
                // loop optimization (loop_preload)
                int t=(ba[j]-start)>>2;
-@@ -11248,7 +14914,7 @@ int new_recompile_block(int addr)
+@@ -11248,7 +14933,7 @@ int new_recompile_block(int addr)
              {
                if(j<1||(itype[j-1]!=RJUMP&&itype[j-1]!=UJUMP&&itype[j-1]!=CJUMP&&itype[j-1]!=SJUMP&&itype[j-1]!=FJUMP)) {
                  regmap_pre[j+1][maxscore]=reg;
@@ -15563,7 +15591,7 @@ index 1e8f261..787e881 100644
                }
              }
            }
-@@ -11264,6 +14930,10 @@ int new_recompile_block(int addr)
+@@ -11264,6 +14949,10 @@ int new_recompile_block(int addr)
    }
    #endif
  
@@ -15574,7 +15602,7 @@ index 1e8f261..787e881 100644
    // This allocates registers (if possible) one instruction prior
    // to use, which can avoid a load-use penalty on certain CPUs.
    for(i=0;i<slen-1;i++)
-@@ -11288,8 +14958,8 @@ int new_recompile_block(int addr)
+@@ -11288,8 +14977,8 @@ int new_recompile_block(int addr)
                  regs[i].isconst&=~(1<<hr);
                  regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                  constmap[i][hr]=constmap[i+1][hr];
@@ -15585,7 +15613,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
              }
-@@ -11305,8 +14975,8 @@ int new_recompile_block(int addr)
+@@ -11305,8 +14994,8 @@ int new_recompile_block(int addr)
                  regs[i].isconst&=~(1<<hr);
                  regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                  constmap[i][hr]=constmap[i+1][hr];
@@ -15596,7 +15624,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
              }
-@@ -11323,8 +14993,8 @@ int new_recompile_block(int addr)
+@@ -11323,8 +15012,8 @@ int new_recompile_block(int addr)
                  regs[i].isconst&=~(1<<hr);
                  regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                  constmap[i][hr]=constmap[i+1][hr];
@@ -15607,7 +15635,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
              }
-@@ -11345,8 +15015,8 @@ int new_recompile_block(int addr)
+@@ -11345,8 +15034,8 @@ int new_recompile_block(int addr)
                    regs[i].isconst&=~(1<<hr);
                    regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                    constmap[i][hr]=constmap[i+1][hr];
@@ -15618,7 +15646,7 @@ index 1e8f261..787e881 100644
                    free_regs--;
                  }
                  else if((nr=get_reg2(regs[i].regmap,regs[i+1].regmap,-1))>=0&&free_regs>0)
-@@ -11361,10 +15031,10 @@ int new_recompile_block(int addr)
+@@ -11361,10 +15050,10 @@ int new_recompile_block(int addr)
                    regs[i+1].regmap_entry[nr]=MGEN1+((i+1)&1);
                    regs[i].isconst&=~(1<<nr);
                    regs[i+1].isconst&=~(1<<nr);
@@ -15633,7 +15661,7 @@ index 1e8f261..787e881 100644
                    free_regs--;
                  }
                }
-@@ -11386,8 +15056,8 @@ int new_recompile_block(int addr)
+@@ -11386,8 +15075,8 @@ int new_recompile_block(int addr)
                  regs[i].isconst&=~(1<<hr);
                  regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                  constmap[i][hr]=constmap[i+1][hr];
@@ -15644,7 +15672,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
              }
-@@ -11405,8 +15075,8 @@ int new_recompile_block(int addr)
+@@ -11405,8 +15094,8 @@ int new_recompile_block(int addr)
                  regs[i].isconst&=~(1<<hr);
                  regs[i].isconst|=regs[i+1].isconst&(1<<hr);
                  constmap[i][hr]=constmap[i+1][hr];
@@ -15655,7 +15683,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
                else if((nr=get_reg2(regs[i].regmap,regs[i+1].regmap,-1))>=0&&free_regs>0)
-@@ -11421,10 +15091,10 @@ int new_recompile_block(int addr)
+@@ -11421,10 +15110,10 @@ int new_recompile_block(int addr)
                  regs[i+1].regmap_entry[nr]=rs1[i+1];
                  regs[i].isconst&=~(1<<nr);
                  regs[i+1].isconst&=~(1<<nr);
@@ -15670,7 +15698,7 @@ index 1e8f261..787e881 100644
                  free_regs--;
                }
              }
-@@ -11443,8 +15113,8 @@ int new_recompile_block(int addr)
+@@ -11443,8 +15132,8 @@ int new_recompile_block(int addr)
                  regmap_pre[i+1][hr]=AGEN1+((i+1)&1);
                  regs[i+1].regmap_entry[hr]=AGEN1+((i+1)&1);
                  regs[i].isconst&=~(1<<hr);
@@ -15681,7 +15709,7 @@ index 1e8f261..787e881 100644
                }
              }
            }
-@@ -11453,10 +15123,18 @@ int new_recompile_block(int addr)
+@@ -11453,10 +15142,18 @@ int new_recompile_block(int addr)
      }
    }
  
@@ -15700,7 +15728,7 @@ index 1e8f261..787e881 100644
  
    provisional_r32();
  
-@@ -11560,7 +15238,11 @@ int new_recompile_block(int addr)
+@@ -11560,7 +15257,11 @@ int new_recompile_block(int addr)
  
      // Dirty registers which are 32-bit, require 32-bit input
      // as they will be written as 32-bit values
@@ -15712,7 +15740,7 @@ index 1e8f261..787e881 100644
      {
        if(regs[i].regmap_entry[hr]>0&&regs[i].regmap_entry[hr]<64) {
          if((regs[i].was32>>regs[i].regmap_entry[hr])&(regs[i].wasdirty>>hr)&1) {
-@@ -11577,6 +15259,7 @@ int new_recompile_block(int addr)
+@@ -11577,6 +15278,7 @@ int new_recompile_block(int addr)
    }
  
    /* Pass 8 - Assembly */
@@ -15720,7 +15748,7 @@ index 1e8f261..787e881 100644
    linkcount=0;stubcount=0;
    ds=0;is_delayslot=0;
    cop1_usable=0;
-@@ -11587,7 +15270,7 @@ int new_recompile_block(int addr)
+@@ -11587,7 +15289,7 @@ int new_recompile_block(int addr)
    #endif
  
    copy=NULL;
@@ -15729,7 +15757,7 @@ index 1e8f261..787e881 100644
    assert(copy);
    copy_size+=((slen*4)+4);
    //DebugMessage(M64MSG_VERBOSE, "Currently used memory for copy: %d",copy_size);
-@@ -11599,6 +15282,9 @@ int new_recompile_block(int addr)
+@@ -11599,6 +15301,9 @@ int new_recompile_block(int addr)
      ds=1;
      pagespan_ds();
    }
@@ -15739,7 +15767,7 @@ index 1e8f261..787e881 100644
    for(i=0;i<slen;i++)
    {
  #if ASSEM_DEBUG
-@@ -11633,7 +15319,29 @@ int new_recompile_block(int addr)
+@@ -11633,7 +15338,29 @@ int new_recompile_block(int addr)
          loop_preload(regmap_pre[i],regs[i].regmap_entry);
        }
        // branch target entry point
@@ -15769,7 +15797,7 @@ index 1e8f261..787e881 100644
        assem_debug("<->");
        // load regs
        if(regs[i].regmap_entry[HOST_CCREG]==CCREG&&regs[i].regmap[HOST_CCREG]!=CCREG)
-@@ -11669,6 +15377,21 @@ int new_recompile_block(int addr)
+@@ -11669,6 +15396,21 @@ int new_recompile_block(int addr)
        if(itype[i]==STORE||itype[i]==STORELR||(opcode[i]&0x3b)==0x39)
          load_regs(regs[i].regmap_entry,regs[i].regmap,regs[i].was32,INVCP,INVCP);
        if(bt[i]) cop1_usable=0;
@@ -15791,7 +15819,7 @@ index 1e8f261..787e881 100644
        // assemble
        switch(itype[i]) {
          case ALU:
-@@ -11719,7 +15442,12 @@ int new_recompile_block(int addr)
+@@ -11719,7 +15461,12 @@ int new_recompile_block(int addr)
            pagespan_assemble(i,&regs[i]);break;
        }
        if(itype[i]==UJUMP||itype[i]==RJUMP||(source[i]>>16)==0x1000)
@@ -15804,7 +15832,7 @@ index 1e8f261..787e881 100644
        else
          literal_pool_jumpover(256);
      }
-@@ -11727,6 +15455,11 @@ int new_recompile_block(int addr)
+@@ -11727,6 +15474,11 @@ int new_recompile_block(int addr)
    //assert(itype[i-2]==UJUMP||itype[i-2]==RJUMP||(source[i-2]>>16)==0x1000);
    // If the block did not end with an unconditional branch,
    // add a jump to the next instruction.
@@ -15816,7 +15844,7 @@ index 1e8f261..787e881 100644
    if(i>1) {
      if(itype[i-2]!=UJUMP&&itype[i-2]!=RJUMP&&(source[i-2]>>16)!=0x1000&&itype[i-1]!=SPAN) {
        assert(itype[i-1]!=UJUMP&&itype[i-1]!=CJUMP&&itype[i-1]!=SJUMP&&itype[i-1]!=RJUMP&&itype[i-1]!=FJUMP);
-@@ -11800,6 +15533,10 @@ int new_recompile_block(int addr)
+@@ -11800,6 +15552,10 @@ int new_recompile_block(int addr)
    }
  
    /* Pass 9 - Linker */
@@ -15827,7 +15855,7 @@ index 1e8f261..787e881 100644
    for(i=0;i<linkcount;i++)
    {
      assem_debug("%8x -> %8x",link_addr[i][0],link_addr[i][1]);
-@@ -11853,7 +15590,13 @@ int new_recompile_block(int addr)
+@@ -11853,7 +15609,13 @@ int new_recompile_block(int addr)
          if(vpage>2048) vpage=2048+(vpage&2047);
          literal_pool(256);
          //if(!(is32[i]&(~unneeded_reg_upper[i])&~(1LL<<CCREG)))
@@ -15841,7 +15869,7 @@ index 1e8f261..787e881 100644
          {
            assem_debug("%8x (%d) <- %8x",instr_addr[i],i,start+i*4);
            assem_debug("jump_in: %x",start+i*4);
-@@ -11867,16 +15610,22 @@ int new_recompile_block(int addr)
+@@ -11867,16 +15629,22 @@ int new_recompile_block(int addr)
            // Don't add new entries.  We'll insert the
            // ones that actually get used in check_addr().
            struct ll_entry **ht_bin=hash_table[((vaddr>>16)^vaddr)&0xFFFF];
@@ -15868,7 +15896,7 @@ index 1e8f261..787e881 100644
            assem_debug("%8x (%d) <- %8x",instr_addr[i],i,start+i*4);
            assem_debug("jump_in: %x (restricted - %x)",start+i*4,r);
            //intptr_t entry_point=(intptr_t)out;
-@@ -11915,26 +15664,56 @@ int new_recompile_block(int addr)
+@@ -11915,26 +15683,56 @@ int new_recompile_block(int addr)
  
    // If we're within 256K of the end of the buffer,
    // start over from the beginning. (Is 256K enough?)
@@ -15926,7 +15954,7 @@ index 1e8f261..787e881 100644
    while(expirep!=end)
    {
      int shift=TARGET_SIZE_2-3; // Divide into 8 blocks
-@@ -11958,17 +15737,19 @@ int new_recompile_block(int addr)
+@@ -11958,17 +15756,19 @@ int new_recompile_block(int addr)
          // Clear hash table
          for(i=0;i<32;i++) {
            struct ll_entry **ht_bin=hash_table[((expirep&2047)<<5)+i];
@@ -15956,7 +15984,7 @@ index 1e8f261..787e881 100644
          }
          break;
        case 3:
-@@ -11977,11 +15758,39 @@ int new_recompile_block(int addr)
+@@ -11977,11 +15777,39 @@ int new_recompile_block(int addr)
          if((expirep&2047)==0)
            do_clear_cache();
          #endif
