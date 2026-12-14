@@ -3357,19 +3357,37 @@ bool ContextImplPica::applyState(bool depth_allowed)
     {   /* N64 vertex triangles: the RSP clips them to the viewport (GraphicsDrawer.cpp ctr64_tri_vpclip) */
         const FrameBuffer *fb = ctr64_tri_vpclip ? frameBufferList().getCurrent() : nullptr;
         if (fb && u32(fb->m_FBO) == m_drawFbo && gSP.viewport.width > 0.0f && gSP.viewport.height > 0.0f) {
-            const f32 s = fb->m_scale;
-            /* the microcode clips at the viewport times the clip ratio; the scissor trims the rest */
-            const f32 cr = gSP.clipRatio > 1 ? (f32)gSP.clipRatio : 1.0f;
-            const f32 hx = fabsf(gSP.viewport.vscale[0]) * cr, hy = fabsf(gSP.viewport.vscale[1]) * cr;
-            const f32 ox = gSP.viewport.vtrans[0] + fb->m_originX, oy = gSP.viewport.vtrans[1] + fb->m_originY;
-            const s32 vx0 = (s32)floorf((ox - hx) * s + 0.5f);
-            const s32 vy0 = (s32)floorf((oy - hy) * s + 0.5f);
-            const s32 vx1 = (s32)floorf((ox + hx) * s + 0.5f);
-            const s32 vy1 = (s32)floorf((oy + hy) * s + 0.5f);
-            x0 = std::max(x0, vx0);
-            y0 = std::max(y0, vy0);
-            x1 = std::min(x1, vx1);
-            y1 = std::min(y1, vy1);
+            static const FrameBuffer *s_vcFb = nullptr;
+            static f32 s_vcScale = -1.0f, s_vcOx = 0.0f, s_vcOy = 0.0f, s_vcVs0 = 0.0f, s_vcVs1 = 0.0f, s_vcVt0 = 0.0f, s_vcVt1 = 0.0f;
+            static u32 s_vcCr = 0;
+            static s32 s_vx0 = 0, s_vy0 = 0, s_vx1 = 0, s_vy1 = 0;
+            if (s_vcFb != fb || s_vcScale != fb->m_scale || s_vcOx != fb->m_originX || s_vcOy != fb->m_originY ||
+                s_vcVs0 != gSP.viewport.vscale[0] || s_vcVs1 != gSP.viewport.vscale[1] ||
+                s_vcVt0 != gSP.viewport.vtrans[0] || s_vcVt1 != gSP.viewport.vtrans[1] ||
+                s_vcCr != gSP.clipRatio) {
+                s_vcFb = fb;
+                s_vcScale = fb->m_scale;
+                s_vcOx = fb->m_originX;
+                s_vcOy = fb->m_originY;
+                s_vcVs0 = gSP.viewport.vscale[0];
+                s_vcVs1 = gSP.viewport.vscale[1];
+                s_vcVt0 = gSP.viewport.vtrans[0];
+                s_vcVt1 = gSP.viewport.vtrans[1];
+                s_vcCr = gSP.clipRatio;
+                const f32 s = s_vcScale;
+                /* the microcode clips at the viewport times the clip ratio; the scissor trims the rest */
+                const f32 cr = s_vcCr > 1 ? (f32)s_vcCr : 1.0f;
+                const f32 hx = fabsf(s_vcVs0) * cr, hy = fabsf(s_vcVs1) * cr;
+                const f32 ox = s_vcVt0 + s_vcOx, oy = s_vcVt1 + s_vcOy;
+                s_vx0 = (s32)floorf((ox - hx) * s + 0.5f);
+                s_vy0 = (s32)floorf((oy - hy) * s + 0.5f);
+                s_vx1 = (s32)floorf((ox + hx) * s + 0.5f);
+                s_vy1 = (s32)floorf((oy + hy) * s + 0.5f);
+            }
+            x0 = std::max(x0, s_vx0);
+            y0 = std::max(y0, s_vy0);
+            x1 = std::min(x1, s_vx1);
+            y1 = std::min(y1, s_vy1);
             if (x1 <= x0 || y1 <= y0)
                 return false;
         }
