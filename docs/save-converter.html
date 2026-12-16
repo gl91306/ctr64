@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ctr64 Save Converter</title>
+  <style>
+    :root {
+      --bg-top: #f4f4f4;
+      --bg-bot: #dcdcdc;
+      --stripe: #e9e9e9;
+      --head-top: #ffffff;
+      --head-bot: #e2e2e2;
+      --line: #b8b8b8;
+      --shadow: #c4c4c4;
+      --card-top: #ffffff;
+      --card-bot: #f0f0f0;
+      --text: #3a3a3a;
+      --text-dim: #8a8a8a;
+      --value: #1a84c4;
+      --sel-fill: #e4f6fe;
+      --sel-fill-bot: #d0eefc;
+      --sel: #22b8f0;
+      --foot-top: #6a6a6a;
+      --foot-bot: #464646;
+      --foot-line: #8c8c8c;
+      --divider: #e0e0e2;
+      --knob: #ececee;
+      --warn: #e07a10;
+      --input-bg: #ffffff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100vh; margin: 0; }
+    body {
+      display: flex;
+      flex-direction: column;
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 17px;
+      line-height: 1.5;
+      background:
+        repeating-linear-gradient(
+          0deg,
+          transparent 0px,
+          transparent 3px,
+          var(--stripe) 3px,
+          var(--stripe) 4px
+        ),
+        linear-gradient(180deg, var(--bg-top) 0%, var(--bg-bot) 100%);
+    }
+    .topbar {
+      background: linear-gradient(180deg, var(--head-top) 0%, var(--head-bot) 100%);
+      border-bottom: 1px solid var(--line);
+      box-shadow: 0 2px 0 var(--shadow);
+      padding: 13px 20px;
+    }
+    .topbar-inner {
+      max-width: 880px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span {
+      color: var(--text-dim);
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 24px 20px 36px;
+      flex: 1 0 auto;
+    }
+    .sub {
+      color: var(--text-dim);
+      margin: 0 0 20px;
+      font-size: 1rem;
+    }
+    .card {
+      background: linear-gradient(180deg, var(--card-top) 0%, var(--card-bot) 100%);
+      border: 1px solid var(--line);
+      box-shadow: 0 2px 0 var(--shadow);
+      border-radius: 9px;
+      padding: 20px 22px;
+      margin-bottom: 18px;
+    }
+    .card-title {
+      font-weight: 700;
+      font-size: 1.08rem;
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--divider);
+    }
+    .drop {
+      background: linear-gradient(180deg, var(--sel-fill) 0%, var(--sel-fill-bot) 100%);
+      border: 2px dashed var(--sel);
+      border-radius: 7px;
+      padding: 32px 20px;
+      text-align: center;
+      font-size: 1.05rem;
+      cursor: pointer;
+      transition: transform .08s ease;
+    }
+    .drop.drag {
+      filter: brightness(1.04);
+      transform: scale(0.995);
+    }
+    .drop input { display: none; }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: center;
+      margin-top: 14px;
+    }
+    label {
+      font-size: 0.95rem;
+      color: var(--text-dim);
+      font-weight: 600;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+      min-width: 200px;
+    }
+    select, input[type="text"] {
+      background: var(--input-bg);
+      color: var(--value);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    select:focus, input[type="text"]:focus {
+      outline: none;
+      border-color: var(--sel);
+    }
+    .chk {
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      flex: unset;
+      cursor: pointer;
+    }
+    .chk input {
+      width: 17px;
+      height: 17px;
+    }
+    .btn {
+      background: linear-gradient(180deg, #3ac4f6 0%, #199ed8 100%);
+      color: #ffffff;
+      border: 1px solid #1486b8;
+      box-shadow: 0 1px 0 var(--shadow);
+      border-radius: 6px;
+      padding: 11px 20px;
+      font-size: 1rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sec {
+      background: linear-gradient(180deg, var(--card-top) 0%, var(--knob) 100%);
+      color: var(--value);
+      border: 1px solid var(--line);
+      box-shadow: 0 1px 0 var(--shadow);
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-size: 0.95rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-sec:hover {
+      border-color: var(--sel);
+      background: linear-gradient(180deg, var(--sel-fill) 0%, var(--sel-fill-bot) 100%);
+    }
+    .meta { font-size: 0.94rem; color: var(--text-dim); margin-top: 10px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      background: var(--sel-fill);
+      color: var(--value);
+      border: 1px solid var(--sel);
+      margin-left: 6px;
+    }
+    .badge-warn {
+      background: rgba(224, 122, 16, 0.14);
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+    pre {
+      background: var(--input-bg);
+      border: 1px solid var(--divider);
+      border-radius: 6px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      overflow-x: auto;
+      margin: 14px 0 0;
+      color: var(--text);
+    }
+    .exports { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
+    .hidden { display: none; }
+    code { font-family: var(--mono); font-size: 0.88em; color: var(--value); }
+    .footer {
+      position: sticky;
+      bottom: 0;
+      background: linear-gradient(180deg, var(--foot-top) 0%, var(--foot-bot) 100%);
+      border-top: 1px solid var(--foot-line);
+      color: #ffffff;
+      font-size: 0.9rem;
+      font-weight: 600;
+      padding: 11px 18px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <h1>ctr64</h1>
+      <span>Save Converter</span>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <p class="sub">
+    Convert DaedalusX64-3DS or standalone N64 saves (<code>.sav</code>, <code>.eep</code>, <code>.sra</code>, <code>.fla</code>, <code>.mpk</code>)
+    to <code>ctr64</code> / libretro <code>.srm</code> (296,960 bytes), or extract standalone saves from a <code>.srm</code>.
+  </p>
+
+  <div class="card">
+    <div class="drop" id="drop">
+      <strong>Drop a save file here</strong> or click to browse
+      <div class="meta">Supports <code>.sav</code>, <code>.eep</code>, <code>.sra</code>, <code>.fla</code>, <code>.mpk</code>, and <code>.srm</code></div>
+      <input type="file" id="fileInput">
+    </div>
+    <div id="fileInfo" class="meta hidden"></div>
+    <pre id="hexPreview" class="hidden"></pre>
+  </div>
+
+  <div class="card hidden" id="toSrmCard">
+    <div class="card-title">Standalone / DaedalusX64 to ctr64 <code>.srm</code></div>
+    <div class="row">
+      <label>
+        Save Type
+        <select id="saveType">
+          <option value="eeprom4k">EEPROM 4K (512 B)</option>
+          <option value="eeprom16k">EEPROM 16K (2 KB)</option>
+          <option value="sram">SRAM (32 KB)</option>
+          <option value="flashram">FlashRAM (128 KB)</option>
+          <option value="mempak">Controller Pak / Mempak (32 KB)</option>
+        </select>
+      </label>
+      <label class="chk">
+        <input type="checkbox" id="wordSwap">
+        32-bit word-swap (for SRAM / FlashRAM)
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        Output filename (match your ROM name in <code>sdmc:/3ds/ctr64/saves/</code>)
+        <input type="text" id="outName" placeholder="Game Name.srm">
+      </label>
+    </div>
+    <div class="row">
+      <button class="btn" id="btnDownloadSrm" type="button">Download .srm (296,960 B)</button>
+    </div>
+  </div>
+
+  <div class="card hidden" id="fromSrmCard">
+    <div class="card-title">ctr64 <code>.srm</code> to Standalone Saves</div>
+    <div class="row">
+      <label class="chk">
+        <input type="checkbox" id="unswapExport" checked>
+        32-bit word-unswap SRAM / FlashRAM (standard big-endian / Daedalus / PJ64)
+      </label>
+    </div>
+    <div class="exports" id="srmExports"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Where to put the converted file on your 3DS</div>
+    <div class="meta" style="margin-top:0;">
+      Copy the downloaded <code>.srm</code> to <code>sdmc:/3ds/ctr64/saves/&lt;exact ROM filename&gt;.srm</code>
+      (for example, <code>Super Mario 64 (USA).srm</code>).
+      <br><br>
+      Layout used by <code>ctr64</code> / <code>mupen64plus-libretro-nx</code> (<code>296,960</code> bytes):
+      <code>0x00000</code> EEPROM (2 KB) |
+      <code>0x00800</code> Mempak 1-4 (128 KB) |
+      <code>0x20800</code> SRAM (32 KB, word-swapped) |
+      <code>0x28800</code> FlashRAM (128 KB, word-swapped).
+    </div>
+  </div>
+</main>
+
+<footer class="footer">
+  ctr64 Save Converter
+</footer>
+
+<script>
+(() => {
+  const SRM_SIZE = 296960; // 2048 + 4*32768 + 32768 + 131072
+  const OFF_EEPROM = 0x00000;
+  const OFF_MEMPAK = 0x00800;
+  const OFF_SRAM   = 0x20800;
+  const OFF_FLASH  = 0x28800;
+
+  let curBytes = null;
+  let curName = '';
+
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('fileInput');
+  const fileInfo = document.getElementById('fileInfo');
+  const hexPreview = document.getElementById('hexPreview');
+  const toSrmCard = document.getElementById('toSrmCard');
+  const fromSrmCard = document.getElementById('fromSrmCard');
+  const saveTypeEl = document.getElementById('saveType');
+  const wordSwapEl = document.getElementById('wordSwap');
+  const outNameEl = document.getElementById('outName');
+  const btnDownloadSrm = document.getElementById('btnDownloadSrm');
+  const unswapExportEl = document.getElementById('unswapExport');
+  const srmExports = document.getElementById('srmExports');
+
+  function swap32(src) {
+    const out = new Uint8Array(src.length);
+    const n = src.length & ~3;
+    for (let i = 0; i < n; i += 4) {
+      out[i]     = src[i + 3];
+      out[i + 1] = src[i + 2];
+      out[i + 2] = src[i + 1];
+      out[i + 3] = src[i];
+    }
+    for (let i = n; i < src.length; i++) out[i] = src[i];
+    return out;
+  }
+
+  function hexDump(bytes, len = 32) {
+    const n = Math.min(bytes.length, len);
+    const hex = [];
+    let asc = '';
+    for (let i = 0; i < n; i++) {
+      hex.push(bytes[i].toString(16).padStart(2, '0'));
+      asc += (bytes[i] >= 0x20 && bytes[i] <= 0x7e) ? String.fromCharCode(bytes[i]) : '.';
+    }
+    return `First ${n} bytes: ${hex.join(' ')}\nASCII:          ${asc}`;
+  }
+
+  function isMempakHeader(b) {
+    if (b.length !== 32768) return false;
+    return b[0] === 0x81 && b[1] === 0x01 && b[2] === 0x02 && b[3] === 0x03;
+  }
+
+  function looksAlreadyWordSwappedSram(b) {
+    const s = String.fromCharCode(...b.slice(0, 16));
+    return s.includes('LEZ') || s.includes('ADLZ');
+  }
+
+  function detectType(name, b) {
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (b.length === SRM_SIZE || ext === 'srm') return 'srm';
+    if (b.length === 512) return 'eeprom4k';
+    if (b.length === 2048) return 'eeprom16k';
+    if (b.length === 131072) return 'flashram';
+    if (b.length === 32768) {
+      if (ext === 'mpk' || isMempakHeader(b)) return 'mempak';
+      return 'sram';
+    }
+    if (ext === 'eep') return b.length <= 512 ? 'eeprom4k' : 'eeprom16k';
+    if (ext === 'fla') return 'flashram';
+    if (ext === 'mpk') return 'mempak';
+    if (ext === 'sra') return 'sram';
+    return 'eeprom16k';
+  }
+
+  function isBlank(slice, fillByte) {
+    for (let i = 0; i < slice.length; i++) {
+      if (slice[i] !== fillByte) return false;
+    }
+    return true;
+  }
+
+  function downloadBlob(bytes, filename) {
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  function updatePreview() {
+    if (!curBytes) return;
+    const type = saveTypeEl.value;
+    const data = (wordSwapEl.checked && (type === 'sram' || type === 'flashram')) ? swap32(curBytes) : curBytes;
+    hexPreview.textContent = hexDump(data, 32);
+  }
+
+  function loadFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      curBytes = new Uint8Array(reader.result);
+      curName = file.name;
+      const detected = detectType(curName, curBytes);
+      const base = curName.replace(/\.[^.]+$/, '');
+
+      fileInfo.classList.remove('hidden');
+      hexPreview.classList.remove('hidden');
+
+      if (detected === 'srm') {
+        fileInfo.innerHTML = `Loaded <code>${curName}</code> (${curBytes.length.toLocaleString()} bytes) <span class="badge">ctr64 .srm</span>`;
+        hexPreview.textContent = hexDump(curBytes, 32);
+        toSrmCard.classList.add('hidden');
+        fromSrmCard.classList.remove('hidden');
+        renderSrmExports(base);
+      } else {
+        saveTypeEl.value = detected;
+        const needsSwap = (detected === 'sram' || detected === 'flashram') && !looksAlreadyWordSwappedSram(curBytes);
+        wordSwapEl.checked = needsSwap;
+        outNameEl.value = `${base}.srm`;
+        const warn = (curBytes.length !== 512 && curBytes.length !== 2048 && curBytes.length !== 32768 && curBytes.length !== 131072)
+          ? '<span class="badge badge-warn">non-standard size</span>' : '<span class="badge">auto-detected</span>';
+        fileInfo.innerHTML = `Loaded <code>${curName}</code> (${curBytes.length.toLocaleString()} bytes) ${warn}`;
+        toSrmCard.classList.remove('hidden');
+        fromSrmCard.classList.add('hidden');
+        updatePreview();
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  function renderSrmExports(base) {
+    srmExports.innerHTML = '';
+    const regions = [
+      { label: 'EEPROM (.eep)', off: OFF_EEPROM, len: 2048, blank: 0xff, ext: 'eep', swappable: false },
+      { label: 'Mempak 1 (.mpk)', off: OFF_MEMPAK, len: 32768, blank: 0x00, ext: 'mpk', swappable: false },
+      { label: 'SRAM (.sra)', off: OFF_SRAM, len: 32768, blank: 0x00, ext: 'sra', swappable: true },
+      { label: 'FlashRAM (.fla)', off: OFF_FLASH, len: 131072, blank: 0xff, ext: 'fla', swappable: true },
+    ];
+    let count = 0;
+    for (const r of regions) {
+      const slice = curBytes.slice(r.off, r.off + r.len);
+      if (isBlank(slice, r.blank) && !(r.ext === 'sra' && !isBlank(slice, 0xff))) continue;
+      count++;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-sec';
+      btn.textContent = `Download ${r.label}`;
+      btn.onclick = () => {
+        const out = (r.swappable && unswapExportEl.checked) ? swap32(slice) : slice;
+        downloadBlob(out, `${base}.${r.ext}`);
+      };
+      srmExports.appendChild(btn);
+    }
+    if (count === 0) {
+      srmExports.innerHTML = '<span class="meta">No non-empty save regions found in this .srm file.</span>';
+    }
+  }
+
+  saveTypeEl.addEventListener('change', () => {
+    const t = saveTypeEl.value;
+    wordSwapEl.checked = (t === 'sram' || t === 'flashram');
+    updatePreview();
+  });
+  wordSwapEl.addEventListener('change', updatePreview);
+
+  btnDownloadSrm.addEventListener('click', () => {
+    if (!curBytes) return;
+    const srm = new Uint8Array(SRM_SIZE);
+    srm.fill(0xff, OFF_EEPROM, OFF_EEPROM + 2048);
+    srm.fill(0xff, OFF_FLASH, OFF_FLASH + 131072);
+
+    const type = saveTypeEl.value;
+    const payload = (wordSwapEl.checked && (type === 'sram' || type === 'flashram')) ? swap32(curBytes) : curBytes;
+    if (type === 'eeprom4k') {
+      srm.set(payload.subarray(0, 512), OFF_EEPROM);
+    } else if (type === 'eeprom16k') {
+      srm.set(payload.subarray(0, 2048), OFF_EEPROM);
+    } else if (type === 'mempak') {
+      srm.set(payload.subarray(0, 32768), OFF_MEMPAK);
+    } else if (type === 'sram') {
+      srm.set(payload.subarray(0, 32768), OFF_SRAM);
+    } else if (type === 'flashram') {
+      srm.set(payload.subarray(0, 131072), OFF_FLASH);
+    }
+    const name = (outNameEl.value.trim() || 'converted.srm').replace(/(\.srm)?$/i, '.srm');
+    downloadBlob(srm, name);
+  });
+
+  drop.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', e => loadFile(e.target.files[0]));
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('drag'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
+  drop.addEventListener('drop', e => {
+    e.preventDefault();
+    drop.classList.remove('drag');
+    loadFile(e.dataTransfer.files[0]);
+  });
+})();
+</script>
+</body>
+</html>

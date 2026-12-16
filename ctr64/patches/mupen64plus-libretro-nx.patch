@@ -983,6 +983,35 @@ index ac4e150..855667d 100644
  	void clearBuffer();
  	void setCleared(bool _cleared);
  	DepthBuffer *findBuffer(u32 _address);
+diff --git a/GLideN64/src/DepthBufferRender/ClipPolygon.cpp b/GLideN64/src/DepthBufferRender/ClipPolygon.cpp
+index 5183f39..cdef6c1 100644
+--- a/GLideN64/src/DepthBufferRender/ClipPolygon.cpp
++++ b/GLideN64/src/DepthBufferRender/ClipPolygon.cpp
+@@ -319,6 +319,9 @@ void clipInHomogeneousSpace(SPVertex * _pVertices, std::vector<SPVertex> & _vRes
+ 		}
+ 		dst->modify = src->modify & (MODIFY_ST | MODIFY_RGBA);
+ 		dst->HWLight = src->HWLight;
++#ifdef __3DS__
++		dst->colorPacked = 0;
++#endif
+ #undef doClip
+ 	};
+ 
+@@ -349,6 +352,14 @@ void clipInHomogeneousSpace(SPVertex * _pVertices, std::vector<SPVertex> & _vRes
+ 		}
+ 		doCopy(HWLight);
+ 		dst->modify = src->modify & (MODIFY_ST | MODIFY_RGBA);
++#ifdef __3DS__
++		if (usesColor) {
++			doCopy(packedColor);
++			doCopy(colorPacked);
++		} else {
++			dst->colorPacked = 0;
++		}
++#endif
+ #undef doCopy
+ 	};
+ 
 diff --git a/GLideN64/src/DisplayWindow.h b/GLideN64/src/DisplayWindow.h
 index fe42b7f..3498378 100644
 --- a/GLideN64/src/DisplayWindow.h
@@ -1008,7 +1037,7 @@ index fe42b7f..3498378 100644
  	f32 getScaleY() const { return m_scaleY; }
  	f32 getAdjustScale() const { return m_adjustScale; }
 diff --git a/GLideN64/src/FrameBuffer.cpp b/GLideN64/src/FrameBuffer.cpp
-index 68cf2bf..1cbd373 100644
+index 68cf2bf..9d60788 100644
 --- a/GLideN64/src/FrameBuffer.cpp
 +++ b/GLideN64/src/FrameBuffer.cpp
 @@ -1,3 +1,4 @@
@@ -1016,7 +1045,18 @@ index 68cf2bf..1cbd373 100644
  #include <assert.h>
  #include <math.h>
  #include <algorithm>
-@@ -94,6 +95,10 @@ void FrameBuffer::_initTexture(u16 _width, u16 _height, u16 _format, u16 _size,
+@@ -31,6 +32,10 @@
+ using namespace std;
+ using namespace graphics;
+ 
++#ifdef __3DS__
++extern "C" int ctr64_aspect_applied(void);
++#endif
++
+ FrameBuffer::FrameBuffer()
+ 	: m_copyFBO(ObjectHandle::defaultFramebuffer)
+ 	, m_ColorBufferFBO(0)
+@@ -94,6 +99,10 @@ void FrameBuffer::_initTexture(u16 _width, u16 _height, u16 _format, u16 _size,
  	_initFrameBufferTexture(m_startAddress, _width, _height, m_scale, _format, _size, _pTexture);
  }
  
@@ -1027,7 +1067,7 @@ index 68cf2bf..1cbd373 100644
  static
  void _setAndAttachBufferTexture(ObjectHandle _fbo, CachedTexture *_pTexture, u32 _t, bool _multisampling)
  {
-@@ -107,6 +112,9 @@ void _setAndAttachBufferTexture(ObjectHandle _fbo, CachedTexture *_pTexture, u32
+@@ -107,6 +116,9 @@ void _setAndAttachBufferTexture(ObjectHandle _fbo, CachedTexture *_pTexture, u32
  	initParams.height = _pTexture->height;
  	if (_pTexture->size > G_IM_SIZ_8b) {
  		initParams.internalFormat = fbTexFormat.colorInternalFormat;
@@ -1037,7 +1077,7 @@ index 68cf2bf..1cbd373 100644
  		initParams.format = fbTexFormat.colorFormat;
  		initParams.dataType = fbTexFormat.colorType;
  	} else {
-@@ -115,6 +123,9 @@ void _setAndAttachBufferTexture(ObjectHandle _fbo, CachedTexture *_pTexture, u32
+@@ -115,6 +127,9 @@ void _setAndAttachBufferTexture(ObjectHandle _fbo, CachedTexture *_pTexture, u32
  		initParams.dataType = fbTexFormat.monochromeType;
  	}
  	gfxContext.init2DTexture(initParams);
@@ -1047,7 +1087,7 @@ index 68cf2bf..1cbd373 100644
  
  	if (!_multisampling) {
  		Context::TexParameters texParams;
-@@ -146,6 +157,10 @@ bool FrameBuffer::isAuxiliary() const
+@@ -146,6 +161,10 @@ bool FrameBuffer::isAuxiliary() const
  	return m_width != VI.width || m_size < G_IM_SIZ_16b;
  }
  
@@ -1058,7 +1098,7 @@ index 68cf2bf..1cbd373 100644
  void FrameBuffer::init(u32 _address, u16 _format, u16 _size, u16 _width, bool _cfb)
  {
  	m_startAddress = _address;
-@@ -161,6 +176,24 @@ void FrameBuffer::init(u32 _address, u16 _format, u16 _size, u16 _width, bool _c
+@@ -161,6 +180,24 @@ void FrameBuffer::init(u32 _address, u16 _format, u16 _size, u16 _width, bool _c
  	} else {
  		m_scale = std::max(dwnd().getScaleX(), 1.0f);
  	}
@@ -1083,7 +1123,7 @@ index 68cf2bf..1cbd373 100644
  	m_cfb = _cfb;
  	m_cleared = false;
  	m_fingerprint = false;
-@@ -190,6 +223,9 @@ void FrameBuffer::updateEndAddress()
+@@ -190,6 +227,9 @@ void FrameBuffer::updateEndAddress()
  {
  	const u32 height = max(1U, m_height);
  	m_endAddress = min(RDRAMSize, m_startAddress + (((m_width * height) << m_size >> 1) - 1));
@@ -1093,7 +1133,7 @@ index 68cf2bf..1cbd373 100644
  }
  
  inline
-@@ -210,8 +246,16 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
+@@ -210,8 +250,16 @@ void FrameBuffer::setBufferClearParams(u32 _fillcolor, s32 _ulx, s32 _uly, s32 _
  	m_clearParams.lrx = _lrx;
  	m_clearParams.uly = _uly;
  	m_clearParams.lry = _lry;
@@ -1110,7 +1150,7 @@ index 68cf2bf..1cbd373 100644
  void FrameBuffer::copyRdram()
  {
  	const u32 stride = m_width << m_size >> 1;
-@@ -239,10 +283,17 @@ void FrameBuffer::copyRdram()
+@@ -239,10 +287,17 @@ void FrameBuffer::copyRdram()
  				pData[start++] = 0;
  		}
  		m_fingerprint = true;
@@ -1128,7 +1168,7 @@ index 68cf2bf..1cbd373 100644
  }
  
  void FrameBuffer::setDirty()
-@@ -251,6 +302,9 @@ void FrameBuffer::setDirty()
+@@ -251,6 +306,9 @@ void FrameBuffer::setDirty()
  	m_RdramCopy.clear();
  }
  
@@ -1138,7 +1178,7 @@ index 68cf2bf..1cbd373 100644
  bool FrameBuffer::isValid(bool _forceCheck) const
  {
  	if (!_forceCheck) {
-@@ -272,6 +326,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -272,6 +330,54 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 start = (m_startAddress >> 2) + static_cast<u32>(m_clearParams.uly) * ci_width_in_dwords;
  		const u32 * dst = pData + start;
  		u32 wrongPixels = 0;
@@ -1193,7 +1233,7 @@ index 68cf2bf..1cbd373 100644
  		for (s32 y = m_clearParams.uly; y < lry; ++y) {
  			for (s32 x = m_clearParams.ulx; x < m_clearParams.lrx; ++x) {
  				if ((dst[x] & 0xFFFEFFFE) != testColor)
-@@ -280,6 +382,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -280,6 +386,7 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  			dst += ci_width_in_dwords;
  		}
  		return wrongPixels < (m_endAddress - m_startAddress) / 400; // threshold level 1% of dwords
@@ -1201,7 +1241,7 @@ index 68cf2bf..1cbd373 100644
  	} else if (m_fingerprint) {
  			//check if our fingerprint is still there
  			u32 start = m_startAddress >> 2;
-@@ -293,11 +396,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
+@@ -293,11 +400,56 @@ bool FrameBuffer::isValid(bool _forceCheck) const
  		const u32 size_dwords = size >> 2;
  		u32 start = m_startAddress >> 2;
  		u32 wrongPixels = 0;
@@ -1258,7 +1298,7 @@ index 68cf2bf..1cbd373 100644
  	}
  	return true; // No data to decide
  }
-@@ -471,6 +619,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
+@@ -471,6 +623,12 @@ CachedTexture * FrameBuffer::getTexture(u32 _t)
  	const bool getDepthTexture = m_isDepthBuffer &&
  								 gDP.colorImage.address == gDP.depthImageAddress &&
  								 m_pDepthBuffer != nullptr &&
@@ -1271,7 +1311,7 @@ index 68cf2bf..1cbd373 100644
  								 (config.generalEmulation.hacks & hack_ZeldaMM) == 0;
  	CachedTexture *pTexture = getDepthTexture ? m_pDepthBuffer->m_pDepthBufferTexture : m_pTexture;
  
-@@ -650,6 +804,12 @@ void FrameBufferList::init()
+@@ -650,6 +808,12 @@ void FrameBufferList::init()
  void FrameBufferList::destroy() {
  	gfxContext.bindFramebuffer(bufferTarget::FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
  	m_list.clear();
@@ -1284,7 +1324,7 @@ index 68cf2bf..1cbd373 100644
  	m_pCurrent = nullptr;
  	m_pCopy = nullptr;
  	m_overscan.destroy();
-@@ -687,22 +847,62 @@ void FrameBufferList::setCurrentDrawBuffer() const
+@@ -687,22 +851,62 @@ void FrameBufferList::setCurrentDrawBuffer() const
  		gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, m_list.back().m_FBO);
  }
  
@@ -1347,7 +1387,7 @@ index 68cf2bf..1cbd373 100644
  }
  
  inline
-@@ -731,15 +931,27 @@ void FrameBufferList::removeIntersections()
+@@ -731,15 +935,27 @@ void FrameBufferList::removeIntersections()
  		if (iter->m_startAddress <= m_pCurrent->m_startAddress && iter->m_endAddress >= m_pCurrent->m_startAddress) { // [  {  ]
  			if (isOverlapping(&(*iter), m_pCurrent)) {
  				iter->m_endAddress = m_pCurrent->m_startAddress - 1;
@@ -1375,7 +1415,7 @@ index 68cf2bf..1cbd373 100644
  		}
  	} while (iter != m_list.begin());
  }
-@@ -757,6 +969,9 @@ void FrameBufferList::updateCurrentBufferEndAddress()
+@@ -757,6 +973,9 @@ void FrameBufferList::updateCurrentBufferEndAddress()
  	if (m_pCurrent == nullptr)
  		return;
  	m_pCurrent->updateEndAddress();
@@ -1385,7 +1425,7 @@ index 68cf2bf..1cbd373 100644
  	removeIntersections();
  }
  
-@@ -767,10 +982,18 @@ void FrameBufferList::_createScreenSizeBuffer()
+@@ -767,10 +986,18 @@ void FrameBufferList::_createScreenSizeBuffer()
  	m_list.emplace_front();
  	FrameBuffer & buffer = m_list.front();
  	buffer.init(VI.width * 2, G_IM_FMT_RGBA, G_IM_SIZ_16b, static_cast<u16>(VI.width), false);
@@ -1404,7 +1444,7 @@ index 68cf2bf..1cbd373 100644
  	if (_width > 640)
  		return;
  
-@@ -799,6 +1022,9 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -799,6 +1026,9 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		bPrevIsDepth = m_pCurrent->m_isDepthBuffer;
  		m_pCurrent->m_readable = true;
  		m_pCurrent->updateEndAddress();
@@ -1414,7 +1454,7 @@ index 68cf2bf..1cbd373 100644
  
  		if (!m_pCurrent->m_isDepthBuffer &&
  			!m_pCurrent->m_copiedToRdram &&
-@@ -812,12 +1038,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -812,12 +1042,29 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		removeIntersections();
  	}
  
@@ -1444,7 +1484,7 @@ index 68cf2bf..1cbd373 100644
  
  	auto isSubBuffer = [_address, _width, _size, &wnd](const FrameBuffer * _pBuffer) -> bool
  	{
-@@ -861,14 +1104,46 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -861,14 +1108,46 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  				return;
  			} else if (isOverlappingBuffer(m_pCurrent)) {
  				m_pCurrent->m_endAddress = _address - 1;
@@ -1491,7 +1531,7 @@ index 68cf2bf..1cbd373 100644
  			removeBuffer(m_pCurrent->m_startAddress);
  			m_pCurrent = nullptr;
  		} else {
-@@ -897,6 +1172,14 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
+@@ -897,6 +1176,14 @@ void FrameBufferList::saveBuffer(u32 _address, u16 _format, u16 _size, u16 _widt
  		FrameBuffer & buffer = m_list.front();
  		buffer.init(_address, _format, _size, _width, _cfb);
  		m_pCurrent = &buffer;
@@ -1506,7 +1546,7 @@ index 68cf2bf..1cbd373 100644
  		RDRAMtoColorBuffer::get().copyFromRDRAM(m_pCurrent);
  		if (_cfb)
  			m_pCurrent->copyRdram();
-@@ -945,6 +1228,9 @@ void FrameBufferList::removeAux()
+@@ -945,6 +1232,9 @@ void FrameBufferList::removeAux()
  				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
  			}
  			iter = m_list.erase(iter);
@@ -1516,7 +1556,7 @@ index 68cf2bf..1cbd373 100644
  			if (iter == m_list.end())
  				return;
  		}
-@@ -960,6 +1246,9 @@ void FrameBufferList::removeBuffer(u32 _address )
+@@ -960,6 +1250,9 @@ void FrameBufferList::removeBuffer(u32 _address )
  				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
  			}
  			m_list.erase(iter);
@@ -1526,7 +1566,7 @@ index 68cf2bf..1cbd373 100644
  			return;
  		}
  }
-@@ -974,6 +1263,9 @@ void FrameBufferList::removeBuffers(u32 _width)
+@@ -974,6 +1267,9 @@ void FrameBufferList::removeBuffers(u32 _width)
  				gfxContext.bindFramebuffer(bufferTarget::DRAW_FRAMEBUFFER, ObjectHandle::defaultFramebuffer);
  			}
  			iter = m_list.erase(iter);
@@ -1536,7 +1576,7 @@ index 68cf2bf..1cbd373 100644
  			if (iter == m_list.end())
  				return;
  		}
-@@ -1101,15 +1393,31 @@ void FrameBufferList::_renderScreenSizeBuffer()
+@@ -1101,18 +1397,51 @@ void FrameBufferList::_renderScreenSizeBuffer()
  	blitParams.srcY0 = srcCoord[3];
  	blitParams.srcX1 = srcCoord[2];
  	blitParams.srcY1 = srcCoord[1];
@@ -1568,7 +1608,27 @@ index 68cf2bf..1cbd373 100644
  	blitParams.filter = downscale || config.generalEmulation.enableHybridFilter > 0 ?
  		textureParameters::FILTER_LINEAR :
  		textureParameters::FILTER_NEAREST; //upscale; hybridFilter disabled
-@@ -1330,13 +1638,27 @@ void FrameBufferList::OverscanBuffer::init()
++#ifdef __3DS__
++	if (ctr64_aspect_applied() == 3) {
++		s32 pw = abs(blitParams.srcX1 - blitParams.srcX0);
++		s32 ph = abs(blitParams.srcY1 - blitParams.srcY0);
++		if (pw <= 0) pw = static_cast<s32>(wndWidth);
++		if (ph <= 0) ph = static_cast<s32>(wndHeight);
++		while (pw > static_cast<s32>(screenWidth)) pw = (pw + 1) / 2;
++		while (ph > static_cast<s32>(screenHeight)) ph = (ph + 1) / 2;
++		const s32 px = (static_cast<s32>(screenWidth) - pw) / 2;
++		const s32 py = (static_cast<s32>(screenHeight) - ph) / 2 + static_cast<s32>(wndHeightOffset);
++		blitParams.dstX0 = px;
++		blitParams.dstY0 = py;
++		blitParams.dstX1 = px + pw;
++		blitParams.dstY1 = py + ph;
++		blitParams.filter = textureParameters::FILTER_NEAREST;
++	}
++#endif
+ 	blitParams.mask = blitMask::COLOR_BUFFER;
+ 	blitParams.tex[0] = pBufferTexture;
+ 	blitParams.combiner = downscale ? CombinerInfo::get().getTexrectDownscaleCopyProgram() :
+@@ -1330,13 +1659,27 @@ void FrameBufferList::OverscanBuffer::init()
  	if (m_enabled)
  		m_FBO = gfxContext.createFramebuffer();
  
@@ -1600,7 +1660,18 @@ index 68cf2bf..1cbd373 100644
  }
  
  void FrameBufferList::OverscanBuffer::destroy()
-@@ -1464,6 +1786,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
+@@ -1443,6 +1786,10 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
+ 	blitParams.filter = downscale || config.generalEmulation.enableHybridFilter > 0 ?
+ 		textureParameters::FILTER_LINEAR :
+ 		textureParameters::FILTER_NEAREST; //upscale; hybridFilter disabled
++#ifdef __3DS__
++	if (ctr64_aspect_applied() == 3)
++		blitParams.filter = textureParameters::FILTER_NEAREST;
++#endif
+ 	if (config.frameBufferEmulation.copyDepthToMainDepthBuffer != 0) {
+ 		blitParams.tex[1] = m_pDepthTexture;
+ 		blitParams.combiner = downscale ? CombinerInfo::get().getTexrectColorAndDepthDownscaleCopyProgram() :
+@@ -1464,6 +1811,7 @@ void FrameBufferList::OverscanBuffer::draw(u32 _fullHeight, bool _PAL)
  
  void FrameBufferList::renderBuffer()
  {
@@ -1608,7 +1679,29 @@ index 68cf2bf..1cbd373 100644
  	if (g_debugger.isDebugMode()) {
  		g_debugger.draw();
  		return;
-@@ -1631,7 +1954,7 @@ void FrameBufferList::renderBuffer()
+@@ -1618,6 +1966,21 @@ void FrameBufferList::renderBuffer()
+ 	blitParams.filter = downscale || config.generalEmulation.enableHybridFilter > 0 ?
+ 		textureParameters::FILTER_LINEAR :
+ 		textureParameters::FILTER_NEAREST; //upscale; hybridFilter disabled
++#ifdef __3DS__
++	if (ctr64_aspect_applied() == 3) {
++		s32 pw = abs(blitParams.srcX1 - blitParams.srcX0);
++		s32 ph = abs(blitParams.srcY1 - blitParams.srcY0);
++		while (pw > static_cast<s32>(blitParams.dstWidth)) pw = (pw + 1) / 2;
++		while (ph > static_cast<s32>(blitParams.dstHeight)) ph = (ph + 1) / 2;
++		const s32 px = (static_cast<s32>(blitParams.dstWidth) - pw) / 2;
++		const s32 py = (static_cast<s32>(blitParams.dstHeight) - ph) / 2;
++		blitParams.dstX0 = px;
++		blitParams.dstY0 = py;
++		blitParams.dstX1 = px + pw;
++		blitParams.dstY1 = py + ph;
++		blitParams.filter = textureParameters::FILTER_NEAREST;
++	}
++#endif
+ 	if (config.frameBufferEmulation.copyDepthToMainDepthBuffer != 0) {
+ 		blitParams.tex[1] = pBuffer->m_pDepthTexture;
+ 		blitParams.combiner = downscale ? CombinerInfo::get().getTexrectColorAndDepthDownscaleCopyProgram() :
+@@ -1631,7 +1994,7 @@ void FrameBufferList::renderBuffer()
  	blitParams.readBuffer = readBuffer;
  	blitParams.invertY = config.frameBufferEmulation.enableOverscan == 0;
  
@@ -1617,7 +1710,7 @@ index 68cf2bf..1cbd373 100644
  
  	if (pNextBuffer != nullptr) {
  		pNextBuffer->m_isMainBuffer = true;
-@@ -1711,12 +2034,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
+@@ -1711,12 +2074,31 @@ void FrameBufferList::fillRDRAM(s32 ulx, s32 uly, s32 lrx, s32 lry)
  	dst += static_cast<u32>(uly) * ci_width_in_dwords;
  	if (!isMemoryWritable(dst, lowerBound - gDP.colorImage.address))
  		return;
@@ -1649,7 +1742,7 @@ index 68cf2bf..1cbd373 100644
  
  	m_pCurrent->setBufferClearParams(gDP.fillColor.color, ulx, uly, lrx, lry);
  }
-@@ -1808,3 +2150,64 @@ void calcCoordsScales(const FrameBuffer * _pBuffer, f32 & _scaleX, f32 & _scaleY
+@@ -1808,3 +2190,64 @@ void calcCoordsScales(const FrameBuffer * _pBuffer, f32 & _scaleX, f32 & _scaleY
  	_scaleX = 1.0f / f32(bufferWidth);
  	_scaleY = 1.0f / f32(bufferHeight);
  }
@@ -1848,7 +1941,7 @@ index 2041bac..35d026f 100644
  
  		void drawTriangles(const DrawTriangleParameters & _params);
 diff --git a/GLideN64/src/GraphicsDrawer.cpp b/GLideN64/src/GraphicsDrawer.cpp
-index a2fb0af..3ffe3fb 100644
+index a2fb0af..ec462d8 100644
 --- a/GLideN64/src/GraphicsDrawer.cpp
 +++ b/GLideN64/src/GraphicsDrawer.cpp
 @@ -1,3 +1,8 @@
@@ -1886,7 +1979,18 @@ index a2fb0af..3ffe3fb 100644
  
  	if ((gSP.geometryMode & G_LIGHTING) == 0) {
  		if ((gSP.geometryMode & G_SHADE) == 0) {
-@@ -83,7 +95,7 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
+@@ -76,6 +88,10 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
+ 				vtx.g = vtx.flat_g = vtx0.g;
+ 				vtx.b = vtx.flat_b = vtx0.b;
+ 				vtx.a = vtx.flat_a = vtx0.a;
++#ifdef __3DS__
++				vtx.packedColor = vtx0.packedColor;
++				vtx.colorPacked = vtx0.colorPacked;
++#endif
+ 			}
+ 		}
+ 	}
+@@ -83,7 +99,7 @@ void GraphicsDrawer::addTriangle(u32 _v0, u32 _v1, u32 _v2)
  	if (gDP.otherMode.depthSource == G_ZS_PRIM) {
  		for (u32 i = firstIndex; i < triangles.num; ++i) {
  			SPVertex & vtx = triangles.vertices[triangles.elements[i]];
@@ -1895,7 +1999,7 @@ index a2fb0af..3ffe3fb 100644
  		}
  	}
  }
-@@ -265,6 +277,19 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -265,6 +281,19 @@ void GraphicsDrawer::_legacyBlending() const
  	if (gDP.otherMode.forceBlender != 0 && gDP.otherMode.cycleType < G_CYC_COPY) {
  		BlendParam sfactor, dfactor;
  
@@ -1915,7 +2019,7 @@ index a2fb0af..3ffe3fb 100644
  		switch (blendmode)
  		{
  			// Mace objects
-@@ -317,8 +342,12 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -317,8 +346,12 @@ void GraphicsDrawer::_legacyBlending() const
  			//Space Invaders
  		case 0x0448: // Add
  		case 0x055A:
@@ -1929,7 +2033,7 @@ index a2fb0af..3ffe3fb 100644
  			break;
  
  		case 0xc712: // Pokemon Stadium?
-@@ -336,14 +365,24 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -336,14 +369,24 @@ void GraphicsDrawer::_legacyBlending() const
  			dfactor = blend::ONE_MINUS_SRC_ALPHA;
  			break;
  
@@ -1956,7 +2060,7 @@ index a2fb0af..3ffe3fb 100644
  		case 0xC912: //40 winks, clr_in * a_fog + clr_mem * 1
  			sfactor = blend::SRC_ALPHA;
  			dfactor = blend::ONE;
-@@ -376,10 +415,57 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -376,10 +419,57 @@ void GraphicsDrawer::_legacyBlending() const
  			break;
  
  		default:
@@ -2014,7 +2118,7 @@ index a2fb0af..3ffe3fb 100644
  		}
  
  		gfxContext.enable(enable::BLEND, true);
-@@ -394,6 +480,12 @@ void GraphicsDrawer::_legacyBlending() const
+@@ -394,6 +484,12 @@ void GraphicsDrawer::_legacyBlending() const
  			if (gDP.otherMode.c2_m2a == 1)
  				useMemColor = true;
  		}
@@ -2027,7 +2131,7 @@ index a2fb0af..3ffe3fb 100644
  		if (useMemColor) {
  			gfxContext.enable(enable::BLEND, true);
  			gfxContext.setBlending(blend::ZERO, blend::ONE);
-@@ -587,6 +679,7 @@ void GraphicsDrawer::_dualSourceBlending() const
+@@ -587,6 +683,7 @@ void GraphicsDrawer::_dualSourceBlending() const
  void GraphicsDrawer::setBlendMode(bool _forceLegacyBlending) const
  {
  	bool blastCorpsHack = (config.generalEmulation.hacks & hack_blastCorps) != 0 &&
@@ -2035,7 +2139,7 @@ index a2fb0af..3ffe3fb 100644
  						  gSP.texture.on == 0 && gDP.otherMode.cycleType < G_CYC_COPY && currentCombiner()->usesTexture();
  
  	if (blastCorpsHack) {
-@@ -632,8 +725,10 @@ void GraphicsDrawer::_updateTextures() const
+@@ -632,8 +729,10 @@ void GraphicsDrawer::_updateTextures() const
  		for (u32 t = 0; t < 2; ++t) {
  			if (pCurrentCombiner->usesTile(t))
  				textureCache().update(t);
@@ -2046,7 +2150,7 @@ index a2fb0af..3ffe3fb 100644
  		}
  	}
  	gDP.changed &= ~(CHANGED_TILE | CHANGED_TMEM);
-@@ -642,6 +737,7 @@ void GraphicsDrawer::_updateTextures() const
+@@ -642,6 +741,7 @@ void GraphicsDrawer::_updateTextures() const
  
  void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  {
@@ -2054,7 +2158,7 @@ index a2fb0af..3ffe3fb 100644
  	CombinerInfo & cmbInfo = CombinerInfo::get();
  	cmbInfo.setPolygonMode(_drawingState);
  	cmbInfo.update();
-@@ -666,10 +762,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -666,10 +766,18 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		_updateTextures();
  	}
  
@@ -2073,7 +2177,7 @@ index a2fb0af..3ffe3fb 100644
  
  	cmbInfo.updateParameters();
  
-@@ -785,7 +889,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -785,7 +893,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  		}
  
  		setDepthCopyParameters();
@@ -2082,7 +2186,7 @@ index a2fb0af..3ffe3fb 100644
  	} else if (m_depthCopyMode != BgDepthCopyMode::eCopyDone &&
  		isCurrentColorImageDepthImage() &&
  		config.generalEmulation.enableFragmentDepthWrite != 0 &&
-@@ -819,6 +923,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
+@@ -819,6 +927,7 @@ void GraphicsDrawer::_updateStates(DrawingState _drawingState) const
  
  void GraphicsDrawer::_prepareDrawTriangle(DrawingState _drawingState)
  {
@@ -2090,7 +2194,7 @@ index a2fb0af..3ffe3fb 100644
  	m_texrectDrawer.draw();
  
  	if ((m_modifyVertices & MODIFY_XY) != 0)
-@@ -846,33 +951,168 @@ bool GraphicsDrawer::_canDraw() const
+@@ -846,33 +955,168 @@ bool GraphicsDrawer::_canDraw() const
  	return config.frameBufferEmulation.enable == 0 || frameBufferList().getCurrent() != nullptr;
  }
  
@@ -2265,7 +2369,7 @@ index a2fb0af..3ffe3fb 100644
  		}
  		frameBufferList().setBufferChanged(maxY);
  		if (config.frameBufferEmulation.copyDepthToRDRAM == Config::cdSoftwareRender &&
-@@ -882,11 +1122,22 @@ void GraphicsDrawer::drawTriangles()
+@@ -882,11 +1126,22 @@ void GraphicsDrawer::drawTriangles()
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2288,7 +2392,17 @@ index a2fb0af..3ffe3fb 100644
  	dropRenderState();
  }
  
-@@ -948,6 +1199,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -899,6 +1154,9 @@ void GraphicsDrawer::drawScreenSpaceTriangle(u32 _numVtx, graphics::DrawModePara
+ 	for (u32 i = 0; i < _numVtx; ++i) {
+ 		SPVertex & vtx = m_dmaVertices[i];
+ 		vtx.modify = MODIFY_ALL;
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 		maxY = std::max(maxY, vtx.y);
+ 
+ 		vtx.clip = 0;
+@@ -948,6 +1206,9 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  {
  	if (_numVtx == 0 || !_canDraw())
  		return;
@@ -2298,7 +2412,7 @@ index a2fb0af..3ffe3fb 100644
  	_prepareDrawTriangle(DrawingState::Triangle);
  
  	Context::DrawTriangleParameters triParams;
-@@ -977,6 +1231,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
+@@ -977,6 +1238,11 @@ void GraphicsDrawer::drawDMATriangles(u32 _numVtx)
  				pCurrentDepthBuffer->setDirty();
  		}
  	} else {
@@ -2310,7 +2424,7 @@ index a2fb0af..3ffe3fb 100644
  		gfxContext.drawTriangles(triParams);
  	}
  	dropRenderState();
-@@ -1072,6 +1331,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1072,6 +1338,10 @@ void GraphicsDrawer::_drawThickLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  {
@@ -2321,7 +2435,7 @@ index a2fb0af..3ffe3fb 100644
  	m_texrectDrawer.draw();
  	m_statistics.lines++;
  
-@@ -1108,6 +1371,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
+@@ -1108,6 +1378,7 @@ void GraphicsDrawer::drawLine(u32 _v0, u32 _v1, float _width, u32 _flag)
  
  void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  {
@@ -2329,7 +2443,7 @@ index a2fb0af..3ffe3fb 100644
  	m_texrectDrawer.draw();
  	m_statistics.fillRects++;
  
-@@ -1125,7 +1389,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
+@@ -1125,7 +1396,7 @@ void GraphicsDrawer::drawRect(int _ulx, int _uly, int _lrx, int _lry)
  
  	gfxContext.enable(enable::CULL_FACE, false);
  
@@ -2338,7 +2452,7 @@ index a2fb0af..3ffe3fb 100644
  	const float W = 1.0f;
  	m_rect[0].x = static_cast<f32>(_ulx);
  	m_rect[0].y = static_cast<f32>(_uly);
-@@ -1319,9 +1583,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
+@@ -1319,9 +1590,29 @@ bool texturedRectPaletteMod(const GraphicsDrawer::TexturedRectParams & _params)
  // Return true if actuial rendering is not necessary
  static bool(*texturedRectSpecial)(const GraphicsDrawer::TexturedRectParams & _params) = nullptr;
  
@@ -2368,7 +2482,7 @@ index a2fb0af..3ffe3fb 100644
  	m_drawingState = DrawingState::TexRect;
  	m_statistics.texRects++;
  
-@@ -1336,9 +1620,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1336,9 +1627,42 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			m_texrectDrawer.draw();
  		gSP.changed &= ~CHANGED_GEOMETRYMODE; // Don't update cull mode
  		gSP.changed &= ~CHANGED_VIEWPORT; // Don't update viewport
@@ -2411,7 +2525,7 @@ index a2fb0af..3ffe3fb 100644
  
  		if (_params.texrectCmd && texturedRectSpecial != nullptr && texturedRectSpecial(_params)) {
  			gSP.changed |= CHANGED_GEOMETRYMODE | CHANGED_VIEWPORT;
-@@ -1369,7 +1686,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1369,7 +1693,7 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  		&& (cache.current[0] != nullptr)
  		//		&& (cache.current[0] == nullptr || cache.current[0]->format == G_IM_FMT_RGBA || cache.current[0]->format == G_IM_FMT_CI)
  		&& !bUseFbTexture && !bUseHdTexture);
@@ -2420,7 +2534,7 @@ index a2fb0af..3ffe3fb 100644
  	const float W = 1.0f;
  	const f32 ulx = _params.ulx;
  	const f32 uly = _params.uly;
-@@ -1514,6 +1831,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1514,6 +1838,15 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  	m_rect[3].bc1 = 1.0f;
  
  
@@ -2436,7 +2550,7 @@ index a2fb0af..3ffe3fb 100644
  	if (bUseTexrectDrawer) {
  		if (m_bBGMode) {
  			m_texrectDrawer.addBackgroundRect();
-@@ -1523,7 +1849,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
+@@ -1523,7 +1856,12 @@ void GraphicsDrawer::drawTexturedRect(const TexturedRectParams & _params)
  			return;
  	}
  
@@ -2449,7 +2563,7 @@ index a2fb0af..3ffe3fb 100644
  	Context::DrawRectParameters rectParams;
  	rectParams.mode = drawmode::TRIANGLE_STRIP;
  	rectParams.verticesCount = 4;
-@@ -1848,6 +2179,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
+@@ -1848,6 +2186,10 @@ void GraphicsDrawer::_setSpecialTexrect() const
  		texturedRectSpecial = texturedRectPaletteMod;
  	else
  		texturedRectSpecial = nullptr;
@@ -4839,7 +4953,7 @@ index e118b64..635b0c1 100644
  void gDPFillRectangle( s32 ulx, s32 uly, s32 lrx, s32 lry );
  void gDPSetConvert( s32 k0, s32 k1, s32 k2, s32 k3, s32 k4, s32 k5 );
 diff --git a/GLideN64/src/gSP.cpp b/GLideN64/src/gSP.cpp
-index d6662d9..34f8f18 100644
+index d6662d9..1d601af 100644
 --- a/GLideN64/src/gSP.cpp
 +++ b/GLideN64/src/gSP.cpp
 @@ -1,4 +1,6 @@
@@ -4932,7 +5046,17 @@ index d6662d9..34f8f18 100644
  	} else {
  		for(int j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[v+j];
-@@ -941,6 +993,7 @@ template <u32 VNUM>
+@@ -860,6 +912,9 @@ void gSPProcessVertex(u32 v, SPVertex * spVtx)
+ 		vPos[i][2] = vtx.z;
+ 		vPos[i][3] = 0.0f;
+ 		vtx.modify = 0;
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 	}
+ 
+ 	gSPTransformVertex<VNUM>(v, spVtx, gSP.matrix.combined );
+@@ -941,6 +996,7 @@ template <u32 VNUM>
  u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  {
  	const u32 end = n - (n%VNUM) + v0;
@@ -4940,7 +5064,7 @@ index d6662d9..34f8f18 100644
  	for (; vi < end; vi += VNUM) {
  		for(u32 j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[vi+j];
-@@ -955,7 +1008,7 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -955,7 +1011,7 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  				vtx.nx = _FIXED2FLOATCOLOR(orgVtx->normal.x, 7);
  				vtx.ny = _FIXED2FLOATCOLOR(orgVtx->normal.y, 7);
  				vtx.nz = _FIXED2FLOATCOLOR(orgVtx->normal.z, 7);
@@ -4949,7 +5073,7 @@ index d6662d9..34f8f18 100644
  					vtx.r = orgVtx->normal.x;
  					vtx.g = orgVtx->normal.y;
  					vtx.b = orgVtx->normal.z;
-@@ -966,6 +1019,9 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -966,6 +1022,9 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  				vtx.b = _FIXED2FLOATCOLOR(orgVtx->color.b, 8);
  			}
  			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
@@ -4959,7 +5083,7 @@ index d6662d9..34f8f18 100644
  
  			++orgVtx;
  		}
-@@ -974,8 +1030,368 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
+@@ -974,8 +1033,368 @@ u32 gSPLoadVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi, u3
  	return vi;
  }
  
@@ -5328,7 +5452,7 @@ index d6662d9..34f8f18 100644
  	DebugMsg(DEBUG_NORMAL, "gSPVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1002,15 +1418,26 @@ void gSPVertex(u32 a, u32 n, u32 v0)
+@@ -1002,15 +1421,26 @@ void gSPVertex(u32 a, u32 n, u32 v0)
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -5355,7 +5479,7 @@ index d6662d9..34f8f18 100644
  	for (; vi < end; vi += VNUM) {
  		for(u32 j = 0; j < VNUM; ++j) {
  			SPVertex & vtx = spVtx[vi+j];
-@@ -1025,7 +1452,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1025,7 +1455,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  				vtx.nx = _FIXED2FLOATCOLOR((s8)color[3], 7);
  				vtx.ny = _FIXED2FLOATCOLOR((s8)color[2], 7);
  				vtx.nz = _FIXED2FLOATCOLOR((s8)color[1], 7);
@@ -5364,7 +5488,7 @@ index d6662d9..34f8f18 100644
  					vtx.r = (s8)color[3];
  					vtx.g = (s8)color[2];
  					vtx.b = (s8)color[1];
-@@ -1046,6 +1473,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1046,6 +1476,7 @@ u32 gSPLoadCIVertexData(const PDVertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  
  void gSPCIVertex( u32 a, u32 n, u32 v0 )
  {
@@ -5372,7 +5496,7 @@ index d6662d9..34f8f18 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCIVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1101,6 +1529,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
+@@ -1101,6 +1532,7 @@ u32 gSPLoadDMAVertexData(u32 address, SPVertex * spVtx, u32 v0, u32 vi, u32 n)
  
  void gSPDMAVertex( u32 a, u32 n, u32 v0 )
  {
@@ -5380,7 +5504,7 @@ index d6662d9..34f8f18 100644
  	DebugMsg(DEBUG_NORMAL, "gSPDMAVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1143,6 +1572,9 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1143,6 +1575,9 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  			vtx.g = _FIXED2FLOATCOLOR(orgVtx->color.g, 8);
  			vtx.b = _FIXED2FLOATCOLOR(orgVtx->color.b, 8);
  			vtx.a = _FIXED2FLOATCOLOR(orgVtx->color.a, 8);
@@ -5390,7 +5514,7 @@ index d6662d9..34f8f18 100644
  			++orgVtx;
  		}
  		gSPProcessVertex<VNUM>(vi, spVtx);
-@@ -1150,8 +1582,309 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
+@@ -1150,8 +1585,309 @@ u32 gSPLoadCBFDVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 vi
  	return vi;
  }
  
@@ -5700,7 +5824,7 @@ index d6662d9..34f8f18 100644
  	DebugMsg(DEBUG_NORMAL, "gSPCBFDVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1176,6 +1909,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
+@@ -1176,6 +1912,13 @@ void gSPCBFDVertex( u32 a, u32 n, u32 v0 )
  
  	const Vertex *vertex = (Vertex*)&RDRAM[address];
  	SPVertex * spVtx = dwnd().getDrawer().getVertexPtr(0);
@@ -5714,7 +5838,7 @@ index d6662d9..34f8f18 100644
  	u32 i = gSPLoadCBFDVertexData<VEC_OPT>(vertex, spVtx, v0, v0, n);
  	if (i < n + v0)
  		gSPLoadCBFDVertexData<1>(vertex + (i - v0), spVtx, v0, i, n);
-@@ -1229,6 +1969,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
+@@ -1229,6 +1972,7 @@ u32 gSPLoadF3DAMVertexData(const Vertex *orgVtx, SPVertex * spVtx, u32 v0, u32 v
  
  void gSPF3DAMVertex(u32 a, u32 n, u32 v0)
  {
@@ -5722,7 +5846,7 @@ index d6662d9..34f8f18 100644
  	DebugMsg(DEBUG_NORMAL, "gSPF3DAMVertex n = %i, v0 = %i, from %08x\n", n, v0, a);
  
  	if ((n + v0) > INDEXMAP_SIZE) {
-@@ -1393,6 +2134,12 @@ void gSPDisplayList( u32 dl )
+@@ -1393,6 +2137,12 @@ void gSPDisplayList( u32 dl )
  	}
  }
  
@@ -5735,7 +5859,7 @@ index d6662d9..34f8f18 100644
  void gSPBranchList( u32 dl )
  {
  	u32 address = RSP_SegmentToPhysical( dl );
-@@ -1406,6 +2153,11 @@ void gSPBranchList( u32 dl )
+@@ -1406,6 +2156,11 @@ void gSPBranchList( u32 dl )
  	DebugMsg(DEBUG_NORMAL, "gSPBranchList( 0x%08X ) nopush\n", dl );
  
  	if (address == (RSP.PC[RSP.PCi] - 8)) {
@@ -5747,7 +5871,7 @@ index d6662d9..34f8f18 100644
  		RSP.infloop = true;
  		RSP.PC[RSP.PCi] -= 8;
  		RSP.halt = true;
-@@ -1690,14 +2442,27 @@ void gSPInsertMatrix( u32 where, u32 num )
+@@ -1690,14 +2445,27 @@ void gSPInsertMatrix( u32 where, u32 num )
  void gSPModifyVertex( u32 _vtx, u32 _where, u32 _val )
  {
  	GraphicsDrawer & drawer = dwnd().getDrawer();
@@ -5775,7 +5899,7 @@ index d6662d9..34f8f18 100644
  			vtx0.modify |= MODIFY_RGBA;
  			DebugMsg(DEBUG_NORMAL, "gSPModifyVertex: RGBA(%02f, %02f, %02f, %02f);\n", vtx0.r, vtx0.g, vtx0.b, vtx0.a);
  			break;
-@@ -2035,7 +2800,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
+@@ -2035,7 +2803,7 @@ void _loadSpriteImage(const uSprite *_pSprite)
  			gDP.tiles[0].frameBufferAddress = pBuffer->m_startAddress;
  			gDP.tiles[0].textureMode = TEXTUREMODE_FRAMEBUFFER_BG;
  			gDP.tiles[0].loadType = LOADTYPE_TILE;
@@ -5784,7 +5908,7 @@ index d6662d9..34f8f18 100644
  		}
  	}
  }
-@@ -2065,18 +2830,18 @@ void gSPSprite2DBase(u32 _base)
+@@ -2065,18 +2833,18 @@ void gSPSprite2DBase(u32 _base)
  	gSPTexture( 1.0f, 1.0f, 0, 0, TRUE );
  	gDP.otherMode.texturePersp = 1;
  
@@ -5891,7 +6015,7 @@ index a740aad..969675e 100644
 +#endif
  }
 diff --git a/GLideN64/src/uCodes/F5Indi_Naboo.cpp b/GLideN64/src/uCodes/F5Indi_Naboo.cpp
-index b661ea9..3aefc08 100644
+index b661ea9..c460c7d 100644
 --- a/GLideN64/src/uCodes/F5Indi_Naboo.cpp
 +++ b/GLideN64/src/uCodes/F5Indi_Naboo.cpp
 @@ -721,7 +721,7 @@ bool F5INDI_AddVertices(const u32 _vert[3], GraphicsDrawer & _drawer)
@@ -5903,7 +6027,17 @@ index b661ea9..3aefc08 100644
  
  		_drawer.getCurrentDMAVertex() = vtx;
  	}
-@@ -1011,7 +1011,7 @@ u32 F5INDI_TexrectGenVertexMask(u32 _mask, u32 _limAddr, u32 _vtxAddr)
+@@ -778,6 +778,9 @@ void F5INDI_Tri(u32 _w0, u32 _w1)
+ 		vtx.g = color[2] * 0.0039215689f;
+ 		vtx.b = color[1] * 0.0039215689f;
+ 		vtx.a = color[0] * 0.0039215689f;
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 
+ 		if (useTex) {
+ 			const u32 st = texbase[i];
+@@ -1011,7 +1014,7 @@ u32 F5INDI_TexrectGenVertexMask(u32 _mask, u32 _limAddr, u32 _vtxAddr)
  static
  void F5INDI_AddParticle(f32 _ulx, f32 _uly, f32 _lrx, f32 _lry, s16 _s0, s16 _t0, f32 _dsdx, f32 _dtdy)
  {
@@ -5912,11 +6046,68 @@ index b661ea9..3aefc08 100644
  	const f32 W = 1.0f;
  
  	const f32 offsetX = (_lrx - _ulx) * _dsdx;
+@@ -1035,6 +1038,9 @@ void F5INDI_AddParticle(f32 _ulx, f32 _uly, f32 _lrx, f32 _lry, s16 _s0, s16 _t0
+ 		vtx.g = gDP.primColor.g;
+ 		vtx.b = gDP.primColor.b;
+ 		vtx.a = gDP.primColor.a;
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 	};
+ 
+ 	setupVertex(_ulx, _uly, uls, ult);
+@@ -1577,6 +1583,9 @@ void F5Naboo_DrawPolygons()
+ 			vtx.g = _FIXED2FLOATCOLOR(color[0x1 ^ 3], 8);
+ 			vtx.b = _FIXED2FLOATCOLOR(color[0x2 ^ 3], 8);
+ 			vtx.a = _FIXED2FLOATCOLOR(color[0x3 ^ 3], 8);
++#ifdef __3DS__
++			vtx.colorPacked = 0;
++#endif
+ 			alphaSum += color[0x3 ^ 3];
+ 		}
+ 		if (data.HH == 0) {
+@@ -1606,6 +1615,9 @@ void F5Naboo_DrawPolygons()
+ 						if (alphaSum2 == 0) {
+ 							SPVertex & vtx = drawer.getVertex(vtxIdx[0]);
+ 							vtx.a = _FIXED2FLOATCOLOR(alphas[0], 8);
++#ifdef __3DS__
++							vtx.colorPacked = 0;
++#endif
+ 							*(DMEM + (0x103 ^ 3)) = 0x20;
+ 							F5Naboo_PrepareAndDrawTriangle(vtxIdx, drawer);
+ 						} else {
+@@ -1613,6 +1625,9 @@ void F5Naboo_DrawPolygons()
+ 							for (u32 i = 0; i < 3; ++i) {
+ 								SPVertex & vtx = drawer.getVertex(vtxIdx[i]);
+ 								vtx.a = _FIXED2FLOATCOLOR(alphas[i], 8);
++#ifdef __3DS__
++								vtx.colorPacked = 0;
++#endif
+ 							}
+ 							F5Naboo_PrepareAndDrawTriangle(vtxIdx, drawer);
+ 						}
 diff --git a/GLideN64/src/uCodes/F5Rogue.cpp b/GLideN64/src/uCodes/F5Rogue.cpp
-index 3648c05..562c161 100644
+index 3648c05..d5125fc 100644
 --- a/GLideN64/src/uCodes/F5Rogue.cpp
 +++ b/GLideN64/src/uCodes/F5Rogue.cpp
-@@ -1061,7 +1061,7 @@ void _addVertices(const u32 _vert[3], GraphicsDrawer & _drawer)
+@@ -200,6 +200,9 @@ void F3DSWRS_PrepareVertices(const u32* _vert,
+ 		vtx.g = _FIXED2FLOATCOLOR(color[2], 8 );
+ 		vtx.b = _FIXED2FLOATCOLOR(color[1], 8 );
+ 		vtx.a = _FIXED2FLOATCOLOR(color[0], 8 );
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 
+ 		if (_useTex) {
+ 			const u32 st = *(u32*)&_texbase[4 * i];
+@@ -1058,10 +1061,14 @@ void _addVertices(const u32 _vert[3], GraphicsDrawer & _drawer)
+ 			vtx.g = vtx.flat_g = vtx0.g;
+ 			vtx.b = vtx.flat_b = vtx0.b;
+ 			vtx.a = vtx.flat_a = vtx0.a;
++#ifdef __3DS__
++			vtx.packedColor = vtx0.packedColor;
++			vtx.colorPacked = vtx0.colorPacked;
++#endif
  		}
  
  		if (gDP.otherMode.depthSource == G_ZS_PRIM)
@@ -6064,8 +6255,32 @@ index 013f13d..cc6eeea 100644
  	drawer.setBgDepthCopyMode(GraphicsDrawer::BgDepthCopyMode::eNone);
  	DebugMsg(DEBUG_NORMAL, "BgRectCopyOnePiece\n");
  }
+diff --git a/GLideN64/src/uCodes/ZSort.cpp b/GLideN64/src/uCodes/ZSort.cpp
+index d7d667c..b52fee4 100644
+--- a/GLideN64/src/uCodes/ZSort.cpp
++++ b/GLideN64/src/uCodes/ZSort.cpp
+@@ -105,6 +105,9 @@ void ZSort_DrawObject (u8 * _addr, u32 _type)
+ 		vtx.g = _addr[5^3] * 0.0039215689f;
+ 		vtx.b = _addr[6^3] * 0.0039215689f;
+ 		vtx.a = _addr[7^3] * 0.0039215689f;
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 		vtx.flag = 0;
+ 		vtx.HWLight = 0;
+ 		vtx.clip = 0;
+@@ -283,6 +286,9 @@ void ZSort_Lighting( u32 _w0, u32 _w1 )
+ 			vtx.b *= _FIXED2FLOATCOLOR(DMEM[(csrs++)^3], 8 );
+ 			vtx.a = _FIXED2FLOATCOLOR(DMEM[(csrs++)^3], 8 );
+ 		}
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 		DMEM[(cdest++)^3] = (u8)(vtx.r * 255.0f);
+ 		DMEM[(cdest++)^3] = (u8)(vtx.g * 255.0f);
+ 		DMEM[(cdest++)^3] = (u8)(vtx.b * 255.0f);
 diff --git a/GLideN64/src/uCodes/ZSortBOSS.cpp b/GLideN64/src/uCodes/ZSortBOSS.cpp
-index 8b0d561..89bfa99 100644
+index 8b0d561..86dc4b4 100644
 --- a/GLideN64/src/uCodes/ZSortBOSS.cpp
 +++ b/GLideN64/src/uCodes/ZSortBOSS.cpp
 @@ -1,5 +1,7 @@
@@ -6214,7 +6429,14 @@ index 8b0d561..89bfa99 100644
  		vtx.x = _FIXED2FLOAT(((s16*)_addr)[0 ^ 1], 2);
  		vtx.y = _FIXED2FLOAT(((s16*)_addr)[1 ^ 1], 2);
  		vtx.z = 0.0f;
-@@ -388,7 +462,7 @@ void ZSortBOSS_DrawObject(u8 * _addr, u32 _type)
+@@ -384,11 +458,14 @@ void ZSortBOSS_DrawObject(u8 * _addr, u32 _type)
+ 		vtx.g = _FIXED2FLOATCOLOR(_addr[5^3], 8 );
+ 		vtx.b = _FIXED2FLOATCOLOR(_addr[6^3], 8 );
+ 		vtx.a = _FIXED2FLOATCOLOR(_addr[7^3], 8 );
++#ifdef __3DS__
++		vtx.colorPacked = 0;
++#endif
+ 		vtx.flag = 0;
  		vtx.HWLight = 0;
  		vtx.clip = 0;
  		if(textured != 0) {
@@ -6223,7 +6445,7 @@ index 8b0d561..89bfa99 100644
  				vtx.s = _FIXED2FLOAT(((s16*)_addr)[4 ^ 1], 5);
  				vtx.t = _FIXED2FLOAT(((s16*)_addr)[5 ^ 1], 5);
  			} else {
-@@ -402,14 +476,20 @@ void ZSortBOSS_DrawObject(u8 * _addr, u32 _type)
+@@ -402,14 +479,20 @@ void ZSortBOSS_DrawObject(u8 * _addr, u32 _type)
  			if((invw == rgba) || (invw < 0))
  				vtx.w = 1.0f;
  			else
@@ -6246,7 +6468,7 @@ index 8b0d561..89bfa99 100644
  }
  
  static
-@@ -425,16 +505,19 @@ u32 ZSortBOSS_LoadObject(u32 _zHeader)
+@@ -425,16 +508,19 @@ u32 ZSortBOSS_LoadObject(u32 _zHeader)
  		{
  			w1 = ((u32*)addr)[1];
  			if(w1 != gstate.rdpcmds[0]) {
@@ -6266,7 +6488,7 @@ index 8b0d561..89bfa99 100644
  				ZSort_RDPCMD (0,  w1);
  				gstate.rdpcmds[2] = w1;
  			}
-@@ -458,6 +541,7 @@ void ZSortBOSS_Obj( u32 _w0, u32 _w1 )
+@@ -458,6 +544,7 @@ void ZSortBOSS_Obj( u32 _w0, u32 _w1 )
  	zHeader = RSP_SegmentToPhysical(_w1);
  	while(zHeader)
  		zHeader = ZSortBOSS_LoadObject(zHeader);
@@ -6274,7 +6496,7 @@ index 8b0d561..89bfa99 100644
  }
  
  void ZSortBOSS_TransposeMTX( u32, u32 _w1 )
-@@ -512,35 +596,16 @@ void ZSortBOSS_Lighting( u32 _w0, u32 _w1 )
+@@ -512,35 +599,16 @@ void ZSortBOSS_Lighting( u32 _w0, u32 _w1 )
  	u32 r9 = DMEM[0x944];
  	assert(r9 == 0);
  
@@ -6350,7 +6572,7 @@ index 8e3d81e..5631e74 100644
  
  #ifdef ANDROID
 diff --git a/custom/GLideN64/mupenplus/Config_mupenplus.cpp b/custom/GLideN64/mupenplus/Config_mupenplus.cpp
-index fb51f34..591069b 100644
+index fb51f34..9e26a59 100644
 --- a/custom/GLideN64/mupenplus/Config_mupenplus.cpp
 +++ b/custom/GLideN64/mupenplus/Config_mupenplus.cpp
 @@ -11,6 +11,8 @@
@@ -6475,8 +6697,8 @@ index fb51f34..591069b 100644
 +	 * exactly half size = a 2x2 average); needs frame buffer emulation and the New 3DS heap */
 +	g_ctr64AaApplied = ctr64_setting_aa && ctr64_aa_ready() && config.frameBufferEmulation.enable != 0;
 +	config.frameBufferEmulation.nativeResFactor = g_ctr64AaApplied ? 2 : 1;
-+	static const u32 aspects[] = {Config::a43, Config::aStretch, Config::aAdjust43};
-+	g_ctr64AspectApplied = ctr64_setting_aspect >= 0 && ctr64_setting_aspect < 3 ? ctr64_setting_aspect : 0;
++	static const u32 aspects[] = {Config::a43, Config::aStretch, Config::aAdjust43, Config::a43};
++	g_ctr64AspectApplied = ctr64_setting_aspect >= 0 && ctr64_setting_aspect < 4 ? ctr64_setting_aspect : 0;
 +	config.frameBufferEmulation.aspect = aspects[g_ctr64AspectApplied];
 +#endif
 +

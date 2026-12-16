@@ -79,7 +79,8 @@ bool ctr64_legacy_layout(void)
 
 void settings_publish(void)
 {
-    if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
+    if (g_settings.bottom_game && g_settings.aspect != ASPECT_43 && g_settings.aspect != ASPECT_PIXEL)
+        g_settings.aspect = ASPECT_43;
     const bool legacy_layout = ctr64_legacy_layout();
     ctr64_setting_fb_copy = legacy_layout ? 0 : g_settings.fb_copy;
     ctr64_setting_fb_emulation = legacy_layout ? 0 : g_settings.fb_emulation;
@@ -314,7 +315,8 @@ void settings_load(const char *path)
             ctrl_parse(s, k, v);
     }
     fclose(f);
-    if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
+    if (g_settings.bottom_game && g_settings.aspect != ASPECT_43 && g_settings.aspect != ASPECT_PIXEL)
+        g_settings.aspect = ASPECT_43;
 }
 
 bool settings_save(const char *path)
