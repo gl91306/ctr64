@@ -1634,9 +1634,19 @@ int main(void)
         else if (ra == REMOTE_RELAUNCH)
             remote_restart = true;
     }
-    if (choice != ROM_BROWSER_PICKED && !remote_restart) {
+    while (choice != ROM_BROWSER_PICKED && !remote_restart) {
         ctr64_time_mark("game list opens");
         choice = gpu_test ? ROM_BROWSER_GPU_TEST : rom_browser_pick(ROM_DIR, rom, sizeof(rom));
+        if (choice == ROM_BROWSER_REMOTE) {
+            const RemoteAction ra = remote_serve(DATA_DIR, rom, sizeof(rom));
+            if (ra == REMOTE_RUN)
+                choice = ROM_BROWSER_PICKED;
+            else if (ra == REMOTE_RELAUNCH)
+                remote_restart = true;
+            else
+                continue;
+        }
+        break;
     }
 
     if (choice == ROM_BROWSER_GPU_TEST) {

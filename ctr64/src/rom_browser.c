@@ -384,6 +384,12 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             boxart_end();
             return ROM_BROWSER_QUIT;
         }
+#ifdef CTR64_REMOTE
+        if ((held & (KEY_L | KEY_R)) == (KEY_L | KEY_R) && (down & KEY_SELECT)) {
+            boxart_end();
+            return ROM_BROWSER_REMOTE;
+        }
+#endif
         bool tap_settings = false, tap_theme = false;
         if (touch.tap && ui_hit(touch.x, touch.y, 0, UI_H - UI_FOOTER_H, UI_W, UI_FOOTER_H)) {
             tap_settings = touch.x >= g_foot_x[1] && touch.x < g_foot_x[2];

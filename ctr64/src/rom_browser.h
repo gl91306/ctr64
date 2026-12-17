@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-typedef enum { ROM_BROWSER_QUIT, ROM_BROWSER_PICKED, ROM_BROWSER_GPU_TEST } RomBrowserResult;
+typedef enum { ROM_BROWSER_QUIT, ROM_BROWSER_PICKED, ROM_BROWSER_GPU_TEST, ROM_BROWSER_REMOTE } RomBrowserResult;
 
 /* Bottom-screen ROM picker. Lists .z64/.n64/.v64 files in `dir`; SELECT runs the GPU test. */
 RomBrowserResult rom_browser_pick(const char *dir, char *out, size_t outsz);
