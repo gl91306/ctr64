@@ -39,6 +39,7 @@ add_executable(ctr64
   src/jpg.c
   src/rom_title.c
   src/rom_stream.c
+  src/statehash.c
   src/ui/ui.c
   src/video.c
   src/pica/pica.c

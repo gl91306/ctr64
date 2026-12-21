@@ -80,7 +80,14 @@ void video_set_wide(bool wide)
 {
     wide = wide && g_wide_supported;
     g_wide = wide;
-    pica_mtx_ortho_tilt(V.proj_screen, 0, (float)video_width(), 240, 0, 0.0f, 1.0f);
+    const u16 w = (u16)video_width();
+    if (V.screen.height != w) {
+        pica_wait_idle();
+        pica_target_destroy(&V.screen);
+        if (!pica_target_create_linear(&V.screen, 240, w, GPU_RB_RGBA8))
+            pica_target_create(&V.screen, 240, w, GPU_RB_RGBA8, false, VRAM_ALLOC_B);
+    }
+    pica_mtx_ortho_tilt(V.proj_screen, 0, (float)w, 240, 0, 0.0f, 1.0f);
     pica_set_wide(wide);
 }
 gfxScreen_t video_lcd(void) { return game_bottom ? GFX_BOTTOM : GFX_TOP; }
@@ -184,6 +191,8 @@ static void draw_screen_quad(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, 
     pica_depth_map(-1.0f, 0.0f);
     pica_cull(GPU_CULL_NONE);
     pica_alpha_test(false, GPU_ALWAYS, 0);
+    pica_stencil(false, GPU_ALWAYS, 0);
+    pica_fog(false, 0, 0, 0);
     pica_blend_off();
     video_use_program(V.proj_screen);
     if (!tex)
@@ -193,11 +202,14 @@ static void draw_screen_quad(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, 
     pica_texture(0, tex, tw, th, fmt,
                  GPU_TEXTURE_MAG_FILTER(f) | GPU_TEXTURE_MIN_FILTER(f) |
                      GPU_TEXTURE_WRAP_S(GPU_CLAMP_TO_EDGE) | GPU_TEXTURE_WRAP_T(GPU_CLAMP_TO_EDGE));
+    for (int unit = 1; unit < 3; unit++)
+        pica_texture(unit, NULL, 0, 0, GPU_RGBA8, 0);
     pica_tev_default(&tev);
     tev.src_rgb = GPU_TEVSOURCES(GPU_TEXTURE0, 0, 0);
     tev.src_alpha = GPU_TEVSOURCES(GPU_CONSTANT, 0, 0); /* opaque regardless of N64 alpha */
     tev.color = 0xFFFFFFFF;
     pica_tev(0, &tev);
+    pica_tev_default_tail(1);
 
     float u1 = (float)w / tw, vh = (float)h / th;
     float vt = top_is_t0 ? 0.0f : vh, vb = top_is_t0 ? vh : 0.0f;
@@ -225,6 +237,8 @@ void video_clear_draw(const PicaTarget *t, u32 rgba)
     pica_depth_map(-1.0f, 0.0f);
     pica_cull(GPU_CULL_NONE);
     pica_alpha_test(false, GPU_ALWAYS, 0);
+    pica_stencil(false, GPU_ALWAYS, 0);
+    pica_fog(false, 0, 0, 0);
     pica_blend_off();
     video_use_program(ident);
     for (int unit = 0; unit < 3; unit++)
@@ -361,6 +375,8 @@ void video_draw_borders(const PicaTarget *t)
     pica_depth_map(-1.0f, 0.0f);
     pica_cull(GPU_CULL_NONE);
     pica_alpha_test(false, GPU_ALWAYS, 0);
+    pica_stencil(false, GPU_ALWAYS, 0);
+    pica_fog(false, 0, 0, 0);
     pica_blend_off();
     video_use_program(V.proj_screen);
     pica_texture(0, tex, BORDER_TW, BORDER_TH, GPU_RGB565,
@@ -433,6 +449,8 @@ void video_draw_scanlines(const PicaTarget *t, int level)
     pica_depth_map(-1.0f, 0.0f);
     pica_cull(GPU_CULL_NONE);
     pica_alpha_test(false, GPU_ALWAYS, 0);
+    pica_stencil(false, GPU_ALWAYS, 0);
+    pica_fog(false, 0, 0, 0);
     pica_blend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ZERO, GPU_ONE);
     video_use_program(V.proj_screen);
     pica_texture(0, tex, 8, 8, GPU_RGBA8,

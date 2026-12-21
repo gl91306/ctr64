@@ -1275,15 +1275,26 @@ MenuResult menu_run(void)
     console_window();
     go_page(PAGE_MAIN, g_no_game ? M_VIDEO : M_RESUME);
 
-    if (!g_no_game)
+    if (!g_no_game) {
+        extern void ctr64_gfx_drain(void);
+        ctr64_gfx_drain();
+        extern void ctr64_vtrace_dump_pause(void); /* vtrace.c, dev switch vtrace.txt: the events up to the pause */
+        ctr64_vtrace_dump_pause();
+        extern void ctr64_drawring_dump(void); /* pica_ContextImpl.cpp, dev switch drawring.txt */
+        ctr64_drawring_dump();
+        extern void ctr64_statehash_dump_pause(void); /* statehash.c, dev switch statehash.txt */
+        ctr64_statehash_dump_pause();
         remote_pause_begin(); /* remote runs only (remote.c) */
+    }
     bool alive;
     while ((alive = aptMainLoop())) {
         ctr64_heartbeat++;
         gspWaitForVBlank();
         if (g_no_game) boxart_frame(); /* live carousel preview above the settings */
-        if (!g_no_game)
-            remote_pause_poll();
+        if (!g_no_game && remote_pause_poll()) {
+            result = MENU_GAME_LIST; /* the PC asked (ctr64remote.py endgame) */
+            goto done;
+        }
         u32 down, held, up;
         ui_scan(&down, &held, &up);
         u32 rep = hidKeysDownRepeat() | (down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT));

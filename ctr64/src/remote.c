@@ -352,8 +352,10 @@ bool remote_active(void)
     return g_on;
 }
 
+static void remote_pause_shutdown(void);
 RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
 {
+    remote_pause_shutdown(); /* the last run's pause listener (remote_pause_begin) */
     g_on = true;
     RemoteAction action = REMOTE_QUIT;
     g_soc_buf = (u32 *)memalign(0x1000, SOC_BUF_SIZE);
@@ -478,7 +480,11 @@ static u32 *g_psoc;
 static int g_pl = -1;
 static char *g_pbuf;
 
-void remote_pause_end(void)
+/* The network service stays up from a remote run's first pause until the game ends
+ * (remote_pause_shutdown, from remote_serve): started and stopped at every pause, SELECT pressed
+ * quickly over and over froze the 3DS for good, HOME included (HW 2026-12-20, Hey You, Pikachu!).
+ * A pause only opens and closes the listening socket. */
+static void remote_pause_shutdown(void)
 {
     if (g_pl >= 0)
         close(g_pl);
@@ -492,9 +498,16 @@ void remote_pause_end(void)
     g_pbuf = NULL;
 }
 
+void remote_pause_end(void)
+{
+    if (g_pl >= 0)
+        close(g_pl);
+    g_pl = -1;
+}
+
 void remote_pause_begin(void)
 {
-    if (!g_on || g_psoc)
+    if (!g_on || g_pl >= 0)
         return;
     for (unsigned i = 0; i < sizeof(k_pause_soc_sizes) / sizeof(k_pause_soc_sizes[0]) && !g_psoc; i++) {
         g_psoc = (u32 *)memalign(0x1000, k_pause_soc_sizes[i]);
@@ -506,8 +519,13 @@ void remote_pause_begin(void)
     }
     if (!g_psoc)
         return;
-    g_pbuf = (char *)malloc(CHUNK);
+    if (!g_pbuf)
+        g_pbuf = (char *)malloc(CHUNK);
     g_pl = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    {
+        const int one = 1; /* the socket of the last pause may still hold the port */
+        setsockopt(g_pl, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -559,18 +577,19 @@ static void pause_shot(int s)
     }
 }
 
-void remote_pause_poll(void)
+int remote_pause_poll(void)
 {
+    int end_game = 0;
     if (g_pl < 0)
-        return;
+        return 0;
     struct pollfd pf = {g_pl, POLLIN, 0};
     if (poll(&pf, 1, 0) <= 0)
-        return;
+        return 0;
     struct sockaddr_in ca;
     socklen_t cl = sizeof(ca);
     const int s = accept(g_pl, (struct sockaddr *)&ca, &cl);
     if (s < 0)
-        return;
+        return 0;
     fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) & ~O_NONBLOCK);
     char line[400];
     while (recv_line(s, line, sizeof(line)) == 0) {
@@ -579,6 +598,10 @@ void remote_pause_poll(void)
         int slot = 0;
         if (!strcmp(line, "PING")) {
             reply(s, "OK ctr64 paused");
+        } else if (!strcmp(line, "ENDGAME")) { /* back to the game list, as the menu's Quit game */
+            reply(s, "OK");
+            end_game = 1;
+            break;
         } else if (sscanf(line, "PUT %lu %319[^\n]", &size, path) == 2) {
             const int r = put_file(s, path, (u32)size, g_pbuf);
             if (r == -2)
@@ -604,4 +627,5 @@ void remote_pause_poll(void)
         }
     }
     close(s);
+    return end_game;
 }

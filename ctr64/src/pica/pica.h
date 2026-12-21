@@ -70,6 +70,30 @@ bool pica_room(u32 cmd_bytes, size_t pool_bytes);
 /* every register the state layer shadows, saved and put back around a slipped-in draw */
 void pica_state_save(void);
 void pica_state_restore(void);
+/* Snapshot of the PICA register shadow state for zero-perturbation draw logging / verification. */
+typedef struct {
+    u32 tev[6][5];
+    u32 tev_buffer[2];
+    u32 tex[3][5];
+    u32 tex_type[3];
+    u32 tex_units;
+    u32 depth_color;
+    u32 cull;
+    u32 alpha_test;
+    u32 blend_func;
+    u32 blend_color;
+    u32 fog_mode;
+    u32 fog_color;
+    u32 target_color;
+    u32 target_depth;
+    u16 target_w, target_h;
+    u8  target_fmt;
+    u8  vsh_flags;        /* bit0=proj, bit1=tcx, bit2=vpr, bit3=vpt, bit4=vps */
+    u8  tev_default_mask; /* bits 0..5 */
+    u8  pad;
+} PicaStateSnapshot;
+void pica_state_snapshot(PicaStateSnapshot *out);
+extern bool pica_nocache; /* dev switch nocache.txt: emit all shadowed registers unconditionally */
 /* Submits everything recorded so far without ending the frame (e.g. before a readback). */
 void pica_flush(void);
 /* CPU cache maintenance for memory the GPU reads (flush: clean + invalidate) or wrote

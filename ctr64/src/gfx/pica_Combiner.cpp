@@ -224,7 +224,7 @@ void emit_cycle(u32 A, u32 B, u32 C, u32 D, Chain &ch)
         ch.push(F_MULADD, 3, karg(kref(KRef::K_POSDIFF, A, B)), c, d);
         ch.push(F_MULADD, 3, karg(kref(KRef::K_NEGDIFF, A, B)), c, one_minus(simple(K_PREV)));
         ch.push(F_REPLACE, 1, one_minus(simple(K_PREV)));
-    } else if (B == C && (B == G_GCI_COMBINED || B == G_GCI_COMBINED_ALPHA)) {
+    } else if (B == C && (B == G_GCI_COMBINED || B == G_GCI_COMBINED_ALPHA) && ch.n <= 1) {
         /* X = (A - B)*B + D without touching the combiner buffer (which COMBINED reads from). */
         ch.push(F_INTERPOLATE, 3, a, one_minus(b), simple(K_HALF));
         ch.push(F_MODULATE, 2, simple(K_PREV), b);
@@ -464,7 +464,8 @@ void compile(u64 mux, u32 cycle_type, Program &out)
 
     /* schedule: both channels advance together; the shorter chain passes PREVIOUS through */
     int stage = 0, cycle2_first = -1, cycle1_last = -1;
-    bool comb_buf = false, temp_buf_in_cycle2 = false;
+    bool comb_buf_rgb = false, comb_buf_a = false;
+    bool temp_buf_rgb_c2 = false, temp_buf_a_c2 = false;
     for (int c = 0; c < ncycles; c++) {
         if (c == 1)
             cycle2_first = stage;
@@ -496,7 +497,10 @@ void compile(u64 mux, u32 cycle_type, Program &out)
                         (ch == 0 ? out.buf_rgb_mask : out.buf_a_mask) |= (u8)(1u << stage);
                     else
                         out.lossy = true;
-                    temp_buf_in_cycle2 |= c == 1;
+                    if (c == 1) {
+                        if (ch == 0) temp_buf_rgb_c2 = true;
+                        else temp_buf_a_c2 = true;
+                    }
                 }
                 for (int k = 0; k < 3; k++) {
                     src[k] = SRC_PREV;
@@ -504,7 +508,14 @@ void compile(u64 mux, u32 cycle_type, Program &out)
                 }
                 for (int k = 0; k < o.n; k++) {
                     const Arg &x = o.a[k];
-                    encode_arg(x, ch == 1, stage, cycle2_first, src[k], op[k], comb_buf);
+                    bool need_cb = false;
+                    encode_arg(x, ch == 1, stage, cycle2_first, src[k], op[k], need_cb);
+                    if (need_cb) {
+                        if (ch == 1 || (x.kind == K_COMB && x.alpha))
+                            comb_buf_a = true;
+                        else
+                            comb_buf_rgb = true;
+                    }
                     if (x.kind == K_CONST)
                         (ch == 0 ? s.k_rgb : s.k_a) = x.k;
                     out.uses_tex[0] |= x.kind == K_TEX0;
@@ -531,15 +542,17 @@ void compile(u64 mux, u32 cycle_type, Program &out)
                 out.alpha2_scale_gci = (u8)ac[1][0];
         }
     }
-    if (comb_buf) {
-        /* written by stage k, the buffer is visible from stage k + 2: cycle 2's first stage
-         * reads COMBINED as PREVIOUS instead */
-        if (cycle1_last >= 0 && cycle1_last < 4 && !temp_buf_in_cycle2) {
+    if (comb_buf_rgb) {
+        if (cycle1_last >= 0 && cycle1_last < 4 && !temp_buf_rgb_c2)
             out.buf_rgb_mask |= (u8)(1u << cycle1_last);
-            out.buf_a_mask |= (u8)(1u << cycle1_last);
-        } else {
+        else
             out.lossy = true;
-        }
+    }
+    if (comb_buf_a) {
+        if (cycle1_last >= 0 && cycle1_last < 4 && !temp_buf_a_c2)
+            out.buf_a_mask |= (u8)(1u << cycle1_last);
+        else
+            out.lossy = true;
     }
     {
         bool complex_prim = false;

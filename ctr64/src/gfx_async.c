@@ -50,6 +50,7 @@ typedef struct {
     u8 dmem[0x1000], imem[0x1000]; /* display lists only */
     unsigned char *dl; /* its commands (copy_list): dl_len bytes from RDRAM address dl_from */
     unsigned dl_from, dl_len, dl_cap;
+    unsigned dl_nx, dl_x[3 * 128]; /* its sub-lists (copy_sublists): RDRAM from, length, offset in dl */
 } Cmd;
 
 typedef struct {
@@ -139,6 +140,7 @@ static void run(Kind kind)
 
 const unsigned char *ctr64_dl_copy; /* the worker's display list (GLideN64 RSP.h), see copy_list */
 unsigned ctr64_dl_from, ctr64_dl_len;
+unsigned ctr64_dl_nx, ctr64_dl_xi; const unsigned *ctr64_dl_x; /* the copied sub-lists: from, length, offset triples */
 unsigned ctr64_gfx_worker_ticks[3]; /* worker time: [0] idle, [1] display lists, [2] other calls */
 
 static volatile bool g_abandon; /* ctr64_gfx_async_abandon */
@@ -148,13 +150,15 @@ static volatile bool g_abandon; /* ctr64_gfx_async_abandon */
  * RSP is done, and now and then drew a frame from half of the next one. The second time, its lists
  * become streamed ones: the RSP task ends when the worker is done reading, as on an N64. */
 static unsigned g_rewritten; /* lists, this game */
+static bool g_deep_copy;     /* such a game: its sub-lists are copied too (copy_sublists) */
 static void list_rewritten(void)
 {
     extern bool ctr64_gfx_infloop_seen;
     extern void ctr64_log_line(const char *line);
-    if (++g_rewritten != 2 || ctr64_gfx_infloop_seen)
+    if (++g_rewritten != 2 || __atomic_load_n(&ctr64_gfx_infloop_seen, __ATOMIC_ACQUIRE))
         return;
-    ctr64_gfx_infloop_seen = true;
+    __atomic_store_n(&g_deep_copy, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctr64_gfx_infloop_seen, true, __ATOMIC_RELEASE);
     ctr64_log_line("video thread: the game reuses its display list memory early; tasks end when read from now on");
 }
 static void worker(void *arg)
@@ -194,8 +198,10 @@ static void worker(void *arg)
         ctr64_dl_copy = c->dl;
         ctr64_dl_from = c->dl_from;
         ctr64_dl_len = c->kind == C_DLIST ? c->dl_len : 0;
+        ctr64_dl_x = c->dl_x;
+        ctr64_dl_nx = c->kind == C_DLIST && c->dl_len ? c->dl_nx : 0;
         run(c->kind);
-        ctr64_dl_len = 0;
+        ctr64_dl_len = ctr64_dl_nx = 0;
         if (c->kind == C_DLIST && c->dl_len &&
             memcmp(c->dl, (const unsigned char *)g_dev.rdram.dram + c->dl_from, c->dl_len))
             list_rewritten();
@@ -313,7 +319,7 @@ void ctr64_gfx_debug(FILE *f)
 }
 
 /* waits until `done` (a completion counter) reaches `target` */
-static void wait_for(volatile unsigned *done, unsigned target)
+static void wait_for(volatile unsigned *done, unsigned target, int why)
 {
     if ((int)(__atomic_load_n(done, __ATOMIC_ACQUIRE) - target) >= 0)
         return;
@@ -322,22 +328,24 @@ static void wait_for(volatile unsigned *done, unsigned target)
             return;
     }
     const u64 t0 = svcGetSystemTick();
-    ctr64_cpu_waiting = 10 + g_wait_why;
+    if (why >= 0)
+        ctr64_cpu_waiting = 10 + why;
     LightLock_Lock(&g_lock);
     while ((int)(__atomic_load_n(done, __ATOMIC_ACQUIRE) - target) < 0)
         CondVar_WaitTimeout(&g_changed, &g_lock, WAKE_RECHECK_NS);
     LightLock_Unlock(&g_lock);
-    ctr64_cpu_waiting = 0;
-    const unsigned dt = (unsigned)(svcGetSystemTick() - t0);
-    ctr64_gfx_wait_ticks += dt;
-    ctr64_gfx_wait_why[g_wait_why] += dt;
-    g_wait_why = 2;
+    if (why >= 0) {
+        ctr64_cpu_waiting = 0;
+        const unsigned dt = (unsigned)(svcGetSystemTick() - t0);
+        ctr64_gfx_wait_ticks += dt;
+        ctr64_gfx_wait_why[why] += dt;
+    }
 }
 
 void ctr64_gfx_drain(void)
 {
     if (g_running)
-        wait_for(&g_got, g_put);
+        wait_for(&g_got, __atomic_load_n(&g_put, __ATOMIC_ACQUIRE), -1);
 }
 
 /* RDRAM the video thread writes to (frame and depth buffer clears: FrameBuffer.cpp). On an N64 the
@@ -350,18 +358,22 @@ typedef struct {
     unsigned start, end;
 } Range;
 #define WROTE 12
-static volatile Range g_wrote[WROTE];
+static Range g_wrote[WROTE];
 static unsigned g_wrote_next;
+static volatile u32 g_wrote_seq; /* even = stable, odd = writer active */
 unsigned ctr64_gfx_dma_waits; /* core.log */
 
 void ctr64_gfx_wrote(unsigned start, unsigned end)
 {
+    __atomic_add_fetch(&g_wrote_seq, 1, __ATOMIC_ACQ_REL);
     for (int i = 0; i < WROTE; i++)
-        if (start >= g_wrote[i].start && end <= g_wrote[i].end)
+        if (start >= g_wrote[i].start && end <= g_wrote[i].end) {
+            __atomic_add_fetch(&g_wrote_seq, 1, __ATOMIC_RELEASE);
             return;
+        }
     /* grow the range it touches (a screen cleared in parts), else take the oldest entry */
     for (int i = 0; i < WROTE; i++) {
-        volatile Range *r = &g_wrote[i];
+        Range *r = &g_wrote[i];
         if (!r->end || start > r->end || end < r->start)
             continue;
         const unsigned s = start < r->start ? start : r->start, e = end > r->end ? end : r->end;
@@ -369,40 +381,225 @@ void ctr64_gfx_wrote(unsigned start, unsigned end)
             continue;
         r->start = s;
         r->end = e;
+        __atomic_add_fetch(&g_wrote_seq, 1, __ATOMIC_RELEASE);
         return;
     }
-    volatile Range *r = &g_wrote[g_wrote_next++ % WROTE];
-    r->end = 0;
+    Range *r = &g_wrote[g_wrote_next++ % WROTE];
     r->start = start;
     r->end = end;
+    __atomic_add_fetch(&g_wrote_seq, 1, __ATOMIC_RELEASE);
 }
 
 void ctr64_gfx_before_dma(unsigned start, unsigned len)
 {
-    if (!g_running || g_dlists_got == g_dlists_put)
+    if (!g_running || __atomic_load_n(&g_got, __ATOMIC_ACQUIRE) == g_put)
         return;
-    for (int i = 0; i < WROTE; i++)
-        if (start < g_wrote[i].end && start + len > g_wrote[i].start) {
-            ctr64_gfx_dma_waits++;
-            ctr64_gfx_drain();
-            return;
+    bool hit = false;
+    u32 s0, s1;
+    do {
+        s0 = __atomic_load_n(&g_wrote_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) {
+            hit = true; /* writer active: safer to drain */
+            break;
         }
+        hit = false;
+        for (int i = 0; i < WROTE; i++) {
+            if (g_wrote[i].end && start < g_wrote[i].end && start + len > g_wrote[i].start) {
+                hit = true;
+                break;
+            }
+        }
+        s1 = __atomic_load_n(&g_wrote_seq, __ATOMIC_ACQUIRE);
+    } while (s0 != s1);
+    if (hit) {
+        ctr64_gfx_dma_waits++;
+        ctr64_gfx_drain();
+    }
 }
 
 /* The commands of a display list, as the game's task describes them, copied when it is queued. The
  * game may use that memory again as soon as the RSP is done with the list, which is reported at
  * once: Cruis'n USA builds its next list in the same buffer, and the worker then read a list with
  * no frame buffer yet (it cleared RDRAM from address 0 on; the game stopped on a black screen).
- * Not for a streamed list, which the game goes on writing. */
+ * Not for a streamed list that branches to itself, which the game goes on writing. */
 #define DL_MAX 0x40000
 bool ctr64_gfx_nodlcopy; /* dev switch nodlcopy.txt */
 extern bool ctr64_gfx_stream; /* below */
+bool ctr64_gfx_self_branch; /* GLideN64 (RSP.cpp): this game has a list that branches to itself */
+
+/* A game that rewrites its lists early (list_rewritten) may not wait for the RSP at all. Mario in
+ * the Multiverse submits its last warning-screen list and at once builds the next frame over the
+ * same pool, sub-lists included; on an N64 the RSP has read them by then. On the worker the
+ * sub-list was already half rewritten: a color image at RDRAM 0, width 1, and a 320x240 fill over
+ * it cleared the OS globals (osRomBase), so the game's next ROM reads had no cart address and its
+ * PI manager waited forever. For such games the lists the task calls (G_DL, G_BRANCH_Z) are
+ * copied as well, found by walking the commands with the segment table they set. */
+#define SUB_MAX_CMDS 16384
+static unsigned g_walk_seg[16]; /* segment table as the walked lists set it (CPU thread) */
+typedef struct { unsigned from, end; } Span;
+static unsigned walk_resolve(unsigned a) { return (g_walk_seg[(a >> 24) & 0xF] + (a & 0xFFFFFF)) & 0x7FFFF8; }
+/* the lists already walked this time, by start address (a list is often called many times) */
+#define SEEN 2048
+static unsigned g_seen[SEEN];
+static bool seen_add(unsigned a)
+{
+    unsigned h = (a >> 3) * 2654435761u >> 21; /* 11 bits */
+    for (unsigned k = 0; k < SEEN; k++, h = (h + 1) & (SEEN - 1)) {
+        if (g_seen[h] == a + 1)
+            return true;
+        if (!g_seen[h]) {
+            g_seen[h] = a + 1;
+            return false;
+        }
+    }
+    return true; /* full: as if walked */
+}
+#define SPANS 128
+static void span_add(Span *s, unsigned *n, unsigned from, unsigned end)
+{
+    for (unsigned i = 1; i < *n; i++)
+        if (from <= s[i].end + 0x400 && end + 0x400 >= s[i].from) { /* close: one copy */
+            if (from < s[i].from) s[i].from = from;
+            if (end > s[i].end) s[i].end = end;
+            return;
+        }
+    if (*n < SPANS + 1) {
+        s[*n].from = from;
+        s[*n].end = end;
+        ++*n;
+        return;
+    }
+    /* full: the nearest one grows over it */
+    unsigned best = 1, gap = ~0u;
+    for (unsigned i = 1; i < *n; i++) {
+        const unsigned g = from > s[i].end ? from - s[i].end : s[i].from > end ? s[i].from - end : 0;
+        if (g < gap) gap = g, best = i;
+    }
+    if (from < s[best].from) s[best].from = from;
+    if (end > s[best].end) s[best].end = end;
+}
+static int span_cmp(const void *a, const void *b)
+{
+    const Span *x = a, *y = b;
+    return x->from < y->from ? -1 : x->from > y->from;
+}
+/* walks the list at [from, from + len) and what it calls; fills s[1..] (s[0] is the list itself) */
+static unsigned walk_sublists(unsigned from, unsigned len, Span *s)
+{
+    const u32 *ram = (const u32 *)g_dev.rdram.dram;
+    unsigned n = 1, budget = SUB_MAX_CMDS, sp = 0, stack[18], half1 = 0;
+    s[0].from = from;
+    s[0].end = from + len;
+    /* the family from the list's own commands: F3DEX2 (0xDB MOVEWORD, 0xDE DL) or F3D/F3DEX
+     * (0xBC MOVEWORD, 0x06 DL); else nothing is walked */
+    int ex2 = -1;
+    for (unsigned a = from; a < from + len && a < from + 0x200 && ex2 < 0; a += 8) {
+        const unsigned op = ram[a >> 2] >> 24;
+        if (op == 0xDB || op == 0xDE || op == 0xDF || op == 0xD9 || op == 0xD7) ex2 = 1;
+        else if (op == 0xBC || op == 0xB8 || op == 0xBB || op == 0xB6 || op == 0xB7) ex2 = 0;
+    }
+    if (ex2 < 0)
+        return 1;
+    const unsigned op_dl = ex2 ? 0xDE : 0x06, op_end = ex2 ? 0xDF : 0xB8, op_mw = ex2 ? 0xDB : 0xBC;
+    const unsigned op_half1 = ex2 ? 0xE1 : 0xB4, op_bz = ex2 ? 0x04 : 0xB0;
+    unsigned pc = from, run = from;
+    bool top = true; /* in the task's own list (already copied) */
+    memset(g_seen, 0, sizeof(g_seen));
+    while (budget--) {
+        if (pc + 8 > 0x800000 || (top && pc >= s[0].end))
+            break; /* the end of the task's list (only it is under the stack) */
+        const u32 w0 = ram[pc >> 2], w1 = ram[(pc >> 2) + 1];
+        const unsigned op = w0 >> 24;
+        unsigned target = 0;
+        bool end = false, branch = false;
+        if (op == op_mw) {
+            const unsigned index = ex2 ? (w0 >> 16) & 0xFF : w0 & 0xFF;
+            const unsigned offset = ex2 ? w0 & 0xFFFF : (w0 >> 8) & 0xFFFF;
+            if (index == 6)
+                g_walk_seg[(offset >> 2) & 0xF] = w1 & 0xFFFFFF;
+        } else if (op == op_half1) {
+            half1 = w1;
+        } else if (op == op_dl) {
+            target = walk_resolve(w1);
+            branch = ((w0 >> 16) & 0xFF) != 0;
+        } else if (op == op_bz && half1) {
+            target = walk_resolve(half1);
+        } else if (op == op_end) {
+            end = true;
+        } else if (op == (ex2 ? 0xDDu : 0xAFu)) { /* a microcode load: stop */
+            end = true;
+        }
+        if (target && sp < 18 && !(target >= s[0].from && target < s[0].end) && !seen_add(target)) {
+            if (!top)
+                span_add(s, &n, run, pc + 8);
+            if (!branch)
+                stack[sp++] = (pc + 8) | (top ? 1u : 0u);
+            else if (top)
+                break; /* the task's list goes on elsewhere: the rest as before */
+            pc = run = target;
+            top = false;
+            continue;
+        }
+        if (end || branch) {
+            if (!top)
+                span_add(s, &n, run, pc + 8);
+            if (!sp)
+                break;
+            const unsigned back = stack[--sp];
+            pc = run = back & ~7u;
+            top = back & 1;
+            continue;
+        }
+        pc += 8;
+    }
+    if (!top) {
+        const unsigned end = pc < 0x800000 ? pc + 8 : 0x800000;
+        if (run < end)
+            span_add(s, &n, run, end); /* out of budget in a sub-list: what was walked */
+    }
+    return n;
+}
+
 static void copy_list(Cmd *c)
 {
     const unsigned from = *(unsigned *)(c->dmem + 0xFF0) & 0xFFFFF8, len = (*(unsigned *)(c->dmem + 0xFF4) + 7) & ~7u;
     c->dl_len = 0;
-    if (ctr64_gfx_nodlcopy || ctr64_gfx_stream || !len || len > DL_MAX || from + len > 0x800000)
+    c->dl_nx = 0;
+    const bool deep = g_deep_copy && !ctr64_gfx_self_branch;
+    if (ctr64_gfx_nodlcopy || (ctr64_gfx_stream && !deep) || !len || len > DL_MAX || from + len > 0x800000)
         return;
+    if (deep) {
+        static Span s[SPANS + 1];
+        const unsigned n = walk_sublists(from, len, s);
+        qsort(s + 1, n - 1, sizeof(Span), span_cmp); /* RSP.h looks them up by address */
+        unsigned total = len;
+        for (unsigned i = 1; i < n; i++)
+            total += s[i].end - s[i].from;
+        if (total > DL_MAX)
+            total = len, c->dl_nx = 0;
+        else {
+            unsigned off = len;
+            for (unsigned i = 1; i < n; i++) {
+                c->dl_x[3 * c->dl_nx] = s[i].from;
+                c->dl_x[3 * c->dl_nx + 1] = s[i].end - s[i].from;
+                c->dl_x[3 * c->dl_nx + 2] = off;
+                off += s[i].end - s[i].from;
+                c->dl_nx++;
+            }
+        }
+        if (c->dl_cap < total) {
+            const unsigned cap = (total + 0x3FFF) & ~0x3FFFu;
+            unsigned char *p = realloc(c->dl, cap);
+            if (!p) {
+                c->dl_nx = 0;
+                return;
+            }
+            c->dl = p;
+            c->dl_cap = cap;
+        }
+        for (unsigned i = 0; i < c->dl_nx; i++)
+            memcpy(c->dl + c->dl_x[3 * i + 2], (const unsigned char *)g_dev.rdram.dram + c->dl_x[3 * i], c->dl_x[3 * i + 1]);
+    }
     if (c->dl_cap < len) {
         const unsigned cap = (len + 0x3FFF) & ~0x3FFFu;
         unsigned char *p = realloc(c->dl, cap);
@@ -419,11 +616,14 @@ static void copy_list(Cmd *c)
 static void enqueue(Kind kind)
 {
     /* wait for a free slot (and for a free display list result) */
-    g_wait_why = 1;
-    wait_for(&g_got, g_put - (QUEUE - 1));
+    wait_for(&g_got, g_put - (QUEUE - 1), 1);
     if (kind == C_DLIST) {
-        g_wait_why = 1;
-        wait_for(&g_dlists_got, g_dlists_put - (RESULTS - 1));
+        wait_for(&g_dlists_got, g_dlists_put - (RESULTS - 1), 1);
+        /* Ensure we never overwrite an unconsumed result slot when Core 2 outruns Core 0. */
+        if (g_dlists_put - g_dlists_taken >= RESULTS) {
+            extern bool ctr64_gfx_dlist_finish(void);
+            (void)ctr64_gfx_dlist_finish();
+        }
     }
     Cmd *c = &g_queue[g_put % QUEUE];
     c->kind = kind;
@@ -471,7 +671,7 @@ bool ctr64_gfx_dlist_finish(void)
     if (g_dlists_taken == g_dlists_put)
         return false;
     g_wait_why = 0;
-    wait_for(&g_dlists_got, g_dlists_taken + 1);
+    wait_for(&g_dlists_got, g_dlists_taken + 1, 0);
     const DlResult *res = &g_results[g_dlists_taken % RESULTS];
     g_dlists_taken++;
     apply_changes(&res->in, &res->out);
@@ -578,6 +778,15 @@ bool ctr64_gfx_dlist_ready(unsigned elapsed)
     }
     if (elapsed >= ctr64_gfx_cap_vi * vi)
         return true;
+    /* The game has polled memory in a wait loop since the list started: it is waiting, here most
+     * likely for this list, and emulating on gains nothing; so wait for the worker, below full speed
+     * and in a slow game too (the rules below). Choro Q 64 2 waits for its count of unfinished
+     * display lists to reach 0, while its VI callback sends the next one; with the RDP done up to
+     * 2 VIs late the next was always sent first and the count never reached 0 (black screen after
+     * the pak check, threaded video only). */
+    extern volatile unsigned ctr64_cpu_spun; /* new_dynarec.c, cleared at the list's start (rsp_core.c) */
+    if (ctr64_cpu_spun)
+        return true;
     extern volatile bool ctr64_speed_behind;
     if (ctr64_speed_behind)
         return false;
@@ -618,6 +827,15 @@ static bool stream_wait(unsigned elapsed)
         return elapsed >= vi / 2;
     if (elapsed >= ctr64_gfx_cap_vi * vi)
         return true;
+    /* The game has polled memory in a wait loop since the list started: it is waiting, here most
+     * likely for this list, and emulating on gains nothing; so wait for the worker, below full speed
+     * and in a slow game too (the rules below). Choro Q 64 2 waits for its count of unfinished
+     * display lists to reach 0, while its VI callback sends the next one; with the RDP done up to
+     * 2 VIs late the next was always sent first and the count never reached 0 (black screen after
+     * the pak check, threaded video only). */
+    extern volatile unsigned ctr64_cpu_spun; /* new_dynarec.c, cleared at the list's start (rsp_core.c) */
+    if (ctr64_cpu_spun)
+        return true;
     extern volatile bool ctr64_speed_behind;
     if (ctr64_speed_behind)
         return false;
@@ -639,7 +857,7 @@ int ctr64_gfx_stream_poll(unsigned elapsed, bool *dp)
         if (!stream_wait(elapsed))
             return 0;
         g_wait_why = 0;
-        wait_for(&g_dlists_got, g_dlists_taken + 1);
+        wait_for(&g_dlists_got, g_dlists_taken + 1, 0);
     }
     __sync_synchronize(); /* the result was written before g_dlists_got */
     const DlResult *res = &g_results[g_dlists_taken % RESULTS];
@@ -714,6 +932,10 @@ static void w_update_screen(void)
 {
     static uint32_t last_origin;
     ctr64_vi_count++;
+    {
+        extern void ctr64_statehash_vi(void); /* statehash.c: dev switch statehash.txt */
+        ctr64_statehash_vi();
+    }
     const uint32_t origin = g_dev.vi.regs[VI_ORIGIN_REG];
     if (origin != last_origin) {
         const uint32_t status = g_dev.vi.regs[VI_STATUS_REG];
@@ -784,7 +1006,7 @@ static void w_show_cfb(void)
 static void w_process_rdp_list(void) { run_inline(C_QUIT, g_orig.processRDPList); }
 static void w_change_window(void) { ctr64_gfx_drain(); g_orig.changeWindow(); }
 static void w_rom_closed(void) { ctr64_gfx_drain(); g_orig.romClosed(); }
-static int w_rom_open(void) { ctr64_gfx_drain(); memset((void *)g_wrote, 0, sizeof(g_wrote)); ctr64_gfx_infloop_seen = false; ctr64_gfx_inline_game = false; g_nucodes = 0; g_rewritten = 0; g_nodp_score = 64; g_lost = false; return g_orig.romOpen(); }
+static int w_rom_open(void) { ctr64_gfx_drain(); memset((void *)g_wrote, 0, sizeof(g_wrote)); ctr64_gfx_infloop_seen = false; ctr64_gfx_inline_game = false; g_nucodes = 0; g_rewritten = 0; g_deep_copy = ctr64_gfx_self_branch = false; memset(g_walk_seg, 0, sizeof(g_walk_seg)); g_nodp_score = 64; g_lost = false; return g_orig.romOpen(); }
 static void w_move_screen(int x, int y) { ctr64_gfx_drain(); g_orig.moveScreen(x, y); }
 static void w_read_screen(void *d, int *w, int *h, int f) { ctr64_gfx_drain(); g_orig.readScreen(d, w, h, f); }
 static void w_resize(int w, int h) { ctr64_gfx_drain(); g_orig.resizeVideoOutput(w, h); }

@@ -53,7 +53,7 @@
 	emit
 
 	; Vertex 3: (v4.x, v4.y) -> triangle (1, 2, 3)
-	setemit 0, prim
+	setemit 0, prim inv
 	mov outpos, v4
 	mov outclr, v1
 	mov outtc0, v6

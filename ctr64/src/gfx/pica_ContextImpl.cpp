@@ -1417,7 +1417,9 @@ private:
         f32 primLod;
         u8 colMask;     /* bit 0: prim, 1: env, 2: fog, 3: blendColor, 4: primLod */
         bool primVtx;   /* PRIM/PRIM_ALPHA routed via GVtx::c (GPU_PRIMARY_COLOR) */
-        bool enBlend, enDepth, depthWrite, enScissor, enPolyOffset, usesTex0, usesTex1;
+        bool enBlend, enDepth, depthWrite, enScissor, enPolyOffset, enCull, usesTex0, usesTex1;
+        u32 cullMode, fogUsage;
+        float primDepthZ;
         float ss0, st0, ss1, st1, bs0, bt0, bs1, bt1, offset;
         bool vpzSet;
         float vpzA, vpzB;
@@ -2288,6 +2290,7 @@ void ContextImplPica::moveToVram(u32 id, bool copy)
     if (!v)
         return; /* keep rendering to FCRAM */
     ctr64_gfx_mem[1] += bytes;
+    ensureFrame();
     /* a GPU copy, queued after the rendering so far (a CPU store to VRAM faults on hardware);
      * the old storage stays allocated until that copy has run (in flight, freed 2 frames on) */
     if (copy)
@@ -2376,9 +2379,11 @@ bool ContextImplPica::evictToFcram(u32 id)
     if (!l)
         return false;
     ctr64_gfx_mem[0] += bytes;
+    ensureFrame();
     pica_cache_flush(l, bytes); /* no dirty CPU lines left to overwrite what the GPU writes */
     pica_copy_from_vram(l, t->data, bytes); /* after everything drawn into it so far */
-    freeNow(t->data, true, bytes);
+    t->used_frame = pica_frame_number();
+    releaseStorage(*t);
     t->data = l;
     t->vram = false;
     t->dirty = true;
@@ -2682,7 +2687,7 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     const u32 row_bytes = (u32)(t.tw >> 3) * tile_bytes;
     if (run % 16 || (row_bytes - run) % 16)
         return false;
-    const bool top_aligned = (x0 == 0 && y0 == 0 && ((raw5551 || rawRgba8) || (w & 7) == 0));
+    const bool top_aligned = (x0 == 0 && y0 == 0 && (w & 7) == 0 && (h & 7) == 0);
     const bool partial = !top_aligned && ((x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7));
     if ((raw5551 || rawRgba8) && (partial || g_slowtex))
         return false;
@@ -2718,6 +2723,7 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
         s.data = stage - tr0 * run; /* storage tile row tr lands at stage + (tr - tr0) * run */
         writeTexels(s, px, x0 - tx0 * 8, y0, w, h); /* flushes the stage */
     }
+    ensureFrame();
     pica_cache_flush(stage, bytes);
     pica_copy_gap(dst, stage, bytes, run / 16, (row_bytes - run) / 16);
     t.copy_fence = pica_fence();
@@ -2790,6 +2796,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->gen++;
                 return;
             } else if (p.y == 0 && (p.x & 7) == 0 && (p.x == 0 || (p.width & 7) == 0) &&
+                       (p.width & 7) == 0 && (p.height & 7) == 0 &&
                        ((p.x + p.width + 7u) & ~7u) <= t->tw && p.height <= t->th) {
                 Ctr64ProfScope write_scope(39);
                 const u32 r_lo = t->th - p.height;
@@ -2823,6 +2830,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                  * uses the zero-fetch bswap32 fast path. */
                 releaseStorage(*t);
                 t->data = nullptr;
+                t->lazy = true;
                 t->fmt = GPU_RGBA8;
                 t->bpp = 4;
                 t->used_frame = 0;
@@ -4091,14 +4099,183 @@ static bool legacy_fog_inverted()
  * frames is
  * written to sdmc:/3ds/ctr64/drawlog.log with its combiner, state and window-space bounding box. */
 u32 g_swap_count = 1; /* the swap that will present the draws being made */
+static int g_drawlog_rects; /* drawlog.txt third number 1: rectangles only (long runs) */
+
+/* Dev switch drawring.txt (read at each game start): zero-perturbation binary ring buffer of the
+ * last DR_RING_N draws (GLideN64 state + full PicaStateSnapshot hardware register state).
+ * Lazily allocated on game start only when drawring.txt exists (0 bytes overhead in normal play).
+ * No SD card I/O during gameplay! Written to sdmc:/3ds/ctr64/drawring_pause.bin on pause or close
+ * (ctr64_drawring_dump). Decode/diff with tools/trace/drawring.py. */
+enum { DR_RING_N = 1024 };
+struct DrawRingRec {
+    u32 swap;
+    u32 draw_idx;
+    u32 othermode_l;
+    u32 color_addr;
+    u32 depth_addr;
+    u32 t0_addr;
+    u32 t1_addr;
+    u64 mux;
+    u64 t0_crc;
+    u64 t1_crc;
+    u32 prim_rgba;
+    u32 env_rgba;
+    u32 fog_rgba;
+    s16 bbox[4];
+    u16 nverts;
+    u16 t0_w;
+    u16 t0_h;
+    u16 ci_w;
+    u8  kind;
+    u8  cycle_type;
+    u8  fog_usage;
+    u8  flags; /* bit0=rect, bit1=t0_vram, bit2=t0_fb, bit3=zbuf */
+    PicaStateSnapshot pica;
+};
+static bool g_dr_on;
+static DrawRingRec *g_dr_ring;
+static u32 g_dr_n;
+static u32 g_dr_swap_idx;
+static u32 g_dr_last_swap;
+static int g_dr_game = -1;
+
+static inline u32 pack_rgba_f(float r, float g, float b, float a)
+{
+    auto cl = [](float v) -> u32 {
+        int i = (int)(v * 255.0f + 0.5f);
+        return (u32)(i < 0 ? 0 : (i > 255 ? 255 : i));
+    };
+    return cl(r) | (cl(g) << 8) | (cl(b) << 16) | (cl(a) << 24);
+}
+
+static void draw_ring_check()
+{
+    if (g_dr_game != (int)ctr64_game_starts) {
+        g_dr_game = (int)ctr64_game_starts;
+        g_dr_n = 0;
+        g_dr_swap_idx = 0;
+        g_dr_last_swap = 0;
+        FILE *c = fopen("sdmc:/3ds/ctr64/drawring.txt", "r");
+        g_dr_on = c != nullptr;
+        if (c) {
+            fclose(c);
+            if (!g_dr_ring)
+                g_dr_ring = (DrawRingRec *)calloc(DR_RING_N, sizeof(DrawRingRec));
+            if (g_dr_ring)
+                ctr64_log_line("drawring: on (binary ring, 1024 draws)");
+            else {
+                g_dr_on = false;
+                ctr64_log_line("drawring: FAILED to allocate ring buffer");
+            }
+        } else if (g_dr_ring) {
+            free(g_dr_ring);
+            g_dr_ring = nullptr;
+        }
+    }
+}
+
+extern "C" void ctr64_drawring_init(void)
+{
+    draw_ring_check();
+}
+
+static void draw_ring_record(const char *what, const CombinerProgram *prog, int kind, const GVtx *v, u32 n, const s32 vp[4])
+{
+    if (!g_dr_on || !g_dr_ring)
+        return;
+    if (g_dr_last_swap != g_swap_count) {
+        g_dr_last_swap = g_swap_count;
+        g_dr_swap_idx = 0;
+    }
+    DrawRingRec &r = g_dr_ring[g_dr_n++ % DR_RING_N];
+    memset(&r, 0, sizeof(r));
+    r.swap = g_swap_count;
+    r.draw_idx = g_dr_swap_idx++;
+    r.othermode_l = (u32)gDP.otherMode.l;
+    r.color_addr = (u32)gDP.colorImage.address;
+    r.depth_addr = (u32)gDP.depthImageAddress;
+    const CachedTexture *t0 = textureCache().current[0];
+    const CachedTexture *t1 = textureCache().current[1];
+    r.t0_addr = t0 ? (u32)t0->address : 0u;
+    r.t1_addr = t1 ? (u32)t1->address : 0u;
+    r.mux = (kind == 0 && prog) ? (u64)prog->getKey().getMux() : 0ull;
+    r.t0_crc = t0 ? (u64)t0->crc : 0ull;
+    r.t1_crc = t1 ? (u64)t1->crc : 0ull;
+    r.prim_rgba = pack_rgba_f(gDP.primColor.r, gDP.primColor.g, gDP.primColor.b, gDP.primColor.a);
+    r.env_rgba = pack_rgba_f(gDP.envColor.r, gDP.envColor.g, gDP.envColor.b, gDP.envColor.a);
+    r.fog_rgba = pack_rgba_f(gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b, gDP.fogColor.a);
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (u32 i = 0; i < n; i++) {
+        if (v[i].w <= 0.0f)
+            continue;
+        const float x = vp[0] + (v[i].x / v[i].w + 1.0f) * 0.5f * vp[2];
+        const float y = vp[1] + (v[i].y / v[i].w + 1.0f) * 0.5f * vp[3];
+        x0 = x < x0 ? x : x0; x1 = x > x1 ? x : x1;
+        y0 = y < y0 ? y : y0; y1 = y > y1 ? y : y1;
+    }
+    auto cs16 = [](float val) -> s16 {
+        if (val > 32767.0f) return 32767;
+        if (val < -32768.0f) return -32768;
+        return (s16)val;
+    };
+    if (x0 <= x1) {
+        r.bbox[0] = cs16(x0); r.bbox[1] = cs16(y0); r.bbox[2] = cs16(x1); r.bbox[3] = cs16(y1);
+    }
+    r.nverts = (u16)(n > 65535u ? 65535u : n);
+    r.t0_w = t0 ? (u16)t0->width : 0;
+    r.t0_h = t0 ? (u16)t0->height : 0;
+    r.ci_w = (u16)gDP.colorImage.width;
+    r.kind = (u8)kind;
+    r.cycle_type = (u8)gDP.otherMode.cycleType;
+    r.fog_usage = (u8)fog_usage();
+    u8 fl = 0;
+    if (what && what[0] == 'r') fl |= 1;
+    if (t0 && t0->frameBufferTexture != CachedTexture::fbNone) fl |= 4;
+    if ((gSP.geometryMode & G_ZBUFFER) != 0) fl |= 8;
+    r.flags = fl;
+    pica_state_snapshot(&r.pica);
+}
+
+/* from the pause menu or game close: dump binary ring buffer to drawring_pause.bin */
+extern "C" void ctr64_drawring_dump(void)
+{
+    if (!g_dr_on || !g_dr_ring || !g_dr_n)
+        return;
+    FILE *f = fopen("sdmc:/3ds/ctr64/drawring_pause.bin", "wb");
+    if (!f) {
+        ctr64_log_line("drawring: cannot write drawring_pause.bin");
+        return;
+    }
+    const u32 count = g_dr_n < DR_RING_N ? g_dr_n : DR_RING_N;
+    const u32 first = g_dr_n - count;
+    const u32 hdr[7] = {1u, count, (u32)sizeof(DrawRingRec), (u32)ctr64_game_starts, g_swap_count, 0u, 0u};
+    fwrite("DRW1", 1, 4, f);
+    fwrite(hdr, 4, 7, f);
+    for (u32 i = 0; i < count; i++)
+        fwrite(&g_dr_ring[(first + i) % DR_RING_N], sizeof(DrawRingRec), 1, f);
+    fclose(f);
+    char msg[80];
+    snprintf(msg, sizeof(msg), "drawring: %u draws written to drawring_pause.bin", (unsigned)count);
+    ctr64_log_line(msg);
+}
+
 FILE *draw_log()
 {
-    static int from = -2, to = -1;
+    static int from = -2, to = -1, game = -1;
     static FILE *f;
+    if (game != (int)ctr64_game_starts) { /* re-read at each game start (the app stays up between runs) */
+        game = (int)ctr64_game_starts;
+        if (f) {
+            fclose(f);
+            f = nullptr;
+        }
+        from = -2;
+        g_drawlog_rects = 0;
+    }
     if (from == -2) {
         from = -1;
         if (FILE *c = fopen("sdmc:/3ds/ctr64/drawlog.txt", "r")) {
-            if (fscanf(c, "%d %d", &from, &to) < 1)
+            if (fscanf(c, "%d %d %d", &from, &to, &g_drawlog_rects) < 1)
                 from = -1;
             if (to < from)
                 to = from;
@@ -4121,8 +4298,11 @@ FILE *draw_log()
 void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVtx *v, u32 n, const s32 vp[4],
               const char *state)
 {
+    draw_ring_check();
+    if (g_dr_on)
+        draw_ring_record(what, prog, kind, v, n, vp);
     FILE *f = draw_log();
-    if (!f)
+    if (!f || (g_drawlog_rects && what[0] != 'r'))
         return;
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
     for (u32 i = 0; i < n; i++) {
@@ -4141,6 +4321,9 @@ void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVt
             gDP.envColor.r, gDP.envColor.g, gDP.envColor.b, gDP.envColor.a);
     /* addresses: color image, depth image, and texture 0 (fb: a frame buffer texture) */
     const CachedTexture *t0 = textureCache().current[0];
+    const CachedTexture *t1 = textureCache().current[1];
+    fprintf(f, "  swap %u t0crc %016llx t1crc %016llx\n", (unsigned)g_swap_count, t0 ? (unsigned long long)t0->crc : 0ull,
+            t1 ? (unsigned long long)t1->crc : 0ull);
     fprintf(f, "  z %g w %g clamp %d non %d zbuf %d\n", (double)v[0].z, (double)v[0].w, g_ctx ? (int)g_ctx->getClampMode() : -1, (int)GBI.isNoN(),
             (int)((gSP.geometryMode & G_ZBUFFER) != 0));
     const FrameBuffer *cur = frameBufferList().getCurrent();
@@ -4150,11 +4333,31 @@ void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVt
             (unsigned)gDP.depthImageAddress, t0 ? (unsigned)t0->address : 0u, t0 ? (int)t0->frameBufferTexture : -1,
             (unsigned)gDP.tiles[0].textureMode, (unsigned)gSP.bgImage.address, (unsigned)gSP.bgImage.width,
             (unsigned)gSP.bgImage.height, (unsigned)gSP.bgImage.format, (unsigned)gSP.bgImage.size);
+    {
+        PicaStateSnapshot ps;
+        pica_state_snapshot(&ps);
+        fprintf(f, "  pica: tevbuf %08lx/%08lx texu %lx at %08lx bf %08lx bc %08lx dc %08lx fog %lu/%08lx t0 %08lx %lux%lu p%08lx ty%lu vsh %x def %x\n",
+                (unsigned long)ps.tev_buffer[0], (unsigned long)ps.tev_buffer[1], (unsigned long)ps.tex_units,
+                (unsigned long)ps.alpha_test, (unsigned long)ps.blend_func, (unsigned long)ps.blend_color,
+                (unsigned long)ps.depth_color, (unsigned long)ps.fog_mode, (unsigned long)ps.fog_color,
+                (unsigned long)(ps.tex[0][4] << 3), (unsigned long)(ps.tex[0][1] >> 16), (unsigned long)(ps.tex[0][1] & 0xFFFF),
+                (unsigned long)ps.tex[0][2], (unsigned long)ps.tex_type[0], (unsigned)ps.vsh_flags, (unsigned)ps.tev_default_mask);
+        for (int ti = 0; ti < 6; ti++)
+            if (!(ps.tev_default_mask & (1u << ti)))
+                fprintf(f, "    tev%d: %08lx %08lx %08lx %08lx %08lx\n", ti,
+                        (unsigned long)ps.tev[ti][0], (unsigned long)ps.tev[ti][1],
+                        (unsigned long)ps.tev[ti][2], (unsigned long)ps.tev[ti][3], (unsigned long)ps.tev[ti][4]);
+    }
     if (fog_usage()) {
         fprintf(f, "  fogcolor %.2f,%.2f,%.2f,%.2f mul %g off %g | shade", gDP.fogColor.r, gDP.fogColor.g, gDP.fogColor.b,
                 gDP.fogColor.a, (double)gSP.fog.multiplierf, (double)gSP.fog.offsetf);
         for (u32 i = 0; i < n && i < 8; i++)
             fprintf(f, " %u,%u,%u,%u", v[i].c[0], v[i].c[1], v[i].c[2], v[i].c[3]);
+        fprintf(f, "\n");
+    } else {
+        fprintf(f, "  shade/st"); /* the first vertices: colour and texture coordinates */
+        for (u32 i = 0; i < n && i < 6; i++)
+            fprintf(f, " %u,%u,%u,%u/%g,%g", v[i].c[0], v[i].c[1], v[i].c[2], v[i].c[3], (double)v[i].s0, (double)v[i].t0);
         fprintf(f, "\n");
     }
     if (t0 && gSP.textureTile[0]) {
@@ -4793,6 +4996,7 @@ void ContextImplPica::healSkipped(Tex &c)
     if (!s || s == &c || s->skipped || !s->data || !c.data || s->depth || c.depth || s->tw != c.tw ||
         s->th != c.th || s->bpp != c.bpp || s->fmt != c.fmt || s->th_full || c.th_full)
         return;
+    ensureFrame();
     const u32 bytes = storageBytes(c);
     if (s->vram)
         pica_copy_from_vram(c.data, s->data, bytes);
@@ -4927,6 +5131,10 @@ bool ContextImplPica::setupCombiner(bool rect)
          * GPU_PRIMARY_COLOR (GVtx::c) so consecutive G_SETPRIMCOLOR changes stay inside RectBatch. */
         const bool usePrimVtx = rect && pr.prim_vtx_ok && cycle0 != G_CYC_FILL && !fog0;
         m_rectPrimVtx = usePrimVtx;
+        const CachedTexture *ct0 = pr.uses_tex[0] ? textureCache().current[0] : nullptr;
+        const CachedTexture *ct1 = pr.uses_tex[1] ? textureCache().current[1] : nullptr;
+        const bool mono0 = ct0 && ct0->frameBufferTexture != CachedTexture::fbNone && ct0->size == G_IM_SIZ_8b;
+        const bool mono1 = ct1 && ct1->frameBufferTexture != CachedTexture::fbNone && ct1->size == G_IM_SIZ_8b;
         int n = pr.n;
         for (int i = 0; i < n; i++) {
             const pica_cmb::Stage &s = pr.st[i];
@@ -4956,6 +5164,17 @@ bool ContextImplPica::setupCombiner(bool rect)
                     ka = pica_cmb::KRef();
                 }
             }
+            /* GLSL backend's uFbMonochrome mode 1: an 8-bit frame buffer sampled as a texture reads
+             * its red channel into all four (vec4(name.r)), alpha included. Apply in-place so both
+             * mono0/mono1 and usePrimVtx compose without clobbering each other. */
+            if (mono0 || mono1) {
+                for (int k = 0; k < 3; k++) {
+                    if ((mono0 && srgb[k] == GPU_TEXTURE0) || (mono1 && srgb[k] == GPU_TEXTURE1))
+                        orgb[k] = (u8)(GPU_TEVOP_RGB_SRC_R | (orgb[k] & 1));
+                    if ((mono0 && sa[k] == GPU_TEXTURE0) || (mono1 && sa[k] == GPU_TEXTURE1))
+                        oa[k] = (u8)(GPU_TEVOP_A_SRC_R | (oa[k] & 1));
+                }
+            }
             t.src_rgb = GPU_TEVSOURCES(srgb[0], srgb[1], srgb[2]);
             t.src_alpha = GPU_TEVSOURCES(sa[0], sa[1], sa[2]);
             t.op_rgb = GPU_TEVOPERANDS(orgb[0], orgb[1], orgb[2]);
@@ -4965,34 +5184,6 @@ bool ContextImplPica::setupCombiner(bool rect)
             t.scale_rgb = s.scale_rgb;
             t.scale_alpha = s.scale_a;
             t.color = pica_cmb::constant(krgb, ka);
-        }
-        /* GLSL backend's uFbMonochrome mode 1: an 8-bit frame buffer sampled as a texture reads
-         * its red channel into all four (vec4(name.r)), alpha included. Blast Corps renders its
-         * light pools into 8-bit buffers that way; read as RGBA their black became opaque black
-         * squares on the ground. Every operand on that unit selects R instead. (Mode 2/3,
-         * luminance, and the fixed alpha 0.825 for imageRead off are not done.) */
-        {
-            const CachedTexture *ct0 = pr.uses_tex[0] ? textureCache().current[0] : nullptr;
-            const CachedTexture *ct1 = pr.uses_tex[1] ? textureCache().current[1] : nullptr;
-            const bool mono0 = ct0 && ct0->frameBufferTexture != CachedTexture::fbNone && ct0->size == G_IM_SIZ_8b;
-            const bool mono1 = ct1 && ct1->frameBufferTexture != CachedTexture::fbNone && ct1->size == G_IM_SIZ_8b;
-            if (mono0 || mono1) {
-                for (u32 u = 0; u < 2; u++) {
-                    if (!(u ? mono1 : mono0))
-                        continue;
-                    const u8 src = u ? GPU_TEXTURE1 : GPU_TEXTURE0;
-                    for (int i = 0; i < n; i++) {
-                        const pica_cmb::Stage &s = pr.st[i];
-                        u8 orgb[3], oa[3];
-                        for (int k = 0; k < 3; k++) {
-                            orgb[k] = s.src_rgb[k] == src ? (u8)(GPU_TEVOP_RGB_SRC_R | (s.op_rgb[k] & 1)) : s.op_rgb[k];
-                            oa[k] = s.src_a[k] == src ? (u8)(GPU_TEVOP_A_SRC_R | (s.op_a[k] & 1)) : s.op_a[k];
-                        }
-                        tev[i].op_rgb = GPU_TEVOPERANDS(orgb[0], orgb[1], orgb[2]);
-                        tev[i].op_alpha = GPU_TEVOPERANDS(oa[0], oa[1], oa[2]);
-                    }
-                }
-            }
         }
         buf_rgb = pr.buf_rgb_mask;
         buf_a = pr.buf_a_mask;
@@ -5163,7 +5354,7 @@ void ContextImplPica::flushRectBatch()
     if (!m_rbCount)
         return;
     const u32 count = m_rbCount;
-    const bool useGsh = !g_nogsh && m_rbGshOk && m_rectGshShader.geometryShader != nullptr;
+    const bool useGsh = !g_nogsh && !turned() && m_rbGshOk && m_rectGshShader.geometryShader != nullptr;
     m_rbCount = 0;
     m_rbGshOk = false;
     if (useGsh) {
@@ -5178,6 +5369,9 @@ void ContextImplPica::flushRectBatch()
         }
         noteCoverage(v, nv);
         noteDrawnRows(v, nv);
+        draw_ring_check();
+        if (g_dr_on)
+            draw_ring_record("rb_gsh", m_program, (int)m_kind, v, nv, m_vp);
         turnVertices(v, nv);
         pica_bind_program(&m_rectGshShader);
         pica_vertex_buffer(v);
@@ -5193,6 +5387,9 @@ void ContextImplPica::flushRectBatch()
     memcpy(v, m_rbVerts, nv * sizeof(GVtx));
     noteCoverage(v, nv);
     noteDrawnRows(v, nv);
+    draw_ring_check();
+    if (g_dr_on)
+        draw_ring_record("rb_tri", m_program, (int)m_kind, v, nv, m_vp);
     const bool vshRemap = !m_remapViewport || (pica_vpr_bool_bit >= 0 && pica_vpmap_reg >= 0);
     const bool vshTurn = !turned() || pica_vpt_bool_bit >= 0;
     if (vshRemap && vshTurn) {
@@ -5403,7 +5600,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             GVtx &o = v[c];
             o.x = s.x;
             o.y = s.y;
-            o.z = s.z;
+            o.z = -0.5f * (s.z + s.w);
             o.w = s.w;
             if (needColor) {
                 const u32 rgba = (!flatCol && s.colorPacked) ? s.packedColor : pack_rgba8(flatCol ? &s.flat_r : &s.r);
@@ -5458,7 +5655,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
                     z *= w;
             }
             float zp = -0.5f * (z + w);
-            if (clampZ) {
+            if (clampZ && w >= GB_W) {
                 if (zp > 0.0f) zp = 0.0f;
                 if (zp < -w && (clampFar || zp >= -1.0005f * w)) zp = -w;
             }
@@ -5521,7 +5718,7 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         if (vpz.set && z >= -w && z <= w) {
             if (zp > 0.0f) zp = 0.0f;
             if (zp < -w) zp = -w;
-        } else if (clampZ) {
+        } else if (clampZ && w >= GB_W) {
             if (zp > 0.0f) zp = 0.0f;
             if (zp < -w && (clampFar || zp >= -1.0005f * w)) zp = -w; /* at the plane (skies): kept, rounding or not */
         }
@@ -5682,7 +5879,8 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
             prim_type = GPU_TRIANGLES;
         }
     }
-    if (draw_log())
+    draw_ring_check();
+    if (g_dr_on || draw_log())
         log_draw("tri", m_program, (int)m_kind, v, count, m_vp, stateString());
     noteCoverage(v, count);
     noteDrawnRows(v, count);
@@ -6040,6 +6238,9 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                      m_enBlend == m_rbKey.enBlend && m_enDepth == m_rbKey.enDepth &&
                      m_depthWrite == m_rbKey.depthWrite && m_depthFunc == m_rbKey.depthFunc &&
                      m_enScissor == m_rbKey.enScissor && m_enPolyOffset == m_rbKey.enPolyOffset &&
+                     m_enCull == m_rbKey.enCull && m_cullMode == m_rbKey.cullMode &&
+                     (u32)fog_usage() == m_rbKey.fogUsage &&
+                     gDP.primDepth.z == m_rbKey.primDepthZ &&
                      gDP.otherMode._u64 == m_rbKey.otherMode &&
                      m_blendColor == m_rbKey.blendColor &&
                      memcmp(m_blend, m_rbKey.blend, sizeof(m_blend)) == 0 &&
@@ -6263,7 +6464,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 if (cmbPr->used_colors & 2u) cmask |= 2u;
                 if (cmbPr->used_colors & 4u) cmask |= 16u;
             }
-            if (legacy_fog_mix()) cmask |= 4u;
+            if (legacy_fog_mix() || (gDP.otherMode.l >> 16) == 0xF550) cmask |= 4u;
             if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD) cmask |= 8u;
             m_rbKey.colMask = cmask;
             m_rbKey.enBlend = m_enBlend;
@@ -6271,6 +6472,10 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             m_rbKey.depthWrite = m_depthWrite;
             m_rbKey.enScissor = m_enScissor;
             m_rbKey.enPolyOffset = m_enPolyOffset;
+            m_rbKey.enCull = m_enCull;
+            m_rbKey.cullMode = m_cullMode;
+            m_rbKey.fogUsage = (u32)fog_usage();
+            m_rbKey.primDepthZ = gDP.primDepth.z;
             m_rbKey.usesTex0 = usesTex0;
             m_rbKey.usesTex1 = usesTex1;
             m_rbKey.ss0 = ss0; m_rbKey.st0 = st0;
@@ -6340,7 +6545,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
     }
     clipRect(v, p.verticesCount);
 
-    if (draw_log())
+    draw_ring_check();
+    if (g_dr_on || draw_log())
         log_draw("rect", m_program, (int)m_kind, v, p.verticesCount, m_vp, stateString());
     if (!special)
         noteCoverage(v, p.verticesCount);
@@ -6541,9 +6747,10 @@ bool ContextImplPica::copyByTransfer(const Context::DrawRectParameters &p)
 static bool dump_wanted(u32 swap)
 {
     static std::vector<u32> wanted;
-    static bool loaded;
-    if (!loaded) {
-        loaded = true;
+    static int seen_game = -1;
+    if (seen_game != (int)::ctr64_game_starts) {
+        seen_game = (int)::ctr64_game_starts;
+        wanted.clear();
         if (FILE *f = fopen("sdmc:/3ds/ctr64/dumpframes.txt", "r")) {
             char tok[32];
             while (fscanf(f, "%31s", tok) == 1) {
@@ -6668,10 +6875,15 @@ static void write_tga(const Tex &t0, const char *path, bool is_turned = false, b
  * One run shows which draw changes the picture (tools/trace/PLAN.md). */
 void ContextImplPica::drawSnap()
 {
-    static int state = -1; /* -1 not read, 0 off, 1 on */
+    static int seen_game = -1;
+    static int state = 0; /* 0 off, 1 on */
     static u32 swap, list[32], nlist, seen_swap, idx;
-    if (state < 0) {
+    if (seen_game != (int)::ctr64_game_starts) {
+        seen_game = (int)::ctr64_game_starts;
         state = 0;
+        nlist = 0;
+        seen_swap = 0;
+        idx = 0;
         if (FILE *f = fopen("sdmc:/3ds/ctr64/drawsnap.txt", "r")) {
             if (fscanf(f, "%lu", &swap) == 1) {
                 while (nlist < 32 && fscanf(f, "%lu", &list[nlist]) == 1)

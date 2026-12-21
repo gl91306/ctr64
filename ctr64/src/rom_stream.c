@@ -194,23 +194,31 @@ const uint8_t *ctr64_rs_fault(uint32_t page)
     uint8_t *ret = NULL;
     if (count == 1) {
         Slot *s = alloc_or_evict_slot();
-        read_page((int)page, s->buf);
-        s->page = (int)page;
-        ctr64_rs_map[page] = s->buf;
-        ret = s->buf;
-    } else {
-        read_pages((int)page, count, S.ra_buf);
-        for (int k = 0; k < count; k++) {
-            Slot *s = alloc_or_evict_slot();
-            const uint32_t p = page + (uint32_t)k;
-            memcpy(s->buf, S.ra_buf + ((uint32_t)k << RS_SHIFT), RS_PAGE);
-            s->page = (int)p;
-            ctr64_rs_stamp[p] = ctr64_rs_clock;
-            ctr64_rs_map[p] = s->buf;
-            if (k == 0)
-                ret = s->buf;
+        if (!read_page((int)page, s->buf) && !read_page((int)page, s->buf)) {
+            static uint8_t zero[RS_PAGE];
+            ret = zero;
+        } else {
+            s->page = (int)page;
+            ctr64_rs_map[page] = s->buf;
+            ret = s->buf;
         }
-        S.ra_pages += (uint32_t)(count - 1);
+    } else {
+        if (!read_pages((int)page, count, S.ra_buf) && !read_pages((int)page, count, S.ra_buf)) {
+            static uint8_t zero[RS_PAGE];
+            ret = zero;
+        } else {
+            for (int k = 0; k < count; k++) {
+                Slot *s = alloc_or_evict_slot();
+                const uint32_t p = page + (uint32_t)k;
+                memcpy(s->buf, S.ra_buf + ((uint32_t)k << RS_SHIFT), RS_PAGE);
+                s->page = (int)p;
+                ctr64_rs_stamp[p] = ctr64_rs_clock;
+                ctr64_rs_map[p] = s->buf;
+                if (k == 0)
+                    ret = s->buf;
+            }
+            S.ra_pages += (uint32_t)(count - 1);
+        }
     }
     S.last_fault_page = (int)(page + (uint32_t)count - 1);
     const u64 dt = svcGetSystemTick() - t0;

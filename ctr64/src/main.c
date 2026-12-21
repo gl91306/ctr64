@@ -92,6 +92,7 @@ typedef struct {
 } XSeg;
 #define XSEG_MAX 12 /* the reserve + heap lent in pieces (a big linear block may not be free on HW) */
 static XSeg g_xseg[XSEG_MAX];
+static LightLock g_xres_lock;
 static char g_xdiag[96];     /* how the lending went, for core.log */
 static u32 g_heap_lent;      /* main heap given to the pool (ctr64_mem_prepare) */
 
@@ -153,6 +154,7 @@ void __wrap___system_allocateHeaps(void)
     mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
     fake_heap_start = (char *)__ctru_heap;
     fake_heap_end = fake_heap_start + __ctru_heap_size;
+    LightLock_Init(&g_xres_lock);
 }
 
 /* start.log line: commit room, heap / linear heap asked for, granted, last refusals */
@@ -318,12 +320,18 @@ void ctr64_mem_prepare(long rom_bytes, const char *game_id)
  * linear pieces available, as the heap lent at game start. Returns whether memory was added. */
 bool ctr64_mem_grant_gpu(void)
 {
-    if (!g_xres || g_xres_state != 0 || g_heap_hungry)
+    if (!g_xres || g_heap_hungry)
         return false;
+    /* Read mallinfo() before locking g_xres_lock to avoid AB-BA deadlock with __malloc_lock. */
     struct mallinfo mi = mallinfo();
     const u32 room = __ctru_heap + __ctru_heap_size - (u32)sbrk(0);
     if ((u64)mi.fordblks + room < 16u * 1024 * 1024)
         return false;
+    LightLock_Lock(&g_xres_lock);
+    if (g_xres_state != 0) {
+        LightLock_Unlock(&g_xres_lock);
+        return false;
+    }
     u32 addr, got = 0, chunk = XRES_BYTES;
     int segs = 0;
     while (got < XRES_BYTES && segs < XSEG_MAX && chunk >= 0x100000) {
@@ -339,10 +347,13 @@ bool ctr64_mem_grant_gpu(void)
             chunk = (chunk / 2) & ~0xFFFFFu;
         }
     }
-    if (!segs)
+    if (!segs) {
+        LightLock_Unlock(&g_xres_lock);
         return false;
+    }
     g_xres_state = 1;
     snprintf(g_xdiag, sizeof(g_xdiag), "on demand: %lu KB in %d pieces", (unsigned long)got / 1024, segs);
+    LightLock_Unlock(&g_xres_lock);
     return true;
 }
 
@@ -353,19 +364,29 @@ static bool heap_take_reserve(void)
 {
     u32 addr;
 
-    if (!g_xres || g_xres_state == 2)
+    if (!g_xres)
         return false;
+    LightLock_Lock(&g_xres_lock);
+    if (g_xres_state == 2) {
+        LightLock_Unlock(&g_xres_lock);
+        return false;
+    }
     if (g_xres_state == 1) {
-        if (pool_in_use())
+        if (pool_in_use()) {
+            LightLock_Unlock(&g_xres_lock);
             return false;
+        }
         pool_release();
     }
     if (R_FAILED(svcControlMemory(&addr, __ctru_heap + __ctru_heap_size, 0, XRES_BYTES, MEMOP_ALLOC,
-                                  MEMPERM_READ | MEMPERM_WRITE)))
+                                  MEMPERM_READ | MEMPERM_WRITE))) {
+        LightLock_Unlock(&g_xres_lock);
         return false;
+    }
     __ctru_heap_size += XRES_BYTES;
     fake_heap_end += XRES_BYTES;
     g_xres_state = 2;
+    LightLock_Unlock(&g_xres_lock);
     return true;
 }
 
@@ -424,50 +445,63 @@ static void *xseg_alloc(XSeg *g, u32 size, u32 align)
 
 void *ctr64_xlinear_alloc(u32 size, u32 align)
 {
-    if (g_xres_state != 1 || !size)
+    if (!size)
         return NULL;
     if (align < 0x80)
         align = 0x80;
     size = (size + 0x7F) & ~0x7Fu;
-    for (int s = 0; s < XSEG_MAX; s++) {
-        void *p = xseg_alloc(&g_xseg[s], size, align);
-        if (p)
-            return p;
+    LightLock_Lock(&g_xres_lock);
+    void *ret = NULL;
+    if (g_xres_state == 1) {
+        for (int s = 0; s < XSEG_MAX; s++) {
+            void *p = xseg_alloc(&g_xseg[s], size, align);
+            if (p) {
+                ret = p;
+                break;
+            }
+        }
     }
-    return NULL;
+    LightLock_Unlock(&g_xres_lock);
+    return ret;
 }
 
 /* true when p came from ctr64_xlinear_alloc (and is now freed) */
 bool ctr64_xlinear_free(void *p)
 {
-    if (g_xres_state != 1)
-        return false;
-    for (int s = 0; s < XSEG_MAX; s++) {
-        XSeg *g = &g_xseg[s];
-        const u32 off = (u32)p - g->base;
-        if (!g->bytes || (u32)p < g->base || off >= g->bytes)
-            continue;
-        for (int i = 0; i < g->n; i++)
-            if (g->blk[i].off == off) {
-                memmove(&g->blk[i], &g->blk[i + 1], (g->n - i - 1) * sizeof(g->blk[0]));
-                g->n--;
-                break;
-            }
-        return true;
+    LightLock_Lock(&g_xres_lock);
+    bool freed = false;
+    if (g_xres_state == 1) {
+        for (int s = 0; s < XSEG_MAX; s++) {
+            XSeg *g = &g_xseg[s];
+            const u32 off = (u32)p - g->base;
+            if (!g->bytes || (u32)p < g->base || off >= g->bytes)
+                continue;
+            for (int i = 0; i < g->n; i++)
+                if (g->blk[i].off == off) {
+                    memmove(&g->blk[i], &g->blk[i + 1], (g->n - i - 1) * sizeof(g->blk[0]));
+                    g->n--;
+                    break;
+                }
+            freed = true;
+            break;
+        }
     }
-    return false;
+    LightLock_Unlock(&g_xres_lock);
+    return freed;
 }
 
 u32 ctr64_xlinear_free_bytes(void)
 {
     u32 total = 0;
-    if (g_xres_state != 1)
-        return 0;
-    for (int s = 0; s < XSEG_MAX; s++) {
-        total += g_xseg[s].bytes;
-        for (int i = 0; i < g_xseg[s].n; i++)
-            total -= g_xseg[s].blk[i].size;
+    LightLock_Lock(&g_xres_lock);
+    if (g_xres_state == 1) {
+        for (int s = 0; s < XSEG_MAX; s++) {
+            total += g_xseg[s].bytes;
+            for (int i = 0; i < g_xseg[s].n; i++)
+                total -= g_xseg[s].blk[i].size;
+        }
     }
+    LightLock_Unlock(&g_xres_lock);
     return total;
 }
 
@@ -1708,6 +1742,7 @@ int main(void)
             }
             ctr64_time_mark("game starts");
             run_game();
+            aptUnhook(&apt_cookie);
             ctr64_time_mark("game left");
             g_watchdog_quit = true;
             if (wd) {

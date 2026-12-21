@@ -10,10 +10,11 @@
 ; texcoord0w = 1 / w, which divides per pixel: still perspective-correct. Depth is z / w either
 ; way (z buffer mode).
 
-.constf gconsts(0.00392156862745098, 1.0, 0.0, 0.0)
+.constf gconsts(0.00392156862745098, 1.0, 0.0, 2.0)
 .alias  inv255 gconsts.xxxx
 .alias  ones   gconsts.yyyy
 .alias  zeros  gconsts.zzzz
+.alias  twos   gconsts.wwww
 
 .fvec u_tc0
 .fvec u_tc1
@@ -57,8 +58,7 @@
 		mul r5.xy, u_vpoff.xx, r0.xy
 		mul r3.xy, u_vpoff.yy, v0.ww
 		add r5.xy, r5.xy, r3.xy
-		add r0.z, v0.z, v0.w
-		mul r5.z, u_vpoff.z, r0.z
+		mov r5.z, v0.z
 		mov r5.w, v0.w
 	.else
 		mov r5, v0
@@ -78,6 +78,10 @@
 	.end
 	ifu proj
 		rcp r0.x, r4.w
+		; One Newton-Raphson step: r0.x = r0.x * (2.0 - r4.w * r0.x)
+		mul r0.y, r4.w, r0.x
+		add r0.y, twos, -r0.y
+		mul r0.x, r0.x, r0.y
 		mul r1.xyz, r0.xxx, r4.xyz
 		mov r1.w, ones
 		mov outpos, r1

@@ -813,13 +813,16 @@ void pica_set_output(gfxScreen_t lcd)
 
 const void *pica_top_latest(unsigned *bytes)
 {
-    if (!P.top_fb[2])
+    LightLock_Lock(&g_present_lock);
+    const bool ok = P.top_fb[2] != NULL;
+    const int idx = (P.top_next + 2) % 3;
+    const bool wide = P.wide;
+    const gfxScreen_t lcd = P.lcd;
+    void *p = ok ? lcd_frame(idx) : NULL;
+    LightLock_Unlock(&g_present_lock);
+    if (!ok || !p)
         return NULL;
-    /* the one presented last: what the LCD shows. A transfer still waiting to be presented may
-     * not have landed yet (Star Fox: the remote SHOT showed a torn image with a doubled ship
-     * that the LCD never did) */
-    void *p = lcd_frame((P.top_next + 2) % 3);
-    const unsigned n = 240u * (P.lcd == GFX_TOP ? (P.wide ? 800u : 400u) : 320u) * 3u;
+    const unsigned n = 240u * (lcd == GFX_TOP ? (wide ? 800u : 400u) : 320u) * 3u;
     GSPGPU_InvalidateDataCache(p, n);
     *bytes = n;
     return p;

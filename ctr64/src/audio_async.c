@@ -34,6 +34,16 @@ static CondVar g_changed;
 static Thread g_thread;
 static bool g_running, g_quit, g_set_up;
 static volatile unsigned g_put, g_got; /* tasks queued / done */
+/* The task's audio command list, copied when it is queued: Mario in the Multiverse rewrites the
+ * list's memory as soon as the task has started (on an N64 the RSP has read its first commands by
+ * then, and the game never sees the rest go wrong); read later on this thread, the commands had
+ * garbage buffer addresses (writes past RDRAM, heap corrupted, the app froze). One copy is enough:
+ * a task is queued only once the last one is done (wait_done). The HLE reads it (alist.c). */
+#define ALIST_MAX 0x8000
+static u8 g_alist[ALIST_MAX] __attribute__((aligned(8)));
+static unsigned g_alist_len;
+const unsigned char *ctr64_alist_copy; /* alist.c: set while this thread runs a task */
+unsigned ctr64_alist_copy_len;
 
 
 extern unsigned ctr64_gfx_wait_ticks; /* gfx_async.c: CPU-side waiting, for the stats */
@@ -52,9 +62,12 @@ static void worker(void *arg)
             break;
         memcpy(g_dmem, g_next_dmem, sizeof(g_dmem));
         memcpy(g_imem, g_next_imem, sizeof(g_imem));
+        ctr64_alist_copy_len = g_alist_len;
+        ctr64_alist_copy = g_alist_len ? g_alist : NULL;
         ctr64_hle_audio_run();
+        ctr64_alist_copy = NULL;
         LightLock_Lock(&g_lock);
-        g_got++;
+        __atomic_store_n(&g_got, g_got + 1, __ATOMIC_RELEASE);
         CondVar_Broadcast(&g_changed);
         LightLock_Unlock(&g_lock);
     }
@@ -115,7 +128,7 @@ static bool start(void)
 
 static void wait_done(void)
 {
-    if (g_got == g_put)
+    if (__atomic_load_n(&g_got, __ATOMIC_ACQUIRE) == g_put)
         return;
     const u64 t0 = svcGetSystemTick();
     const char *crumb = ctr64_crumb;
@@ -161,6 +174,14 @@ bool ctr64_audio_task_start(const unsigned char *dmem, const unsigned char *imem
     }
     memcpy(g_next_dmem, dmem, sizeof(g_next_dmem));
     memcpy(g_next_imem, imem, sizeof(g_next_imem));
+    {
+        const unsigned from = *(const unsigned *)(dmem + 0xFF0) & 0xFFFFF8, len = (*(const unsigned *)(dmem + 0xFF4) + 7) & ~7u;
+        g_alist_len = 0;
+        if (len && len <= ALIST_MAX && from + len <= 0x800000) {
+            memcpy(g_alist, (const u8 *)g_dev.rdram.dram + from, len);
+            g_alist_len = len;
+        }
+    }
     LightLock_Lock(&g_lock);
     g_put++;
     CondVar_Broadcast(&g_changed);
@@ -178,7 +199,7 @@ bool ctr64_audio_ready(unsigned elapsed)
 {
     const unsigned vi = g_dev.vi.delay ? g_dev.vi.delay : 780000;
     extern bool ctr64_determ(void); /* gfx_async.c */
-    return (g_got == g_put && !ctr64_determ()) || elapsed >= vi / 8;
+    return (__atomic_load_n(&g_got, __ATOMIC_ACQUIRE) == g_put && !ctr64_determ()) || elapsed >= vi / 8;
 }
 
 void ctr64_audio_finish(void)

@@ -651,8 +651,12 @@ static void srm_load(void)
     }
     snprintf(tmp, sizeof(tmp), "%s.tmp", H.srm_path);
     FILE *f = fopen(H.srm_path, "rb");
-    if (!f && (f = fopen(tmp, "rb"))) /* power lost between removing the old file and the rename */
-        rename(tmp, H.srm_path);
+    if (!f) {
+        if (rename(tmp, H.srm_path) == 0)
+            f = fopen(H.srm_path, "rb");
+        else
+            f = fopen(tmp, "rb");
+    }
     if (f) {
         const size_t n = fread(mem, 1, size, f);
         fclose(f);
@@ -864,6 +868,23 @@ bool core_host_load(const char *rom_path)
     {
         extern unsigned int ctr64_game_starts; /* core_compat/gln64_ctr.c: per-game choices (pica_ContextImpl) */
         ctr64_game_starts++;
+        extern int ctr64_vtrace_on; /* vtrace.c: vtrace.txt looked at again for this game */
+        ctr64_vtrace_on = -1;
+        extern int ctr64_vtrace_enabled(void);
+        ctr64_vtrace_enabled(); /* logs "vtrace: on" */
+        extern void ctr64_drawring_init(void); /* pica_ContextImpl.cpp: dev switch drawring.txt */
+        ctr64_drawring_init();
+        {
+            extern bool pica_nocache;
+            char nc_path[300];
+            snprintf(nc_path, sizeof(nc_path), "%s/nocache.txt", H.data_dir);
+            FILE *ncf = fopen(nc_path, "r");
+            pica_nocache = ncf != NULL;
+            if (ncf) {
+                fclose(ncf);
+                ctr64_log_line("pica: nocache on (nocache.txt)");
+            }
+        }
     }
     {   /* translated code kept from the last session (new_dynarec.c ctr64_pcache_*); dev switch
          * nojitcache.txt: off (no file read or written) */
@@ -1013,6 +1034,8 @@ static bool gz_skip(gzFile gz, size_t n)
     return true;
 }
 
+static bool g_state_ok = true;
+
 void ctr64_state_fill(void *dst, size_t bytes)
 {
     /* called for RDRAM, LUT_r, LUT_w in that order; the LUTs are adjacent in the file */
@@ -1023,8 +1046,11 @@ void ctr64_state_fill(void *dst, size_t bytes)
         else if (g_state_fills == 1)
             ok = gz_skip(g_state_gz, STATE_LUTS - (STATE_RDRAM + STATE_RDRAM_SIZE));
         g_state_fills++;
-        if ((!ok || !gz_read_all(g_state_gz, dst, bytes)) && H.log)
-            fprintf(H.log, "loadstate.st.gz: short read\n");
+        if (!ok || !gz_read_all(g_state_gz, dst, bytes)) {
+            g_state_ok = false;
+            if (H.log)
+                fprintf(H.log, "loadstate.st.gz: short read\n");
+        }
         return;
     }
     if (g_state_fills == 0)
@@ -1032,8 +1058,11 @@ void ctr64_state_fill(void *dst, size_t bytes)
     else if (g_state_fills == 1)
         fseek(g_state_file, STATE_LUTS, SEEK_SET);
     g_state_fills++;
-    if (fread(dst, 1, bytes, g_state_file) != bytes && H.log)
-        fprintf(H.log, "loadstate.st: short read\n");
+    if (fread(dst, 1, bytes, g_state_file) != bytes) {
+        g_state_ok = false;
+        if (H.log)
+            fprintf(H.log, "loadstate.st: short read\n");
+    }
 }
 
 static bool read_at(FILE *f, long at, void *dst, size_t n)
@@ -1084,8 +1113,9 @@ static bool load_state_file(const char *path)
                 gz_read_all(gz, buf + STATE_RDRAM + (STATE_LUTS - mid), (size_t)(size - tail))) {
                 g_state_gz = gz;
                 g_state_fills = 0;
+                g_state_ok = true;
                 bool ok = retro_unserialize(buf, (size_t)(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE));
-                result = !ok ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
+                result = (!ok || !g_state_ok) ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
                 g_state_gz = NULL;
             }
             gzclose(gz);
@@ -1107,8 +1137,9 @@ static bool load_state_file(const char *path)
         read_at(f, tail, buf + STATE_RDRAM + (STATE_LUTS - mid), size - tail)) {
         g_state_file = f;
         g_state_fills = 0;
+        g_state_ok = true;
         bool ok = retro_unserialize(buf, size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE);
-        result = !ok ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
+        result = (!ok || !g_state_ok) ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
         g_state_file = NULL;
     }
     if (H.log) {
@@ -1151,6 +1182,8 @@ static bool g_put_ok;
 
 void ctr64_state_put(const void *src, size_t bytes)
 {
+    extern volatile unsigned ctr64_heartbeat;
+    ctr64_heartbeat++;
     if (g_put_file && bytes && fwrite(src, 1, bytes, g_put_file) != bytes)
         g_put_ok = false;
 }
@@ -1181,10 +1214,19 @@ bool core_host_save_state(int slot)
     /* not while the CPU is still writing a display list the RSP waits on (rsp_core.c): run on,
      * a few frames at most (Gauntlet Legends: usually the next one) */
     extern int ctr64_rsp_task_locked(void);
+    extern volatile unsigned ctr64_heartbeat;
     int waited = 0;
     while (ctr64_rsp_task_locked() && waited < 300) {
+        ctr64_heartbeat++;
         core_host_run_frame();
         waited++;
+    }
+    if (ctr64_rsp_task_locked()) {
+        if (H.log) {
+            fprintf(H.log, "save state %d: aborted (RSP task still locked after %d frames)\n", slot, waited);
+            fflush(H.log);
+        }
+        return false;
     }
     state_path(slot, path, sizeof(path));
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -1225,9 +1267,12 @@ bool core_host_load_state(int slot)
 
 void core_host_reset(void)
 {
+    extern void ctr64_rsp_gfx_quiesce(void);
     prof_mark("reset");
-    if (H.loaded)
+    if (H.loaded) {
+        ctr64_rsp_gfx_quiesce();
         retro_reset();
+    }
 }
 
 const char *core_host_rom_name(void)
@@ -1327,6 +1372,10 @@ void core_host_unload(void)
     {
         extern void ctr64_vtrace_dump(void); /* vtrace.c: dev switch vtrace.txt */
         ctr64_vtrace_dump();
+        extern void ctr64_drawring_dump(void); /* pica_ContextImpl.cpp: dev switch drawring.txt */
+        ctr64_drawring_dump();
+        extern void ctr64_statehash_dump(void); /* statehash.c: dev switch statehash.txt */
+        ctr64_statehash_dump();
     }
     srm_flush(true);
     core_host_rb_save();

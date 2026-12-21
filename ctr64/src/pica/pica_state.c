@@ -385,7 +385,7 @@ void pica_vp_snap(bool on, const float vpscale[4], const float vpoff[4])
 void pica_fog(bool on, u32 rgba, float mul, float off)
 {
     const u32 mode = on ? (u32)GPU_FOG : 0u;
-    if (mode != S.fog_mode) {
+    if (pica_nocache || mode != S.fog_mode) {
         S.fog_mode = mode;
         if (S.tev_buffer_valid) {
             S.tev_buffer[0] = (S.tev_buffer[0] & ~0x7u) | mode;
@@ -394,7 +394,7 @@ void pica_fog(bool on, u32 rgba, float mul, float off)
     }
     if (!on)
         return;
-    if (!S.fog_color_valid || rgba != S.fog_color) {
+    if (pica_nocache || !S.fog_color_valid || rgba != S.fog_color) {
         S.fog_color = rgba;
         S.fog_color_valid = true;
         GPUCMD_AddWrite(GPUREG_FOG_COLOR, rgba);
@@ -457,8 +457,8 @@ void pica_state_prepare_draw(void)
         S.vps_bool = S.vps_req;
     }
     if (S.tex_valid[0] && S.proj_req != S.proj_tex) {
-        S.tex[0][2] = (S.tex[0][2] & ~GPU_TEXTURE_MODE(7)) | (S.proj_req ? GPU_TEXTURE_MODE(GPU_TEX_PROJECTION) : 0);
-        GPUCMD_AddWrite(GPUREG_TEXUNIT0_PARAM, S.tex[0][2]);
+        const u32 p0 = (S.tex[0][2] & ~GPU_TEXTURE_MODE(7)) | (S.proj_req ? GPU_TEXTURE_MODE(GPU_TEX_PROJECTION) : 0);
+        GPUCMD_AddWrite(GPUREG_TEXUNIT0_PARAM, p0);
         S.proj_tex = S.proj_req;
     }
     S.proj_req = false;
@@ -516,7 +516,7 @@ void pica_tev(int stage, const PicaTev *t)
     r[2] = t->func_rgb | ((u32)t->func_alpha << 16);
     r[3] = t->color;
     r[4] = t->scale_rgb | ((u32)t->scale_alpha << 16);
-    if (S.tev_valid[stage] && !memcmp(r, S.tev[stage], sizeof(r)))
+    if (!pica_nocache && S.tev_valid[stage] && !memcmp(r, S.tev[stage], sizeof(r)))
         return;
     memcpy(S.tev[stage], r, sizeof(r));
     S.tev_valid[stage] = true;
@@ -536,9 +536,9 @@ void pica_tev_default_tail(int from_stage)
         0
     };
     for (int stage = from_stage; stage < 6; stage++) {
-        if (S.tev_default[stage])
+        if (!pica_nocache && S.tev_default[stage])
             continue;
-        if (S.tev_valid[stage] && !memcmp(def_r, S.tev[stage], sizeof(def_r))) {
+        if (!pica_nocache && S.tev_valid[stage] && !memcmp(def_r, S.tev[stage], sizeof(def_r))) {
             S.tev_default[stage] = true;
             continue;
         }
@@ -555,7 +555,7 @@ void pica_tev_buffer(u8 rgb_mask, u8 alpha_mask, u32 buffer_color)
     u32 b[2];
     b[0] = ((u32)(rgb_mask & 0xF) << 8) | ((u32)(alpha_mask & 0xF) << 12) | (S.fog_mode & 0x7u);
     b[1] = buffer_color;
-    if (S.tev_buffer_valid && !memcmp(b, S.tev_buffer, sizeof(b)))
+    if (!pica_nocache && S.tev_buffer_valid && !memcmp(b, S.tev_buffer, sizeof(b)))
         return;
     memcpy(S.tev_buffer, b, sizeof(b));
     S.tev_buffer_valid = true;
@@ -592,7 +592,7 @@ void pica_texture(int unit, const void *data, u16 width, u16 height, GPU_TEXCOLO
     r[3] = 0;                                   /* LOD */
     r[4] = osConvertVirtToPhys(data) >> 3;      /* address */
 
-    bool changed = !S.tex_valid[unit] || memcmp(r, S.tex[unit], sizeof(r)) || S.tex_type[unit] != (u32)fmt;
+    bool changed = pica_nocache || !S.tex_valid[unit] || memcmp(r, S.tex[unit], sizeof(r)) || S.tex_type[unit] != (u32)fmt;
     if (changed) {
         memcpy(S.tex[unit], r, sizeof(r));
         S.tex_type[unit] = fmt;
@@ -619,7 +619,7 @@ void pica_texture_flush_cache(void)
 void pica_depth_test(bool enable, GPU_TESTFUNC func, u32 writemask)
 {
     u32 v = (enable ? 1u : 0u) | ((u32)(func & 7) << 4) | (writemask << 8);
-    if (S.effect_valid && v == S.depth_color)
+    if (!pica_nocache && S.effect_valid && v == S.depth_color)
         return;
     S.depth_color = v;
     GPUCMD_AddWrite(GPUREG_DEPTH_COLOR_MASK, v);
@@ -630,11 +630,11 @@ void pica_stencil(bool enable, GPU_TESTFUNC func, u8 ref)
 {
     const u32 t = enable ? 1u | ((u32)(func & 7) << 4) | (0xFFu << 8) | ((u32)ref << 16) | (0xFFu << 24) : 0;
     const u32 op = enable ? (u32)GPU_STENCIL_KEEP | ((u32)GPU_STENCIL_KEEP << 4) | ((u32)GPU_STENCIL_REPLACE << 8) : 0;
-    if (t != S.stencil_test) {
+    if (pica_nocache || t != S.stencil_test) {
         S.stencil_test = t;
         GPUCMD_AddWrite(GPUREG_STENCIL_TEST, t);
     }
-    if (op != S.stencil_op) {
+    if (pica_nocache || op != S.stencil_op) {
         S.stencil_op = op;
         GPUCMD_AddWrite(GPUREG_STENCIL_OP, op);
     }
@@ -642,13 +642,13 @@ void pica_stencil(bool enable, GPU_TESTFUNC func, u8 ref)
 
 void pica_depth_map(float scale, float offset)
 {
-    if (S.depth_map_valid && scale == S.depth_scale_f && offset == S.depth_offset_f)
+    if (!pica_nocache && S.depth_map_valid && scale == S.depth_scale_f && offset == S.depth_offset_f)
         return;
     u32 s = f32tof24(scale), o = f32tof24(offset);
     S.depth_scale_f = scale;
     S.depth_offset_f = offset;
     S.depth_map_valid = true;
-    if (S.effect_valid && s == S.depth_scale && o == S.depth_offset)
+    if (!pica_nocache && S.effect_valid && s == S.depth_scale && o == S.depth_offset)
         return;
     S.depth_scale = s;
     S.depth_offset = o;
@@ -659,7 +659,7 @@ void pica_depth_map(float scale, float offset)
 
 void pica_cull(GPU_CULLMODE mode)
 {
-    if (S.effect_valid && S.cull == (u32)mode)
+    if (!pica_nocache && S.effect_valid && S.cull == (u32)mode)
         return;
     S.cull = mode;
     GPUCMD_AddWrite(GPUREG_FACECULLING_CONFIG, mode & 3);
@@ -668,7 +668,7 @@ void pica_cull(GPU_CULLMODE mode)
 void pica_alpha_test(bool enable, GPU_TESTFUNC func, u8 ref)
 {
     u32 v = (enable ? 1u : 0u) | ((u32)(func & 7) << 4) | ((u32)ref << 8);
-    if (S.effect_valid && v == S.alpha_test)
+    if (!pica_nocache && S.effect_valid && v == S.alpha_test)
         return;
     S.alpha_test = v;
     GPUCMD_AddWrite(GPUREG_FRAGOP_ALPHA_TEST, v);
@@ -679,7 +679,7 @@ void pica_blend(GPU_BLENDEQUATION eq_rgb, GPU_BLENDEQUATION eq_a, GPU_BLENDFACTO
 {
     u32 v = eq_rgb | ((u32)eq_a << 8) | ((u32)src_rgb << 16) | ((u32)dst_rgb << 20) |
             ((u32)src_a << 24) | ((u32)dst_a << 28);
-    if (S.effect_valid && v == S.blend_func)
+    if (!pica_nocache && S.effect_valid && v == S.blend_func)
         return;
     S.blend_func = v;
     GPUCMD_AddWrite(GPUREG_BLEND_FUNC, v);
@@ -692,7 +692,7 @@ void pica_blend_off(void)
 
 void pica_blend_color(u32 rgba)
 {
-    if (S.effect_valid && rgba == S.blend_color)
+    if (!pica_nocache && S.effect_valid && rgba == S.blend_color)
         return;
     S.blend_color = rgba;
     GPUCMD_AddWrite(GPUREG_BLEND_COLOR, rgba);
@@ -831,6 +831,8 @@ static __typeof__(S) Ssave;
 void pica_state_save(void)
 {
     Ssave = S;
+    S.proj_req = false;
+    S.tcx_req = false;
     S.vpr_req = false;
     S.vpt_req = false;
     S.vps_req = false;
@@ -878,6 +880,7 @@ void pica_state_restore(void)
     memcpy(S.attr_format, Ssave.attr_format, sizeof(S.attr_format));
     S.attr_perm = Ssave.attr_perm;
     S.attr_count = Ssave.attr_count;
+    S.last_attribs = Ssave.last_attribs;
     S.stride = Ssave.stride;
     S.vbo_offset = Ssave.vbo_offset;
     S.layout_dirty = S.buffer_dirty = true;
@@ -889,6 +892,7 @@ void pica_state_restore(void)
         }
         memcpy(S.tev[i], Ssave.tev[i], sizeof(S.tev[i]));
         S.tev_valid[i] = Ssave.tev_valid[i];
+        S.tev_default[i] = Ssave.tev_default[i];
     }
     if (Ssave.tev_buffer_valid &&
         (!S.tev_buffer_valid || memcmp(S.tev_buffer, Ssave.tev_buffer, sizeof(S.tev_buffer)))) {
@@ -949,9 +953,49 @@ void pica_state_restore(void)
     S.depth_color = Ssave.depth_color;
     S.depth_scale = Ssave.depth_scale;
     S.depth_offset = Ssave.depth_offset;
+    S.depth_scale_f = Ssave.depth_scale_f;
+    S.depth_offset_f = Ssave.depth_offset_f;
+    S.depth_map_valid = Ssave.depth_map_valid;
+    if (S.stencil_test != Ssave.stencil_test)
+        GPUCMD_AddWrite(GPUREG_STENCIL_TEST, Ssave.stencil_test);
+    if (S.stencil_op != Ssave.stencil_op)
+        GPUCMD_AddWrite(GPUREG_STENCIL_OP, Ssave.stencil_op);
+    S.stencil_test = Ssave.stencil_test;
+    S.stencil_op = Ssave.stencil_op;
     S.cull = Ssave.cull;
     S.alpha_test = Ssave.alpha_test;
     S.blend_func = Ssave.blend_func;
     S.blend_color = Ssave.blend_color;
     S.effect_valid = Ssave.effect_valid;
+}
+
+bool pica_nocache = false;
+
+void pica_state_snapshot(PicaStateSnapshot *out)
+{
+    memset(out, 0, sizeof(*out));
+    memcpy(out->tev, S.tev, sizeof(S.tev));
+    memcpy(out->tev_buffer, S.tev_buffer, sizeof(S.tev_buffer));
+    memcpy(out->tex, S.tex, sizeof(S.tex));
+    memcpy(out->tex_type, S.tex_type, sizeof(S.tex_type));
+    out->tex_units = S.tex_units;
+    out->depth_color = S.depth_color;
+    out->cull = S.cull;
+    out->alpha_test = S.alpha_test;
+    out->blend_func = S.blend_func;
+    out->blend_color = S.blend_color;
+    out->fog_mode = S.fog_mode;
+    out->fog_color = S.fog_color;
+    out->target_color = S.target_valid ? (u32)(uintptr_t)S.target.color : 0;
+    out->target_depth = S.target_valid ? (u32)(uintptr_t)S.target.depth : 0;
+    out->target_w = S.target_valid ? S.target.width : 0;
+    out->target_h = S.target_valid ? S.target.height : 0;
+    out->target_fmt = S.target_valid ? (u8)S.target.color_fmt : 0;
+    out->vsh_flags = (u8)((S.proj_bool ? 1 : 0) | (S.tcx_bool ? 2 : 0) | (S.vpr_bool ? 4 : 0) |
+                          (S.vpt_bool ? 8 : 0) | (S.vps_bool ? 16 : 0));
+    u8 defm = 0;
+    for (int i = 0; i < 6; i++)
+        if (S.tev_default[i])
+            defm |= (u8)(1u << i);
+    out->tev_default_mask = defm;
 }
