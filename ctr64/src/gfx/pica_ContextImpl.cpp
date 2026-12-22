@@ -4622,20 +4622,35 @@ GVtx *guard_clip_idx(GVtx *v, u32 &count, const void *elements, u32 nidx, bool b
         }
         ibuf.push_back(remap[k]);
     };
+    static u8 outcode[32768];
+    const float p0 = pl[0][2], p1 = -pl[1][2], p2 = pl[2][2], p3 = -pl[3][2];
+    for (u32 i = 0; i < count; i++) {
+        const GVtx &g = v[i];
+        const float w = g.w;
+        u8 m = 0;
+        if (g.x > p0 * w) m |= 1u;
+        if (g.x < p1 * w) m |= 2u;
+        if (g.y > p2 * w) m |= 4u;
+        if (g.y < p3 * w) m |= 8u;
+        if (w < GB_W)     m |= 16u;
+        if (w > GB_WFAR)  m |= 32u;
+        outcode[i] = m;
+    }
     for (u32 t = 0; t < ntri; t++) {
         const u32 ia = vidx(t * 3), ib = vidx(t * 3 + 1), ic = vidx(t * 3 + 2);
         if (guard_bad_index(ia, ib, ic, count))
             continue;
-        const GVtx &a = v[ia], &b = v[ib], &c = v[ic];
-        if (!guard_out(pl, a) && !guard_out(pl, b) && !guard_out(pl, c)) {
+        const u8 oa = outcode[ia], ob = outcode[ib], oc = outcode[ic];
+        const u8 o_or = oa | ob | oc;
+        if (o_or == 0) {
             keep(ia);
             keep(ib);
             keep(ic);
             continue;
         }
-        if ((a.w < GB_W && b.w < GB_W && c.w < GB_W) ||
-            (a.w > GB_WFAR && b.w > GB_WFAR && c.w > GB_WFAR))
+        if ((oa & ob & oc) != 0)
             continue;
+        const GVtx &a = v[ia], &b = v[ib], &c = v[ic];
         ClipV poly[2][9];
         int m = 3, cur = 0;
         poly[0][0] = to_clip(a);
@@ -4643,6 +4658,8 @@ GVtx *guard_clip_idx(GVtx *v, u32 &count, const void *elements, u32 nidx, bool b
         poly[0][2] = to_clip(c);
         bool clipped = false;
         for (int k = 0; k < GB_PLANES && m >= 3; k++) {
+            if ((o_or & (1u << k)) == 0)
+                continue;
             float d[9];
             bool out_any = false, in_any = false;
             for (int i = 0; i < m; i++) {
