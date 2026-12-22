@@ -292,7 +292,7 @@ bool g_novramflush; /* dev switch novramflush.txt: no cache flush after CPU texe
 bool g_noshadeonce; /* dev switch noshadeonce.txt: prim-depth draws without the stencil "shade once" */
 bool g_novpz;      /* dev switch novpz.txt: the N64 viewport's z scale and translation not applied */
 bool g_noproj;     /* dev switch noproj.txt: screen-linear shade by subdivision, not projective draws */
-bool g_nohwfog;    /* dev switch nohwfog.txt: legacy TEV fog instead of PICA200 GPUREG_FOG_MODE */
+bool g_nohwfog = true; /* off by default: toggling PICA200 GPU_FOG=5 on GPUREG_TEXENV_UPDATE_BUFFER corrupts alpha blending on subsequent HUD draws on HW (Hey You, Pikachu!); dev switch hwfog.txt opts in */
 bool g_notcx;      /* dev switch notcx.txt: CPU texcoord xform instead of gfx.v.pica */
 bool g_novpsnap;   /* dev switch novpsnap.txt: CPU viewport snap + depth remap instead of gfx.v.pica */
 bool g_nogsh;      /* dev switch nogsh.txt: 4-vtx RectBatch instead of rect.g.pica 2-vtx GSH */
@@ -1689,10 +1689,10 @@ void ContextImplPica::init()
         fclose(np);
         g_noproj = true;
     }
-    g_nohwfog = false;
-    if (FILE *nhf = fopen("sdmc:/3ds/ctr64/nohwfog.txt", "r")) {
-        fclose(nhf);
-        g_nohwfog = true;
+    g_nohwfog = true;
+    if (FILE *hf = fopen("sdmc:/3ds/ctr64/hwfog.txt", "r")) {
+        fclose(hf);
+        g_nohwfog = false;
     }
     g_notcx = false;
     if (FILE *ntx = fopen("sdmc:/3ds/ctr64/notcx.txt", "r")) {

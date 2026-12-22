@@ -22,7 +22,7 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | All-Star Baseball '99 | Runs | 100% | 100% | 100% | 51% |  |
 | All-Star Baseball 2000 | Runs | 100% | 100% | 98% | 40% |  |
 | All-Star Baseball 2001 | Runs | 100% | 100% | 64% | 41% |  |
-| Animal Forest (Animal Crossing, fan translation) | Issues | 100% | 100% | 46% | 42% | Train window fixed in 0.9.6. Open: Old 3DS freeze after train sequence (#35). |
+| Animal Forest (Animal Crossing, fan translation) | Playable | 100% | 100% | 46% | 42% | 0.9.7: train window and Old 3DS post-train freeze (#35) fixed. |
 | Armorines - Project S.W.A.R.M. | Runs | 100% | 100% | 84% | 30% |  |
 | Army Men - Air Combat | Runs | 100% | 100% | 100% | 44% |  |
 | Army Men - Sarge's Heroes | Runs | 100% | 100% | 88% | 39% |  |

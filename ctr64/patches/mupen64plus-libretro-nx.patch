@@ -16890,43 +16890,39 @@ index 35d3b90..5f0e3f7 100644
      }
  }
 diff --git a/mupen64plus-core/src/device/rcp/ai/ai_controller.c b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
-index c494f5c..8912851 100644
+index c494f5c..5b78b5d 100644
 --- a/mupen64plus-core/src/device/rcp/ai/ai_controller.c
 +++ b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
-@@ -100,7 +100,14 @@ static void do_dma(struct ai_controller* ai, struct ai_dma* dma)
+@@ -100,7 +100,10 @@ static void do_dma(struct ai_controller* ai, struct ai_dma* dma)
  
  static void fifo_push(struct ai_controller* ai)
  {
-+#if defined(__3DS__)
+-    unsigned int duration = get_dma_duration(ai) * ai->dma_modifier;
 +    /* ctr64: no ROM-database AiDmaModifier (Hey You, Pikachu! 88): it shortened every buffer to
 +     * hide the gaps of the end-of-buffer interrupt, which the start-of-buffer interrupt (below)
 +     * no longer leaves */
 +    unsigned int duration = get_dma_duration(ai);
-+#else
-     unsigned int duration = get_dma_duration(ai) * ai->dma_modifier;
-+#endif
  
      if (ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY)
      {
-@@ -117,6 +124,13 @@ static void fifo_push(struct ai_controller* ai)
+@@ -117,6 +120,11 @@ static void fifo_push(struct ai_controller* ai)
          ai->regs[AI_STATUS_REG] |= AI_STATUS_BUSY;
  
          do_dma(ai, &ai->fifo[0]);
-+#if defined(__3DS__)
 +        /* ctr64: as on the N64, the AI interrupt comes when a buffer starts playing (a FIFO slot
 +         * is free again), not when it ends. A game that queues one buffer per interrupt (Hey You,
 +         * Pikachu!: 184 samples each) otherwise left the AI idle for its whole interrupt latency,
 +         * ~27% of the time: too little audio, the speed limiter at +1% and popping sound. */
 +        signal_rcp_interrupt(ai->mi, MI_INTR_AI);
-+#endif
      }
  }
  
-@@ -234,7 +248,17 @@ void ai_end_of_dma_event(void* opaque)
+@@ -234,7 +242,26 @@ void ai_end_of_dma_event(void* opaque)
          ai->last_read = 0;
      }
  
-+#if defined(__3DS__)
+-    fifo_pop(ai);
+-    raise_rcp_interrupt(ai->mi, MI_INTR_AI);
 +    {
 +        /* the queued buffer starts now: that is the interrupt (none when the FIFO runs empty) */
 +        const int next = (ai->regs[AI_STATUS_REG] & AI_STATUS_FULL) != 0;
@@ -16934,12 +16930,33 @@ index c494f5c..8912851 100644
 +        if (next)
 +            raise_rcp_interrupt(ai->mi, MI_INTR_AI);
 +    }
-+#else
-     fifo_pop(ai);
-     raise_rcp_interrupt(ai->mi, MI_INTR_AI);
-+#endif
++}
++
++void ai_state_loaded(struct ai_controller* ai)
++{
++    /* Compatibility with upstream savestates (where MI_INTR_AI fired at buffer end rather than
++     * buffer start): if a single buffer is in flight (BUSY && !FULL) and AI interrupts are
++     * unmasked, wake the audio thread once so it does not wait forever for an end-of-buffer
++     * interrupt that start-of-buffer timing will not emit. */
++    if ((ai->regs[AI_STATUS_REG] & (AI_STATUS_BUSY | AI_STATUS_FULL)) == AI_STATUS_BUSY
++        && (ai->mi->regs[MI_INTR_MASK_REG] & MI_INTR_AI) != 0
++        && (ai->mi->regs[MI_INTR_REG] & MI_INTR_AI) == 0)
++    {
++        signal_rcp_interrupt(ai->mi, MI_INTR_AI);
++    }
  }
  
+diff --git a/mupen64plus-core/src/device/rcp/ai/ai_controller.h b/mupen64plus-core/src/device/rcp/ai/ai_controller.h
+index fcaf74f..bf6255a 100644
+--- a/mupen64plus-core/src/device/rcp/ai/ai_controller.h
++++ b/mupen64plus-core/src/device/rcp/ai/ai_controller.h
+@@ -88,5 +88,6 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value);
+ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
+ 
+ void ai_end_of_dma_event(void* opaque);
++void ai_state_loaded(struct ai_controller* ai);
+ 
+ #endif
 diff --git a/mupen64plus-core/src/device/rcp/mi/mi_controller.c b/mupen64plus-core/src/device/rcp/mi/mi_controller.c
 index 05ecdd7..b9615c2 100644
 --- a/mupen64plus-core/src/device/rcp/mi/mi_controller.c
@@ -17631,7 +17648,7 @@ index 6a90cf0..3e2f1f0 100644
      /* add some useful properties to ROM_PARAMS */
      ROM_PARAMS.systemtype = rom_country_code_to_system_type(ROM_HEADER.Country_code);
 diff --git a/mupen64plus-core/src/main/savestates.c b/mupen64plus-core/src/main/savestates.c
-index ef31870..2114a3d 100644
+index ef31870..e61df50 100644
 --- a/mupen64plus-core/src/main/savestates.c
 +++ b/mupen64plus-core/src/main/savestates.c
 @@ -197,7 +197,20 @@ static void savestates_clear_job(void)
@@ -17783,10 +17800,11 @@ index ef31870..2114a3d 100644
  #else
              curr += sizeof(uint32_t);
  #endif
-@@ -1045,10 +1097,19 @@ int savestates_load_m64p(struct device* dev, const void *data)
+@@ -1045,10 +1097,20 @@ int savestates_load_m64p(struct device* dev, const void *data)
  
      dev->sp.rsp_task_locked = 0;
      dev->r4300.cp0.interrupt_unsafe_state = 0;
++    ai_state_loaded(&dev->ai);
 +#if defined(__3DS__)
 +    {
 +        extern void ctr64_rsp_state_loaded(void);
@@ -17803,7 +17821,7 @@ index ef31870..2114a3d 100644
  
  #ifndef __LIBRETRO__
      main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State loaded from: %s", namefrompath(filepath));
-@@ -1122,6 +1183,9 @@ static int savestates_load_pj64(struct device* dev,
+@@ -1122,6 +1184,9 @@ static int savestates_load_pj64(struct device* dev,
  
      // GPR
      COPYARRAY(r4300_regs(&dev->r4300), curr, int64_t, 32);
@@ -17813,7 +17831,7 @@ index ef31870..2114a3d 100644
  
      // FPR
      cp1_reg *cp1_regs = r4300_cp1_regs(&dev->r4300.cp1);
-@@ -1645,6 +1709,10 @@ int savestates_save_m64p(const struct device* dev, char *filepath)
+@@ -1645,6 +1710,10 @@ int savestates_save_m64p(const struct device* dev, char *filepath)
  int savestates_save_m64p(const struct device* dev, void *data)
  #endif
  {
@@ -17824,7 +17842,7 @@ index ef31870..2114a3d 100644
      unsigned char outbuf[4];
      int i;
  
-@@ -1676,7 +1744,12 @@ int savestates_save_m64p(const struct device* dev, void *data)
+@@ -1676,7 +1745,12 @@ int savestates_save_m64p(const struct device* dev, void *data)
  
      // Allocate memory for the save state data
      save->size = 16788288 + sizeof(queue) + 4 + 4096;
@@ -17837,7 +17855,7 @@ index ef31870..2114a3d 100644
      if (save->data == NULL)
      {
          free(save->filepath);
-@@ -1686,7 +1759,11 @@ int savestates_save_m64p(const struct device* dev, void *data)
+@@ -1686,7 +1760,11 @@ int savestates_save_m64p(const struct device* dev, void *data)
          return 0;
      }
  
@@ -17849,7 +17867,7 @@ index ef31870..2114a3d 100644
  
      // Write the save state data to memory
      PUTARRAY(savestate_magic, curr, unsigned char, 8);
-@@ -1839,18 +1916,21 @@ int savestates_save_m64p(const struct device* dev, void *data)
+@@ -1839,18 +1917,21 @@ int savestates_save_m64p(const struct device* dev, void *data)
      PUTDATA(curr, uint32_t, dev->dp.dps_regs[DPS_BUFTEST_ADDR_REG]);
      PUTDATA(curr, uint32_t, dev->dp.dps_regs[DPS_BUFTEST_DATA_REG]);
  
@@ -17874,7 +17892,7 @@ index ef31870..2114a3d 100644
      PUTARRAY(r4300_regs((struct r4300_core*)&dev->r4300), curr, int64_t, 32);
      PUTARRAY(cp0_regs, curr, uint32_t, CP0_REGS_COUNT);
      PUTDATA(curr, int64_t, *r4300_mult_lo((struct r4300_core*)&dev->r4300));
-@@ -2045,6 +2125,13 @@ int savestates_save_m64p(const struct device* dev, void *data)
+@@ -2045,6 +2126,13 @@ int savestates_save_m64p(const struct device* dev, void *data)
      PUTDATA(curr, uint64_t, *r4300_cp0_latch((struct cp0*)&dev->r4300.cp0));
      PUTDATA(curr, uint64_t, *r4300_cp2_latch((struct cp2*)&dev->r4300.cp2));
  
@@ -17888,7 +17906,7 @@ index ef31870..2114a3d 100644
      init_work(&save->work, savestates_save_m64p_work);
      queue_work(&save->work);
  
-@@ -2082,6 +2169,9 @@ static int savestates_save_pj64(const struct device* dev,
+@@ -2082,6 +2170,9 @@ static int savestates_save_pj64(const struct device* dev,
      else
          PUTDATA(curr, uint32_t, 0 - cp0_regs[CP0_COUNT_REG]);
      PUTDATA(curr, uint32_t, *r4300_pc((struct r4300_core*)&dev->r4300));
