@@ -915,17 +915,18 @@ public:
     const CombinerKey &getKey() const override { return m_key; }
     bool usesTexture() const override
     {
-        return (m_inputs & ((1u << G_GCI_TEXEL0) | (1u << G_GCI_TEXEL0_ALPHA) | (1u << G_GCI_TEXEL1) |
+        return m_tev.uses_tex[0] || m_tev.uses_tex[1] ||
+               (m_inputs & ((1u << G_GCI_TEXEL0) | (1u << G_GCI_TEXEL0_ALPHA) | (1u << G_GCI_TEXEL1) |
                             (1u << G_GCI_TEXEL1_ALPHA))) != 0;
     }
     bool usesTile(u32 t) const override
     {
-        return t == 0 ? (m_inputs & ((1u << G_GCI_TEXEL0) | (1u << G_GCI_TEXEL0_ALPHA))) != 0
-                      : (m_inputs & ((1u << G_GCI_TEXEL1) | (1u << G_GCI_TEXEL1_ALPHA))) != 0;
+        return t == 0 ? (m_tev.uses_tex[0] || (m_inputs & ((1u << G_GCI_TEXEL0) | (1u << G_GCI_TEXEL0_ALPHA))) != 0)
+                      : (m_tev.uses_tex[1] || (m_inputs & ((1u << G_GCI_TEXEL1) | (1u << G_GCI_TEXEL1_ALPHA))) != 0);
     }
     bool usesShade() const override
     {
-        return (m_inputs & ((1u << G_GCI_SHADE) | (1u << G_GCI_SHADE_ALPHA))) != 0;
+        return m_tev.uses_shade || (m_inputs & ((1u << G_GCI_SHADE) | (1u << G_GCI_SHADE_ALPHA))) != 0;
     }
     bool usesLOD() const override { return (m_inputs & (1u << G_GCI_LOD_FRACTION)) != 0; }
     bool usesHwLighting() const override { return false; }

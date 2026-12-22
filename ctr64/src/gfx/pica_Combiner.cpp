@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 
+extern bool ctr64_no_color_fill_rdram;
+
 namespace pica_cmb {
 namespace {
 
@@ -287,6 +289,18 @@ void decode(u64 mux, u32 cycle_type, u32 cc[2][4], u32 ac[2][4], int &ncycles)
     if (cycle_type != G_CYC_2CYCLE) {
         u32 c[4] = {saRGB[m.saRGB1], sbRGB[m.sbRGB1], mRGB[m.mRGB1], aRGB[m.aRGB1]};
         u32 a[4] = {saA[m.saA1], sbA[m.sbA1], mA[m.mA1], aA[m.aA1]};
+        /* SM64 Last Impact sets 2-cycle combiners (e.g. G_CC_MODULATERGB, G_CC_PASS2) in 1-cycle mode;
+         * fall back to cycle 0 when cycle 1 is pure PASS2 (COMBINED). */
+        if (::ctr64_no_color_fill_rdram && c[3] == G_GCI_COMBINED && (c[2] == G_GCI_ZERO || c[0] == c[1])) {
+            c[0] = saRGB[m.saRGB0];
+            c[1] = sbRGB[m.sbRGB0];
+            c[2] = mRGB[m.mRGB0];
+            c[3] = aRGB[m.aRGB0];
+            a[0] = saA[m.saA0];
+            a[1] = sbA[m.sbA0];
+            a[2] = mA[m.mA0];
+            a[3] = aA[m.aA0];
+        }
         for (int i = 0; i < 4; i++) {
             if (c[i] == G_GCI_COMBINED || c[i] == G_GCI_COMBINED_ALPHA)
                 c[i] = G_GCI_ZERO;
