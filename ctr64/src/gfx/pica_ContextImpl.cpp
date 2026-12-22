@@ -2479,6 +2479,13 @@ void ContextImplPica::keepInVram(Fbo &f, int use)
         }
         if (t->vram)
             ctr64_gfx_vram_moves[0] += copy ? bytes >> 10 : 0, g_fb16_moved += copy ? bytes >> 10 : 0;
+        else if (!g_fb16 && !g_nofb16 && t->n16 && t->fmt == GPU_RGBA8) {
+            /* A heavily-drawn 16-bit N64 color target (e.g. DK64 640x480 logos) did not fit in
+             * VRAM at 32-bit even after eviction: switch to 16-bit RGBA5551 immediately (half
+             * the storage, half the shadow copy, fits in VRAM, 2-byte memcpy readback). */
+            g_fb16 = true;
+            ctr64_log_line("frame buffers: 16 bit from now on (16-bit color target did not fit in VRAM)");
+        }
     }
 }
 
@@ -2688,7 +2695,7 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     const u32 row_bytes = (u32)(t.tw >> 3) * tile_bytes;
     if (run % 16 || (row_bytes - run) % 16)
         return false;
-    const bool top_aligned = (x0 == 0 && y0 == 0 && (w & 7) == 0 && (h & 7) == 0);
+    const bool top_aligned = (x0 == 0 && y0 == 0 && (w & 7) == 0);
     const bool partial = !top_aligned && ((x0 & 7) || ((x0 + w) & 7) || (r_lo & 7) || ((r_hi + 1) & 7));
     if ((raw5551 || rawRgba8) && (partial || g_slowtex))
         return false;
@@ -2762,7 +2769,21 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
         return;
     const bool full = p.x == 0 && p.y == 0 && p.width >= t->w && p.height >= t->h;
     if (!g_slowtex && p.width && p.height && !t->vram) {
-        if (u32(p.dataType) == DT_US_5551 && t->fmt == GPU_RGBA5551) {
+        if (u32(p.dataType) == DT_US_5551 &&
+            (t->fmt == GPU_RGBA5551 || (t->fmt == GPU_RGBA8 && p.x == 0 && p.y == 0 && p.width * p.height >= 16384))) {
+            if (t->fmt == GPU_RGBA8) {
+                /* Large 16-bit CPU framebuffer upload into a texture previously widened to RGBA8:
+                 * shrink back to RGBA5551 so every frame uses the zero-fetch 5551 fast path. */
+                releaseStorage(*t);
+                t->data = nullptr;
+                t->lazy = true;
+                t->fmt = GPU_RGBA5551;
+                t->bpp = 2;
+                t->used_frame = 0;
+                ensureStorage(id);
+                if (!t->data)
+                    return;
+            }
             const u16 *src5551 = static_cast<const u16 *>(p.data);
             if (inFlight(*t)) {
                 if (storageBytes(*t) >= k_orphan_max_bytes) {
@@ -2797,7 +2818,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->gen++;
                 return;
             } else if (p.y == 0 && (p.x & 7) == 0 && (p.x == 0 || (p.width & 7) == 0) &&
-                       (p.width & 7) == 0 && (p.height & 7) == 0 &&
+                       (p.width & 7) == 0 &&
                        ((p.x + p.width + 7u) & ~7u) <= t->tw && p.height <= t->th) {
                 Ctr64ProfScope write_scope(39);
                 const u32 r_lo = t->th - p.height;
@@ -2874,13 +2895,13 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->dirty = true;
                 t->gen++;
                 return;
-            } else if ((p.x & 7) == 0 && (p.width & 7) == 0 && (p.y & 7) == 0 && (p.height & 7) == 0 &&
-                       p.x + p.width <= t->tw && p.y + p.height <= t->th) {
-                /* Tile-aligned sub-rect (e.g. 320x240 RDRAMtoColorBuffer into 640x512 texture when not in flight):
+            } else if (p.y == 0 && (p.x & 7) == 0 && (p.width & 7) == 0 &&
+                       p.x + p.width <= t->tw && p.height <= t->th) {
+                /* Tile-aligned sub-rect (e.g. 320x240 or 640x474 RDRAMtoColorBuffer into 640x512 texture when not in flight):
                  * write tile rows directly with write_full, skipping m_scratch/fetch_all_fast/fits_all/writeTexels. */
                 Ctr64ProfScope write_scope(39);
-                const u32 r_lo = t->th - (p.y + p.height);
-                const u32 tr0 = r_lo >> 3, ntr = p.height >> 3;
+                const u32 r_lo = t->th - p.height;
+                const u32 tr0 = r_lo >> 3, ntr = (t->th >> 3) - tr0;
                 const u32 tx0 = p.x >> 3;
                 const u32 row_bytes = (u32)(t->tw >> 3) * 256u;
                 u8 *base = static_cast<u8 *>(t->data) + tr0 * row_bytes + tx0 * 256u;
@@ -2890,7 +2911,9 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                     strip.th = 8;
                     strip.data = base + r * row_bytes;
                     const u32 gl_y = (ntr - 1 - r) * 8;
-                    write_full<GPU_RGBA8, true, u32>(strip, src32 + (size_t)gl_y * p.width, p.width, 8, p.width);
+                    const u32 strip_h = gl_y + 8 <= p.height ? 8 : (gl_y < p.height ? p.height - gl_y : 1);
+                    const u32 src_y = gl_y < p.height ? gl_y : p.height - 1;
+                    write_full<GPU_RGBA8, true, u32>(strip, src32 + (size_t)src_y * p.width, p.width, strip_h, p.width);
                 }
                 t->drawn = t->ever = true;
                 pica_cache_flush(base, (ntr - 1) * row_bytes + (p.width >> 3) * 256u);
