@@ -21,6 +21,7 @@
 #include "pica_ContextImpl.h"
 
 extern "C" volatile unsigned ctr64_dump_count;
+extern "C" unsigned ctr64_game_frames;
 
 #include <arm_acle.h>
 #include <algorithm>
@@ -6795,25 +6796,48 @@ bool ContextImplPica::copyByTransfer(const Context::DrawRectParameters &p)
 
 /* ---- presentation and readback -------------------------------------------------------------- */
 
-/* Development aid: sdmc:/3ds/ctr64/dumpframes.txt lists swap numbers or bursts ("120+4"); at each,
- * the window buffer is written to sdmc:/3ds/ctr64/frame_<n>.tga (bottom-up rows, like the texture). */
+/* Development aid: sdmc:/3ds/ctr64/dumpframes.txt lists swap numbers or bursts ("120+4", "120s3");
+ * at each, the window buffer is written to sdmc:/3ds/ctr64/frame_<n>.tga (bottom-up rows, like
+ * the texture) and frame_<n>_top.raw. Token "rawonly" skips the TGA readback/write and per-frame
+ * flush for fast hardware sweeps. */
+static bool g_dump_rawonly;
+
+struct SwapBurst {
+    u32 start_vi;
+    u32 max_vi;
+    u32 count;
+    u32 dumped;
+    unsigned last_gf;
+};
 
 static bool dump_wanted(u32 swap)
 {
     static std::vector<u32> wanted;
+    static std::vector<SwapBurst> bursts;
     static int seen_game = -1;
     if (seen_game != (int)::ctr64_game_starts) {
         seen_game = (int)::ctr64_game_starts;
         wanted.clear();
+        bursts.clear();
+        g_dump_rawonly = false;
         if (FILE *f = fopen("sdmc:/3ds/ctr64/dumpframes.txt", "r")) {
             char tok[32];
             while (fscanf(f, "%31s", tok) == 1) {
+                if (strcmp(tok, "rawonly") == 0) {
+                    g_dump_rawonly = true;
+                    continue;
+                }
                 unsigned a = 0, k = 0;
                 if (sscanf(tok, "%u+%u", &a, &k) == 2) {
                     if (k > 16)
                         k = 16;
                     for (unsigned i = 0; i < k; i++)
                         wanted.push_back(a + i);
+                } else if (sscanf(tok, "%us%u", &a, &k) == 2) {
+                    if (k > 16)
+                        k = 16;
+                    if (k > 0)
+                        bursts.push_back({a, a + 36, k, 0, 0});
                 } else if (sscanf(tok, "%u", &a) == 1) {
                     wanted.push_back(a);
                 }
@@ -6821,10 +6845,28 @@ static bool dump_wanted(u32 swap)
             fclose(f);
         }
     }
-    for (u32 n : wanted)
-        if (n == swap)
-            return true;
-    return false;
+    bool hit = false;
+    for (u32 n : wanted) {
+        if (n == swap) {
+            hit = true;
+            break;
+        }
+    }
+    const unsigned gf = ::ctr64_game_frames;
+    for (SwapBurst &b : bursts) {
+        if (b.dumped >= b.count || swap < b.start_vi || swap > b.max_vi)
+            continue;
+        if (b.dumped == 0) {
+            b.dumped = 1;
+            b.last_gf = gf;
+            hit = true;
+        } else if (gf != b.last_gf) {
+            b.dumped++;
+            b.last_gf = gf;
+            hit = true;
+        }
+    }
+    return hit;
 }
 
 /* The VI gamma (sqrt) that the top LCD colour table applies when a game turns it on (Star Fox 64):
@@ -7085,12 +7127,14 @@ void ContextImplPica::endVI()
     Tex *c = tex(TEX_WINDOW_COLOR);
     if (dump_wanted(vi)) {
         ctr64_dump_count++;
-        ensureFrame();
-        pica_flush();
-        pica_wait_idle();
         char path[64];
-        snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u.tga", (unsigned)vi);
-        write_tga(*c, path, m_winRot, pica_lcd_gamma_on());
+        if (!g_dump_rawonly) {
+            ensureFrame();
+            pica_flush();
+            pica_wait_idle();
+            snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u.tga", (unsigned)vi);
+            write_tga(*c, path, m_winRot, pica_lcd_gamma_on());
+        }
         { /* the top screen buffer transferred last, as the LCD shows it (BGR8, 240x400 columns):
            * frame_<n>_top.raw; tools/remote ctr64remote.py lcd_png converts it */
             unsigned bytes = 0;
@@ -7102,7 +7146,8 @@ void ContextImplPica::endVI()
                     snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u_top.raw", (unsigned)vi);
                     if (!prof_write_file(path, b, bytes))
                         free(b);
-                    prof_files_flush(3000);
+                    if (!g_dump_rawonly)
+                        prof_files_flush(3000);
                 }
             }
         }
@@ -7114,7 +7159,7 @@ void ContextImplPica::endVI()
                 fclose(f);
         }
         for (auto &kv : m_fbo)
-            if (Tex *t = with_fbos ? tex(kv.second.color) : nullptr) {
+            if (Tex *t = (!g_dump_rawonly && with_fbos) ? tex(kv.second.color) : nullptr) {
                 snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u_fb%u_%ux%u.tga", (unsigned)vi,
                          (unsigned)kv.first, (unsigned)t->w, (unsigned)t->h);
                 write_tga(*t, path);

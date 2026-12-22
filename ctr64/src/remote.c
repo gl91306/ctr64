@@ -257,6 +257,78 @@ static void cmd_get(int s, const char *path, char *buf)
     fclose(f);
 }
 
+/* GETZ: zlib level-1 compressed GET for fast frame/log transfers over Wi-Fi (capped at 2 MB). */
+static void cmd_getz(int s, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        reply(s, "ERR cannot open %s", path);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0 || n > 2 * 1024 * 1024) {
+        fclose(f);
+        reply(s, "ERR too big");
+        return;
+    }
+    u8 *inbuf = (u8 *)malloc(n > 0 ? (size_t)n : 1);
+    uLongf bound = compressBound((uLong)n);
+    u8 *outbuf = (u8 *)malloc(bound > 0 ? (size_t)bound : 1);
+    if (!inbuf || !outbuf) {
+        free(inbuf);
+        free(outbuf);
+        fclose(f);
+        reply(s, "ERR too big");
+        return;
+    }
+    const size_t got = n > 0 ? fread(inbuf, 1, (size_t)n, f) : 0;
+    fclose(f);
+    if ((long)got != n) {
+        free(inbuf);
+        free(outbuf);
+        reply(s, "ERR short read %s", path);
+        return;
+    }
+    uLongf comp_len = bound;
+    const int zr = compress2(outbuf, &comp_len, inbuf, (uLong)n, Z_BEST_SPEED);
+    free(inbuf);
+    if (zr != Z_OK) {
+        free(outbuf);
+        reply(s, "ERR zlib %d", zr);
+        return;
+    }
+    reply(s, "OK %lu", (unsigned long)comp_len);
+    send_all(s, outbuf, (size_t)comp_len);
+    free(outbuf);
+}
+
+/* CLEAN <dir> <prefix>: removes every regular file in dir whose name starts with prefix. */
+static void cmd_clean(int s, const char *dir, const char *prefix)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        reply(s, "ERR cannot open %s", dir);
+        return;
+    }
+    const size_t plen = strlen(prefix);
+    int removed = 0;
+    char full[384];
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_type == DT_DIR)
+            continue;
+        if (strncmp(e->d_name, prefix, plen) == 0) {
+            snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+            if (remove(full) == 0)
+                removed++;
+        }
+    }
+    closedir(d);
+    reply(s, "OK %d", removed);
+}
+
 /* LS: "OK <n>" and n lines "<0 file / -1 directory> <name>" */
 static void cmd_ls(int s, const char *path)
 {
@@ -405,23 +477,27 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
             unsigned long size = 0;
             if (!strcmp(line, "PING")) {
                 reply(s, "OK ctr64 remote");
-            } else if (sscanf(line, "PUT %lu %319[^\n]", &size, path) == 2) {
-                const int r = put_file(s, path, (u32)size, buf);
-                if (r == -2)
-                    break;
-                reply(s, r ? "ERR cannot write %s" : "OK", path);
-            } else if (sscanf(line, "PUTZ %lu %319[^\n]", &size, path) == 2) {
+            } else if (!strncmp(line, "PUTZ ", 5) && sscanf(line + 5, "%lu %319[^\n]", &size, path) == 2) {
                 const int r = put_file_z(s, path, (u32)size, buf);
                 if (r == -2)
                     break;
                 reply(s, r ? "ERR cannot write %s" : "OK", path);
-            } else if (sscanf(line, "STAT %319[^\n]", path) == 1) {
+            } else if (!strncmp(line, "PUT ", 4) && sscanf(line + 4, "%lu %319[^\n]", &size, path) == 2) {
+                const int r = put_file(s, path, (u32)size, buf);
+                if (r == -2)
+                    break;
+                reply(s, r ? "ERR cannot write %s" : "OK", path);
+            } else if (!strncmp(line, "STAT ", 5) && sscanf(line + 5, "%319[^\n]", path) == 1) {
                 cmd_stat(s, path);
-            } else if (sscanf(line, "GET %319[^\n]", path) == 1) {
+            } else if (!strncmp(line, "GETZ ", 5) && sscanf(line + 5, "%319[^\n]", path) == 1) {
+                cmd_getz(s, path);
+            } else if (!strncmp(line, "GET ", 4) && sscanf(line + 4, "%319[^\n]", path) == 1) {
                 cmd_get(s, path, buf);
-            } else if (sscanf(line, "LS %319[^\n]", path) == 1) {
+            } else if (!strncmp(line, "LS ", 3) && sscanf(line + 3, "%319[^\n]", path) == 1) {
                 cmd_ls(s, path);
-            } else if (sscanf(line, "RM %319[^\n]", path) == 1) {
+            } else if (!strncmp(line, "CLEAN ", 6) && sscanf(line + 6, "%319s %63[^\n]", path, (char *)buf) == 2) {
+                cmd_clean(s, path, buf);
+            } else if (!strncmp(line, "RM ", 3) && sscanf(line + 3, "%319[^\n]", path) == 1) {
                 reply(s, remove(path) == 0 ? "OK" : "ERR cannot remove %s", path);
             } else if (sscanf(line, "INSTALL %lu", &size) == 1) {
                 char why[120] = "";
