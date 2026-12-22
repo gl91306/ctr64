@@ -17,11 +17,12 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | AeroFighters Assault | Runs | 100% | 100% | 98% | 30% |  |
 | AeroGauge | Runs | 100% | 100% | 100% | 83% |  |
 | Aidyn Chronicles - The First Mage | Runs | 100% | 100% | 100% | 44% |  |
+| Air Boarder 64 (Japan) | Playable | 100% | 100% | - | - | 0.9.7: Sync copyToRDRAM and frame buffer overlap fix. |
 | All Star Tennis '99 | Runs | 100% | 100% | 100% | 100% |  |
 | All-Star Baseball '99 | Runs | 100% | 100% | 100% | 51% |  |
 | All-Star Baseball 2000 | Runs | 100% | 100% | 98% | 40% |  |
 | All-Star Baseball 2001 | Runs | 100% | 100% | 64% | 41% |  |
-| Animal Forest (Animal Crossing, fan translation) | Issues | 100% | 100% | 46% | 42% | Open: things outside the train window with Rover can render black (report) |
+| Animal Forest (Animal Crossing, fan translation) | Issues | 100% | 100% | 46% | 42% | Train window fixed in 0.9.6. Open: Old 3DS freeze after train sequence (#35). |
 | Armorines - Project S.W.A.R.M. | Runs | 100% | 100% | 84% | 30% |  |
 | Army Men - Air Combat | Runs | 100% | 100% | 100% | 44% |  |
 | Army Men - Sarge's Heroes | Runs | 100% | 100% | 88% | 39% |  |
@@ -57,6 +58,7 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | Chameleon Twist | Playable | 100% | 100% | 100% | 78% | USA v1.0 rejects the Memory Pak, so it is disconnected for that version (the game saves on the cartridge); `mupen64plus-pak1` in `options.txt` overrides this |
 | Chameleon Twist 2 | Runs | 100% | 100% | 100% | 54% |  |
 | Charlie Blast's Territory | Perfect | 100% | 100% | 100% | 100% |  |
+| Choro Q 64 2 (Japan) | Runs | 100% | 100% | - | - | 0.9.7: fixed hang after Memory Pak check under threaded video. |
 | Chopper Attack | Runs | 100% | 100% | 100% | 43% |  |
 | Clay Fighter - Sculptor's Cut | Runs | 100% | 100% | 56% | 48% |  |
 | Clay Fighter 63 1-3 | Runs | 91% | 100% | 54% | 47% |  |
@@ -74,7 +76,7 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | Dinosaur Planet (prototype) | Playable | 100% | 100% | 43% | 36% | Use the 2025 community-patched ROM: the original leaked prototype only shows a black screen (also on PC emulators) |
 | Disney's Tarzan | Runs | 100% | 100% | 100% | 100% |  |
 | Donald Duck: Goin' Quackers | Issues | 100% | 100% | 43% | 23% | Open: the stars cannot be picked up (report) |
-| Donkey Kong 64 | Playable | 97% | 100% | 32% | 58% |  |
+| Donkey Kong 64 | Playable | 97% | 100% | 32% | 58% | 0.9.7: pause menu background fixed (`copyToRDRAM` async). |
 | Doom 64 | Perfect | 100% | 100% | 34% | 31% |  |
 | Dr. Mario 64 | Perfect | 100% | 100% | 55% | 49% | Needs frame buffer emulation (on by default): without it the background is garbage and the falling pills are hidden |
 | Dual Heroes | Runs | 100% | 100% | 52% | 52% |  |
@@ -148,6 +150,7 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | Magical Tetris Challenge | Perfect | 100% | 100% | 100% | 86% |  |
 | Major League Baseball Featuring Ken Griffey Jr. | Runs | 100% | 100% | 100% | 52% |  |
 | Mario Golf | Playable | 100% | 100% | 100% | 62% | Full-swing presses can feel slightly late (report) |
+| Mario in the Multiverse (SM64 hack) | Runs | 100% | 100% | - | - | 0.9.7: fixed threaded display-list hang and audio-thread freeze. |
 | Mario Kart 64 | Playable | 100% | 100% | 98% | 56% | About 95% with anti-aliasing; short stutters between scenes |
 | Mario Party | Runs | 100% | 100% | 100% | 97% |  |
 | Mario Party 2 | Playable | 100% | 100% | 100% | 93% |  |
@@ -247,6 +250,7 @@ of memory on either New 3DS or Old 3DS (ROMs stream from SD in 64 KB pages unles
 | Smash Remix (ROM hack) | Playable | - | - | - | - | All-Star with Terry crashes at GAME SET (the hack does this on PC too). Switching characters very fast with R can freeze |
 | Snowboard Kids | Runs | 100% | 100% | 59% | 30% |  |
 | Snowboard Kids 2 | Perfect | 100% | 100% | 65% | 52% |  |
+| SM64 Last Impact (SM64 hack) | Playable | 100% | ~60% | - | - | 0.9.7: boots (odd-address PI DMA), full audio, and Piranha Plant combiner fix. |
 | South Park | Playable | 100% | 100% | 100% | 40% |  |
 | South Park - Chef's Luv Shack | Runs | 100% | 100% | 100% | 45% |  |
 | South Park Rally | Runs | 100% | 100% | 100% | 53% |  |

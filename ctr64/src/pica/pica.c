@@ -485,19 +485,36 @@ regs:; /* GPU registers: a call of its own, last (Azahar asserts on some; GSP co
 static volatile bool g_gamma_want, g_gamma_shown, g_gamma_away;
 static int g_gamma_off = -1;
 static LightLock g_gamma_lock = 1; /* unlocked */
+static u32 g_saved_lut[256];
+static bool g_saved_lut_valid = false;
+
+static void lut_save(void)
+{
+    for (u32 i = 0; i < 256; i++) {
+        u32 v = i, r = ~0u;
+        GSPGPU_WriteHWRegs(LCD_TOP_LUT_INDEX, &v, 4);
+        GSPGPU_ReadHWRegs(LCD_TOP_LUT_ELEM, &r, 4);
+        g_saved_lut[i] = r & 0xFFFFFF;
+    }
+    g_saved_lut_valid = true;
+}
 
 static void lut_write(bool gamma)
 {
     /* The index register's auto-increment cannot be relied on: on hardware the table came out
      * shifted by one entry now and then, which put white in entry 0 (black showed as white, and
      * stayed so after ctr64 ended). Every entry gets its index written first, and the whole table
-     * is read back and written again where it differs. */
+     * is read back and written again where it differs.
+     * Preserve any Rosalina top-screen filter LUT loaded before enabling N64 VI gamma by
+     * composing sqrt gamma on top of the saved table and restoring it when turning gamma off. */
+    if (gamma && !g_saved_lut_valid)
+        lut_save();
     int bad = 0, pass;
     for (pass = 0; pass < 4; pass++) {
         bad = 0;
         for (u32 i = 0; i < 256; i++) {
             const u32 c = gamma ? (u32)lroundf(255.0f * sqrtf(i / 255.0f)) : i;
-            const u32 want = c | c << 8 | c << 16;
+            const u32 want = g_saved_lut_valid ? g_saved_lut[c] : (c | c << 8 | c << 16);
             u32 v = i, r = ~0u;
             if (pass > 0) {
                 GSPGPU_WriteHWRegs(LCD_TOP_LUT_INDEX, &v, 4);
@@ -514,6 +531,8 @@ static void lut_write(bool gamma)
         if (pass > 0 && bad == 0)
             break;
     }
+    if (!gamma)
+        g_saved_lut_valid = false;
     extern void ctr64_log_line(const char *line);
     char line[96];
     snprintf(line, sizeof(line), "screen gamma %s (LCD table: %d checks, %d entries rewritten in the last)",

@@ -3449,6 +3449,12 @@ bool ContextImplPica::applyState(bool depth_allowed)
         pica_blend(GPU_BLEND_ADD, GPU_BLEND_ADD, blend_factor(m_blend[0]), blend_factor(m_blend[1]),
                    blend_factor(m_blend[2]), blend_factor(m_blend[3]));
         pica_blend_color(m_blendColor);
+    } else if (m_kind == Kind::Combiner && gDP.otherMode.cycleType <= G_CYC_2CYCLE &&
+               gDP.otherMode.alphaCompare == G_AC_DITHER) {
+        /* G_AC_DITHER (SM64/B3313 Vanish Cap & dithered water): blend with source alpha
+         * instead of rendering opaque or completely invisible. */
+        pica_blend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
     } else {
         pica_blend_off();
     }
@@ -5241,9 +5247,9 @@ bool ContextImplPica::setupCombiner(bool rect)
         bool greater = false;
         bool test_alpha1 = false;
         if (cycle == G_CYC_COPY) {
-            if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD)
+            if (gDP.otherMode.alphaCompare == G_AC_THRESHOLD)
                 ref = 0.5f;
-        } else if (cycle != G_CYC_FILL && (gDP.otherMode.alphaCompare & G_AC_THRESHOLD)) {
+        } else if (cycle != G_CYC_FILL && gDP.otherMode.alphaCompare == G_AC_THRESHOLD) {
             ref = gDP.blendColor.a;
             /* angrylion passes alpha >= threshold; GREATER only at threshold 0 (the Gauntlet
              * case above). With GREATER, a threshold of 255 dropped every opaque texel:
@@ -5256,6 +5262,12 @@ bool ContextImplPica::setupCombiner(bool rect)
                 ref = -1.0f;
                 greater = false;
             }
+        } else if (cycle <= G_CYC_2CYCLE && gDP.otherMode.alphaCompare == G_AC_DITHER) {
+            /* G_AC_DITHER (0b11) was previously caught by `& G_AC_THRESHOLD` (0b01),
+             * discarding Vanish Cap Mario and dithered water. Drop only alpha == 0 pixels
+             * while blending semi-transparent pixels in prepareDraw(). */
+            ref = 0.0f;
+            greater = true;
         }
         if (cycle <= G_CYC_2CYCLE && gDP.otherMode.cvgXAlpha && ref < 0.125f) {
             ref = 0.125f;
@@ -6466,7 +6478,8 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 if (cmbPr->used_colors & 4u) cmask |= 16u;
             }
             if (legacy_fog_mix() || (gDP.otherMode.l >> 16) == 0xF550) cmask |= 4u;
-            if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD) cmask |= 8u;
+            if (gDP.otherMode.alphaCompare == G_AC_THRESHOLD) cmask |= 8u;
+            else if (gDP.otherMode.alphaCompare == G_AC_DITHER) cmask |= 16u;
             m_rbKey.colMask = cmask;
             m_rbKey.enBlend = m_enBlend;
             m_rbKey.enDepth = m_enDepth;
