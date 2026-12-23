@@ -2330,6 +2330,13 @@ bool ContextImplPica::toPotStorage(u32 id)
     Tex n = *t;
     n.tw = pot(t->tw);
     n.th = pot(t->th);
+    if (n.tw >= 1024) {
+        /* Real PICA200 hardware rejects 1024-wide render targets (0 pixels written):
+         * keep exact 32-aligned width and ask for 16-bit storage (half the shadow copy). */
+        if (t->n16)
+            g_fb16_nofit = true;
+        return false;
+    }
     const u32 bytes = storageBytes(n), bpp = t->bpp;
     bool vram = false;
     void *p = gpuAlloc(bytes, true, vram, false);
@@ -2424,7 +2431,7 @@ void ContextImplPica::keepInVram(Fbo &f, int use)
         if (k == 1 && brief(*t))
             continue;
         moveToVram(ids[k], copy);
-        if (!t->vram && !t->depth && bytes >= 2048u * 1024u && vramSpaceFree() >= bytes) {
+        if (!t->vram && !t->depth && bytes >= 1024u * 1024u && vramSpaceFree() >= bytes) {
             for (auto &kv : m_tex) {
                 Tex &v = kv.second;
                 const u32 dbytes = storageBytes(v);
