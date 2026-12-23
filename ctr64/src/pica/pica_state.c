@@ -3,6 +3,18 @@
 
 #include <string.h>
 
+/* memcmp() != 0 for blocks of whole, aligned words, inline: a draw compares about 15 blocks of 3 to 6
+ * words, where calling memcmp costs more than the compare */
+typedef u32 __attribute__((may_alias)) word_any;
+static inline __attribute__((always_inline)) bool words_differ(const void *a, const void *b, size_t bytes)
+{
+    const word_any *x = (const word_any *)a, *y = (const word_any *)b;
+    u32 d = 0;
+    for (size_t i = 0; i < bytes / 4; i++)
+        d |= x[i] ^ y[i];
+    return d != 0;
+}
+
 /* Shadow of the register state this layer owns. A setter only emits commands when the
  * value differs from what the GPU already has; pica_state_reset() invalidates everything. */
 static struct {
@@ -64,6 +76,10 @@ static struct {
     bool vps_req, vps_bool, vps_u_valid;
     float vpscale_u[4], vpoff_u[4];
 
+    /* VSH stereoscopic shear (pica_stereo) */
+    bool stereo_req, stereo_bool, stereo_u_valid;
+    float stereo_u[4];
+
     /* Hardware fog (pica_fog) */
     u32 fog_mode;
     u32 fog_color;
@@ -77,6 +93,7 @@ int pica_tc0_reg = -1, pica_tc1_reg = -1; /* float4 uniform registers c0..c95 */
 int pica_vpr_bool_bit = -1, pica_vpmap_reg = -1; /* "vp_remap" bool + "u_vpmap" float4 */
 int pica_vpt_bool_bit = -1; /* "vp_turn" bool */
 int pica_vps_bool_bit = -1, pica_vpscale_reg = -1, pica_vpoff_reg = -1; /* "vp_snap" + uniforms */
+int pica_stereo_bool_bit = -1, pica_stereo_reg = -1; /* "stereo_on" + "u_stereo" */
 
 /* ---- reset / framebuffer ------------------------------------------------------------------ */
 
@@ -140,7 +157,7 @@ void pica_bind_target(const PicaTarget *t)
     static const u8 color_size_code[] = {2, 1, 0, 0, 0}; /* RGBA8, RGB8, 5551, 565, RGBA4 */
     u32 p[4];
 
-    if (S.target_valid && !memcmp(t, &S.target, sizeof(*t)))
+    if (S.target_valid && !words_differ(t, &S.target, sizeof(*t)))
         return;
     pica_state_flush_framebuffer();
     S.target = *t;
@@ -170,7 +187,7 @@ void pica_bind_target(const PicaTarget *t)
  * games keep everything on. A change flushes the framebuffer cache first. */
 void pica_fb_access(const u32 a[4])
 {
-    if (!memcmp(a, S.access, sizeof(S.access)))
+    if (!words_differ(a, S.access, sizeof(S.access)))
         return;
     if (S.drawn) { /* tiles cached under the old access mode go out first */
         GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH, 1);
@@ -193,7 +210,7 @@ void pica_viewport(u16 x, u16 y, u16 w, u16 h)
     v[2] = f32tof24(h / 2.0f);
     v[3] = f32tof31(2.0f / h) << 1;
     v[4] = ((u32)y << 16) | x;
-    if (S.viewport_valid && !memcmp(v, S.viewport, sizeof(v)))
+    if (S.viewport_valid && !words_differ(v, S.viewport, sizeof(v)))
         return;
     memcpy(S.viewport, v, sizeof(v));
     S.viewport_valid = true;
@@ -210,7 +227,7 @@ void pica_scissor(GPU_SCISSORMODE mode, u16 left, u16 top, u16 right, u16 bottom
         s[1] = ((u32)top << 16) | left;
         s[2] = ((u32)(bottom - 1) << 16) | (u16)(right - 1);
     }
-    if (S.scissor_valid && !memcmp(s, S.scissor, sizeof(s)))
+    if (S.scissor_valid && !words_differ(s, S.scissor, sizeof(s)))
         return;
     memcpy(S.scissor, s, sizeof(s));
     S.scissor_valid = true;
@@ -250,6 +267,8 @@ void pica_bind_program(shaderProgram_s *prog)
     S.vpt_bool = false;
     S.vps_bool = false;
     S.vps_u_valid = false;
+    S.stereo_bool = false;
+    S.stereo_u_valid = false;
     S.layout_dirty = true; /* input configuration must follow the program */
 }
 
@@ -301,7 +320,7 @@ void pica_vertex_layout(const PicaAttrib *attribs, int count, u16 stride)
         perm |= (u64)i << (i * 4);
     }
     if (!S.layout_dirty && count == S.attr_count && stride == S.stride &&
-        !memcmp(fmt, S.attr_format, sizeof(fmt))) {
+        !words_differ(fmt, S.attr_format, sizeof(fmt))) {
         S.last_attribs = attribs;
         return;
     }
@@ -334,11 +353,11 @@ void pica_tc_xform(bool on, const float tc0[4], const float tc1[4])
         return;
     }
     S.tcx_req = true;
-    if (!S.tc_u_valid || memcmp(S.tc0_u, tc0, 16) != 0) {
+    if (!S.tc_u_valid || words_differ(S.tc0_u, tc0, 16) != 0) {
         memcpy(S.tc0_u, tc0, 16);
         pica_uniform4fv(pica_tc0_reg, S.tc0_u, 1);
     }
-    if (!S.tc_u_valid || memcmp(S.tc1_u, tc1, 16) != 0) {
+    if (!S.tc_u_valid || words_differ(S.tc1_u, tc1, 16) != 0) {
         memcpy(S.tc1_u, tc1, 16);
         pica_uniform4fv(pica_tc1_reg, S.tc1_u, 1);
     }
@@ -352,7 +371,7 @@ void pica_vp_remap(bool on, const float vpmap[4])
         return;
     }
     S.vpr_req = true;
-    if (!S.vpmap_valid || memcmp(S.vpmap_u, vpmap, 16) != 0) {
+    if (!S.vpmap_valid || words_differ(S.vpmap_u, vpmap, 16) != 0) {
         memcpy(S.vpmap_u, vpmap, 16);
         pica_uniform4fv(pica_vpmap_reg, S.vpmap_u, 1);
         S.vpmap_valid = true;
@@ -371,15 +390,29 @@ void pica_vp_snap(bool on, const float vpscale[4], const float vpoff[4])
         return;
     }
     S.vps_req = true;
-    if (!S.vps_u_valid || memcmp(S.vpscale_u, vpscale, 16) != 0) {
+    if (!S.vps_u_valid || words_differ(S.vpscale_u, vpscale, 16) != 0) {
         memcpy(S.vpscale_u, vpscale, 16);
         pica_uniform4fv(pica_vpscale_reg, S.vpscale_u, 1);
     }
-    if (!S.vps_u_valid || memcmp(S.vpoff_u, vpoff, 16) != 0) {
+    if (!S.vps_u_valid || words_differ(S.vpoff_u, vpoff, 16) != 0) {
         memcpy(S.vpoff_u, vpoff, 16);
         pica_uniform4fv(pica_vpoff_reg, S.vpoff_u, 1);
     }
     S.vps_u_valid = true;
+}
+
+void pica_stereo(bool on, const float stereo[4])
+{
+    if (!on || !stereo || pica_stereo_bool_bit < 0 || pica_stereo_reg < 0) {
+        S.stereo_req = false;
+        return;
+    }
+    S.stereo_req = true;
+    if (!S.stereo_u_valid || words_differ(S.stereo_u, stereo, 16) != 0) {
+        memcpy(S.stereo_u, stereo, 16);
+        pica_uniform4fv(pica_stereo_reg, S.stereo_u, 1);
+        S.stereo_u_valid = true;
+    }
 }
 
 void pica_fog(bool on, u32 rgba, float mul, float off)
@@ -434,9 +467,10 @@ void pica_state_prepare_draw(void)
                             (S.target.depth && addr == osConvertVirtToPhys(S.target.depth))),
                        "render feedback unit %d texture %08lx", u, (unsigned long)addr);
         }
-    /* projective draw + VSH texcoord xform + VSH viewport remap/turn/snap: bool uniforms updated together */
+    /* projective draw + VSH texcoord xform + VSH viewport remap/turn/snap + stereo: bool uniforms updated together */
     if (S.proj_req != S.proj_bool || S.tcx_req != S.tcx_bool ||
-        S.vpr_req != S.vpr_bool || S.vpt_req != S.vpt_bool || S.vps_req != S.vps_bool) {
+        S.vpr_req != S.vpr_bool || S.vpt_req != S.vpt_bool || S.vps_req != S.vps_bool ||
+        S.stereo_req != S.stereo_bool) {
         const shaderInstance_s *si = S.program ? S.program->vertexShader : NULL;
         u32 b = si ? (si->boolUniforms & si->boolUniformMask) : 0;
         if (S.proj_req && pica_proj_bool_bit >= 0)
@@ -449,12 +483,15 @@ void pica_state_prepare_draw(void)
             b |= BIT(pica_vpt_bool_bit);
         if (S.vps_req && pica_vps_bool_bit >= 0)
             b |= BIT(pica_vps_bool_bit);
+        if (S.stereo_req && pica_stereo_bool_bit >= 0)
+            b |= BIT(pica_stereo_bool_bit);
         GPUCMD_AddWrite(GPUREG_VSH_BOOLUNIFORM, 0x7FFF0000 | b);
         S.proj_bool = S.proj_req;
         S.tcx_bool = S.tcx_req;
         S.vpr_bool = S.vpr_req;
         S.vpt_bool = S.vpt_req;
         S.vps_bool = S.vps_req;
+        S.stereo_bool = S.stereo_req;
     }
     if (S.tex_valid[0] && S.proj_req != S.proj_tex) {
         const u32 p0 = (S.tex[0][2] & ~GPU_TEXTURE_MODE(7)) | (S.proj_req ? GPU_TEXTURE_MODE(GPU_TEX_PROJECTION) : 0);
@@ -466,11 +503,13 @@ void pica_state_prepare_draw(void)
     S.vpr_req = false;
     S.vpt_req = false;
     S.vps_req = false;
+    S.stereo_req = false;
     if (S.layout_dirty) {
         GPUCMD_AddIncrementalWrites(GPUREG_ATTRIBBUFFERS_FORMAT_LOW, S.attr_format, 2);
         GPUCMD_AddMaskedWrite(GPUREG_VSH_INPUTBUFFER_CONFIG, 0xB, 0xA0000000u | (S.attr_count - 1));
         GPUCMD_AddWrite(GPUREG_VSH_NUM_ATTR, S.attr_count - 1);
-        GPUCMD_AddIncrementalWrites(GPUREG_VSH_ATTRIBUTES_PERMUTATION_LOW, (u32 *)&S.attr_perm, 2);
+        const u32 perm[2] = {(u32)S.attr_perm, (u32)(S.attr_perm >> 32)};
+        GPUCMD_AddIncrementalWrites(GPUREG_VSH_ATTRIBUTES_PERMUTATION_LOW, perm, 2);
         S.layout_dirty = false;
     }
     if (S.buffer_dirty) {
@@ -516,7 +555,7 @@ void pica_tev(int stage, const PicaTev *t)
     r[2] = t->func_rgb | ((u32)t->func_alpha << 16);
     r[3] = t->color;
     r[4] = t->scale_rgb | ((u32)t->scale_alpha << 16);
-    if (!pica_nocache && S.tev_valid[stage] && !memcmp(r, S.tev[stage], sizeof(r)))
+    if (!pica_nocache && S.tev_valid[stage] && !words_differ(r, S.tev[stage], sizeof(r)))
         return;
     memcpy(S.tev[stage], r, sizeof(r));
     S.tev_valid[stage] = true;
@@ -538,7 +577,7 @@ void pica_tev_default_tail(int from_stage)
     for (int stage = from_stage; stage < 6; stage++) {
         if (!pica_nocache && S.tev_default[stage])
             continue;
-        if (!pica_nocache && S.tev_valid[stage] && !memcmp(def_r, S.tev[stage], sizeof(def_r))) {
+        if (!pica_nocache && S.tev_valid[stage] && !words_differ(def_r, S.tev[stage], sizeof(def_r))) {
             S.tev_default[stage] = true;
             continue;
         }
@@ -555,7 +594,7 @@ void pica_tev_buffer(u8 rgb_mask, u8 alpha_mask, u32 buffer_color)
     u32 b[2];
     b[0] = ((u32)(rgb_mask & 0xF) << 8) | ((u32)(alpha_mask & 0xF) << 12) | (S.fog_mode & 0x7u);
     b[1] = buffer_color;
-    if (!pica_nocache && S.tev_buffer_valid && !memcmp(b, S.tev_buffer, sizeof(b)))
+    if (!pica_nocache && S.tev_buffer_valid && !words_differ(b, S.tev_buffer, sizeof(b)))
         return;
     memcpy(S.tev_buffer, b, sizeof(b));
     S.tev_buffer_valid = true;
@@ -592,7 +631,7 @@ void pica_texture(int unit, const void *data, u16 width, u16 height, GPU_TEXCOLO
     r[3] = 0;                                   /* LOD */
     r[4] = osConvertVirtToPhys(data) >> 3;      /* address */
 
-    bool changed = pica_nocache || !S.tex_valid[unit] || memcmp(r, S.tex[unit], sizeof(r)) || S.tex_type[unit] != (u32)fmt;
+    bool changed = pica_nocache || !S.tex_valid[unit] || words_differ(r, S.tex[unit], sizeof(r)) || S.tex_type[unit] != (u32)fmt;
     if (changed) {
         memcpy(S.tex[unit], r, sizeof(r));
         S.tex_type[unit] = fmt;
@@ -836,6 +875,7 @@ void pica_state_save(void)
     S.vpr_req = false;
     S.vpt_req = false;
     S.vps_req = false;
+    S.stereo_req = false;
     pica_stencil(false, GPU_ALWAYS, 0); /* internal draws: no stencil (the next game draw sets it again) */
     pica_fog(false, 0, 0, 0);
 }
@@ -849,13 +889,13 @@ void pica_state_restore(void)
         pica_state_flush_framebuffer();
         S.target_valid = false;
     }
-    if (memcmp(S.access, Ssave.access, sizeof(S.access))) {
+    if (words_differ(S.access, Ssave.access, sizeof(S.access))) {
         pica_state_flush_framebuffer();
         memcpy(S.access, Ssave.access, sizeof(S.access));
         GPUCMD_AddIncrementalWrites(GPUREG_COLORBUFFER_READ, S.access, 4);
     }
 
-    if (Ssave.viewport_valid && (!S.viewport_valid || memcmp(S.viewport, Ssave.viewport, sizeof(S.viewport)))) {
+    if (Ssave.viewport_valid && (!S.viewport_valid || words_differ(S.viewport, Ssave.viewport, sizeof(S.viewport)))) {
         GPUCMD_AddIncrementalWrites(GPUREG_VIEWPORT_WIDTH, Ssave.viewport, 4);
         GPUCMD_AddWrite(GPUREG_VIEWPORT_XY, Ssave.viewport[4]);
     }
@@ -868,7 +908,7 @@ void pica_state_restore(void)
     S.vp_w = Ssave.vp_w;
     S.vp_h = Ssave.vp_h;
     S.viewport_valid = Ssave.viewport_valid;
-    if (Ssave.scissor_valid && (!S.scissor_valid || memcmp(S.scissor, Ssave.scissor, sizeof(S.scissor))))
+    if (Ssave.scissor_valid && (!S.scissor_valid || words_differ(S.scissor, Ssave.scissor, sizeof(S.scissor))))
         GPUCMD_AddIncrementalWrites(GPUREG_SCISSORTEST_MODE, Ssave.scissor, 3);
     memcpy(S.scissor, Ssave.scissor, sizeof(S.scissor));
     S.scissor_valid = Ssave.scissor_valid;
@@ -886,7 +926,7 @@ void pica_state_restore(void)
     S.layout_dirty = S.buffer_dirty = true;
 
     for (int i = 0; i < 6; i++) {
-        if (Ssave.tev_valid[i] && (!S.tev_valid[i] || memcmp(S.tev[i], Ssave.tev[i], sizeof(S.tev[i])))) {
+        if (Ssave.tev_valid[i] && (!S.tev_valid[i] || words_differ(S.tev[i], Ssave.tev[i], sizeof(S.tev[i])))) {
             const int slot = i < 4 ? i : i + 2;
             GPUCMD_AddIncrementalWrites(GPUREG_TEXENV0_SOURCE + slot * 8, Ssave.tev[i], 5);
         }
@@ -895,7 +935,7 @@ void pica_state_restore(void)
         S.tev_default[i] = Ssave.tev_default[i];
     }
     if (Ssave.tev_buffer_valid &&
-        (!S.tev_buffer_valid || memcmp(S.tev_buffer, Ssave.tev_buffer, sizeof(S.tev_buffer)))) {
+        (!S.tev_buffer_valid || words_differ(S.tev_buffer, Ssave.tev_buffer, sizeof(S.tev_buffer)))) {
         GPUCMD_AddMaskedWrite(GPUREG_TEXENV_UPDATE_BUFFER, 0x7, Ssave.tev_buffer[0]);
         GPUCMD_AddWrite(GPUREG_TEXENV_BUFFER_COLOR, Ssave.tev_buffer[1]);
     }
@@ -906,7 +946,7 @@ void pica_state_restore(void)
                                     GPUREG_TEXUNIT2_BORDER_COLOR};
     static const u16 type_reg[3] = {GPUREG_TEXUNIT0_TYPE, GPUREG_TEXUNIT1_TYPE, GPUREG_TEXUNIT2_TYPE};
     for (int u = 0; u < 3; u++) {
-        if (Ssave.tex_valid[u] && (!S.tex_valid[u] || memcmp(S.tex[u], Ssave.tex[u], sizeof(S.tex[u])) ||
+        if (Ssave.tex_valid[u] && (!S.tex_valid[u] || words_differ(S.tex[u], Ssave.tex[u], sizeof(S.tex[u])) ||
                                    S.tex_type[u] != Ssave.tex_type[u])) {
             GPUCMD_AddIncrementalWrites(base_reg[u], Ssave.tex[u], 5);
             GPUCMD_AddWrite(type_reg[u], Ssave.tex_type[u]);
@@ -923,6 +963,7 @@ void pica_state_restore(void)
     S.vpr_req = Ssave.vpr_req;
     S.vpt_req = Ssave.vpt_req;
     S.vps_req = Ssave.vps_req;
+    S.stereo_req = Ssave.stereo_req;
     S.fog_mode = Ssave.fog_mode;
     if (Ssave.fog_color_valid && (!S.fog_color_valid || S.fog_color != Ssave.fog_color))
         GPUCMD_AddWrite(GPUREG_FOG_COLOR, Ssave.fog_color);
@@ -998,4 +1039,157 @@ void pica_state_snapshot(PicaStateSnapshot *out)
         if (S.tev_default[i])
             defm |= (u8)(1u << i);
     out->tev_default_mask = defm;
+}
+
+void pica_state_capture(PicaDrawState *out)
+{
+    memcpy(out->viewport, S.viewport, sizeof(S.viewport));
+    out->vp_x = S.vp_x; out->vp_y = S.vp_y; out->vp_w = S.vp_w; out->vp_h = S.vp_h;
+    memcpy(out->scissor, S.scissor, sizeof(S.scissor));
+    out->viewport_valid = S.viewport_valid;
+    out->scissor_valid = S.scissor_valid;
+    out->program = S.program;
+    memcpy(out->tev, S.tev, sizeof(S.tev));
+    memcpy(out->tev_valid, S.tev_valid, sizeof(S.tev_valid));
+    memcpy(out->tev_default, S.tev_default, sizeof(S.tev_default));
+    memcpy(out->tev_buffer, S.tev_buffer, sizeof(S.tev_buffer));
+    out->tev_buffer_valid = S.tev_buffer_valid;
+    memcpy(out->tex, S.tex, sizeof(S.tex));
+    memcpy(out->tex_type, S.tex_type, sizeof(S.tex_type));
+    out->tex_units = S.tex_units;
+    memcpy(out->tex_valid, S.tex_valid, sizeof(S.tex_valid));
+    out->depth_color = S.depth_color;
+    out->depth_scale = S.depth_scale;
+    out->depth_offset = S.depth_offset;
+    out->depth_scale_f = S.depth_scale_f;
+    out->depth_offset_f = S.depth_offset_f;
+    out->depth_map_valid = S.depth_map_valid;
+    out->stencil_test = S.stencil_test;
+    out->stencil_op = S.stencil_op;
+    out->cull = S.cull;
+    out->alpha_test = S.alpha_test;
+    out->blend_func = S.blend_func;
+    out->blend_color = S.blend_color;
+    out->effect_valid = S.effect_valid;
+    out->fog_mode = S.fog_mode;
+    out->fog_color = S.fog_color;
+    out->fog_color_valid = S.fog_color_valid;
+    out->fog_lut_valid = S.fog_lut_valid;
+    out->fog_mul = S.fog_mul;
+    out->fog_off = S.fog_off;
+    out->proj_req = S.proj_req;
+    out->tcx_req = S.tcx_req;
+    out->vpr_req = S.vpr_req;
+    out->vpt_req = S.vpt_req;
+    out->vps_req = S.vps_req;
+    memcpy(out->tc0_u, S.tc0_u, sizeof(S.tc0_u));
+    memcpy(out->tc1_u, S.tc1_u, sizeof(S.tc1_u));
+    memcpy(out->vpmap_u, S.vpmap_u, sizeof(S.vpmap_u));
+    memcpy(out->vpscale_u, S.vpscale_u, sizeof(S.vpscale_u));
+    memcpy(out->vpoff_u, S.vpoff_u, sizeof(S.vpoff_u));
+}
+
+void pica_state_apply(const PicaDrawState *in)
+{
+    if (in->viewport_valid && (!S.viewport_valid || words_differ(S.viewport, in->viewport, sizeof(S.viewport)))) {
+        GPUCMD_AddIncrementalWrites(GPUREG_VIEWPORT_WIDTH, (u32 *)in->viewport, 4);
+        GPUCMD_AddWrite(GPUREG_VIEWPORT_XY, in->viewport[4]);
+    }
+    memcpy(S.viewport, in->viewport, sizeof(S.viewport));
+    S.vp_x = in->vp_x; S.vp_y = in->vp_y; S.vp_w = in->vp_w; S.vp_h = in->vp_h;
+    S.viewport_valid = in->viewport_valid;
+
+    if (in->scissor_valid && (!S.scissor_valid || words_differ(S.scissor, in->scissor, sizeof(S.scissor))))
+        GPUCMD_AddIncrementalWrites(GPUREG_SCISSORTEST_MODE, (u32 *)in->scissor, 3);
+    memcpy(S.scissor, in->scissor, sizeof(S.scissor));
+    S.scissor_valid = in->scissor_valid;
+
+    if (in->program && in->program != S.program)
+        pica_bind_program(in->program);
+
+    for (int i = 0; i < 6; i++) {
+        if (in->tev_valid[i] && (!S.tev_valid[i] || words_differ(S.tev[i], in->tev[i], sizeof(S.tev[i])))) {
+            const int slot = i < 4 ? i : i + 2;
+            GPUCMD_AddIncrementalWrites(GPUREG_TEXENV0_SOURCE + slot * 8, (u32 *)in->tev[i], 5);
+        }
+        memcpy(S.tev[i], in->tev[i], sizeof(S.tev[i]));
+        S.tev_valid[i] = in->tev_valid[i];
+        S.tev_default[i] = in->tev_default[i];
+    }
+    if (in->tev_buffer_valid &&
+        (!S.tev_buffer_valid || words_differ(S.tev_buffer, in->tev_buffer, sizeof(S.tev_buffer)))) {
+        GPUCMD_AddMaskedWrite(GPUREG_TEXENV_UPDATE_BUFFER, 0x7, in->tev_buffer[0]);
+        GPUCMD_AddWrite(GPUREG_TEXENV_BUFFER_COLOR, in->tev_buffer[1]);
+    }
+    memcpy(S.tev_buffer, in->tev_buffer, sizeof(S.tev_buffer));
+    S.tev_buffer_valid = in->tev_buffer_valid;
+
+    static const u16 base_reg[3] = {GPUREG_TEXUNIT0_BORDER_COLOR, GPUREG_TEXUNIT1_BORDER_COLOR,
+                                    GPUREG_TEXUNIT2_BORDER_COLOR};
+    static const u16 type_reg[3] = {GPUREG_TEXUNIT0_TYPE, GPUREG_TEXUNIT1_TYPE, GPUREG_TEXUNIT2_TYPE};
+    for (int u = 0; u < 3; u++) {
+        if (in->tex_valid[u] && (!S.tex_valid[u] || words_differ(S.tex[u], in->tex[u], sizeof(S.tex[u])) ||
+                                 S.tex_type[u] != in->tex_type[u])) {
+            GPUCMD_AddIncrementalWrites(base_reg[u], (u32 *)in->tex[u], 5);
+            GPUCMD_AddWrite(type_reg[u], in->tex_type[u]);
+            if (u == 0)
+                S.proj_tex = false; /* written with the 2D mode (else unit 0 keeps the mode it has) */
+        }
+        memcpy(S.tex[u], in->tex[u], sizeof(S.tex[u]));
+        S.tex_type[u] = in->tex_type[u];
+        S.tex_valid[u] = in->tex_valid[u];
+    }
+    if (S.tex_units != in->tex_units) {
+        S.tex_units = in->tex_units;
+        emit_tex_config(false);
+    }
+
+    if (in->fog_mode)
+        pica_fog(true, in->fog_color, in->fog_mul, in->fog_off);
+    else if (S.fog_mode)
+        pica_fog(false, 0, 0, 0);
+
+    if (in->effect_valid) {
+        if (!S.effect_valid || S.depth_color != in->depth_color) {
+            GPUCMD_AddWrite(GPUREG_DEPTH_COLOR_MASK, in->depth_color);
+            GPUCMD_AddMaskedWrite(GPUREG_GAS_DELTAZ_DEPTH, 0x8,
+                                  (u32)GPU_MAKEGASDEPTHFUNC((GPU_TESTFUNC)((in->depth_color >> 4) & 7)) << 24);
+        }
+        if (!S.depth_map_valid || S.depth_scale != in->depth_scale || S.depth_offset != in->depth_offset) {
+            u32 v[2] = {in->depth_scale, in->depth_offset};
+            GPUCMD_AddWrite(GPUREG_DEPTHMAP_ENABLE, 1);
+            GPUCMD_AddIncrementalWrites(GPUREG_DEPTHMAP_SCALE, v, 2);
+        }
+        if (!S.effect_valid || S.cull != in->cull)
+            GPUCMD_AddWrite(GPUREG_FACECULLING_CONFIG, in->cull & 3);
+        if (!S.effect_valid || S.alpha_test != in->alpha_test)
+            GPUCMD_AddWrite(GPUREG_FRAGOP_ALPHA_TEST, in->alpha_test);
+        if (!S.effect_valid || S.blend_func != in->blend_func)
+            GPUCMD_AddWrite(GPUREG_BLEND_FUNC, in->blend_func);
+        if (!S.effect_valid || S.blend_color != in->blend_color)
+            GPUCMD_AddWrite(GPUREG_BLEND_COLOR, in->blend_color);
+    }
+    S.depth_color = in->depth_color;
+    S.depth_scale = in->depth_scale;
+    S.depth_offset = in->depth_offset;
+    S.depth_scale_f = in->depth_scale_f;
+    S.depth_offset_f = in->depth_offset_f;
+    S.depth_map_valid = in->depth_map_valid;
+    if (S.stencil_test != in->stencil_test)
+        GPUCMD_AddWrite(GPUREG_STENCIL_TEST, in->stencil_test);
+    if (S.stencil_op != in->stencil_op)
+        GPUCMD_AddWrite(GPUREG_STENCIL_OP, in->stencil_op);
+    S.stencil_test = in->stencil_test;
+    S.stencil_op = in->stencil_op;
+    S.cull = in->cull;
+    S.alpha_test = in->alpha_test;
+    S.blend_func = in->blend_func;
+    S.blend_color = in->blend_color;
+    S.effect_valid = in->effect_valid;
+
+    pica_projective(in->proj_req);
+    pica_tc_xform(in->tcx_req, in->tc0_u, in->tc1_u);
+    pica_vp_remap(in->vpr_req, in->vpmap_u);
+    pica_vp_turn(in->vpt_req);
+    pica_vp_snap(in->vps_req, in->vpscale_u, in->vpoff_u);
 }

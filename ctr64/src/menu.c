@@ -224,7 +224,7 @@ typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
 
 enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
 enum { A_VOLUME, A_SOUND, A_VRU, A_COUNT };
-enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
+enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_3D, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
        V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
 #define PAD_N ((int)(sizeof(k_n64pad_hot) / sizeof(k_n64pad_hot[0])))
 #define PAD_STICK -1
@@ -260,10 +260,13 @@ static bool aa_excluded_here(void)
 
 static bool fb_emulation_pending(void)
 {
+    const bool want_3d = video_3d_supported() && !ctr64_legacy_layout() && g_settings.stereo_3d && !g_settings.bottom_game;
+    const bool want_wide = video_wide_supported() && g_settings.wide_mode && !want_3d && !g_settings.bottom_game;
     return !g_no_game && ((!ctr64_legacy_layout() && g_settings.fb_emulation != (ctr64_fb_emulation_applied() != 0)) ||
            (ctr64_aa_available() && g_settings.fb_emulation && !aa_excluded_here() &&
             g_settings.anti_aliasing != (ctr64_aa_applied() != 0)) ||
-           (video_wide_supported() && (g_settings.wide_mode && !g_settings.bottom_game) != video_is_wide()));
+           (video_wide_supported() && want_wide != video_is_wide()) ||
+           (video_3d_supported() && want_3d != video_is_3d()));
 }
 
 static const char *game_title(void)
@@ -402,8 +405,22 @@ static void list_item(int i, const char **label, char *v, size_t vn, bool *dim)
             snprintf(v, vn, "Not on Old 2DS");
             *dim = true;
         } else {
-            const bool want = g_settings.wide_mode && !g_settings.bottom_game;
+            const bool want = g_settings.wide_mode && !g_settings.stereo_3d && !g_settings.bottom_game;
             snprintf(v, vn, "%s%s", onoff(want), !g_no_game && want != video_is_wide() ? " *" : "");
+            *dim = g_settings.bottom_game;
+        }
+        break;
+    case V_3D:
+        *label = "Stereoscopic 3D";
+        if (!video_3d_supported()) {
+            snprintf(v, vn, "Not on 2DS");
+            *dim = true;
+        } else if (ctr64_legacy_layout()) {
+            snprintf(v, vn, "Needs CIA (64 MB)");
+            *dim = true;
+        } else {
+            const bool want = g_settings.stereo_3d && !g_settings.bottom_game;
+            snprintf(v, vn, "%s%s", onoff(want), !g_no_game && want != video_is_3d() ? " *" : "");
             *dim = g_settings.bottom_game;
         }
         break;
@@ -990,11 +1007,24 @@ static bool change(int i, int dir)
             if (!ctr64_aa_available())
                 return false;
             s->anti_aliasing = !s->anti_aliasing;
+            if (s->anti_aliasing)
+                s->stereo_3d = false;
             settings_publish();
         } else if (i == V_WIDE) {
             if (!video_wide_supported() || s->bottom_game)
                 return false;
             s->wide_mode = !s->wide_mode;
+            if (s->wide_mode)
+                s->stereo_3d = false;
+        } else if (i == V_3D) {
+            if (!video_3d_supported() || ctr64_legacy_layout() || s->bottom_game)
+                return false;
+            s->stereo_3d = !s->stereo_3d;
+            if (s->stereo_3d) {
+                s->wide_mode = false;
+                s->anti_aliasing = false;
+            }
+            settings_publish();
         } else if (i == V_FILTER) {
             s->screen_filter = (s->screen_filter + (dir ? dir : 1) + FILTER_COUNT) % FILTER_COUNT;
         } else if (i == V_SCANLINES) {

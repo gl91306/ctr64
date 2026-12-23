@@ -20,12 +20,15 @@ static struct {
     shaderProgram_s prog;
     int u_proj;
     PicaTarget screen;
+    PicaTarget screen_r;
     float proj_screen[4][4];
 } V;
 
 static bool game_bottom;
 static bool g_wide_supported = true;
 static bool g_wide;
+static bool g_3d_supported = true;
+static bool g_3d;
 static u32 *g_scan_tex[2 * SCANDIR_COUNT]; /* [level - 1][direction] */
 
 bool video_init(void)
@@ -66,6 +69,7 @@ bool video_init(void)
         bool ok = R_SUCCEEDED(cfguInit()) && R_SUCCEEDED(CFGU_GetSystemModel(&model));
         cfguExit();
         g_wide_supported = !ok || model != CFG_MODEL_2DS;
+        g_3d_supported = !ok || (model != CFG_MODEL_2DS && model != CFG_MODEL_N2DSXL);
     }
     pica_fill_selftest();
     ctr64_time_mark("GPU fill test done");
@@ -75,10 +79,38 @@ bool video_init(void)
 
 bool video_wide_supported(void) { return g_wide_supported; }
 bool video_is_wide(void) { return g_wide; }
+bool video_3d_supported(void) { return g_3d_supported; }
+bool video_is_3d(void) { return g_3d; }
+float video_3d_slider(void)
+{
+    extern unsigned ctr64_game_starts;
+    static int seen_game = -1;
+    static bool has_override = false;
+    static float override_val = 0.0f;
+    if (seen_game != (int)ctr64_game_starts) {
+        seen_game = (int)ctr64_game_starts;
+        has_override = false;
+        override_val = 0.0f;
+        FILE *f = fopen("sdmc:/3ds/ctr64/3dslider.txt", "r");
+        if (f) {
+            float v = 1.0f;
+            if (fscanf(f, "%f", &v) == 1) {
+                if (v < 0.0f) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                override_val = v;
+                has_override = true;
+            }
+            fclose(f);
+        }
+    }
+    return has_override ? override_val : osGet3DSliderState();
+}
 unsigned video_width(void) { return g_wide ? 800 : 400; }
 void video_set_wide(bool wide)
 {
     wide = wide && g_wide_supported;
+    if (wide && g_3d)
+        video_set_3d(false);
     g_wide = wide;
     const u16 w = (u16)video_width();
     if (V.screen.height != w) {
@@ -89,6 +121,32 @@ void video_set_wide(bool wide)
     }
     pica_mtx_ortho_tilt(V.proj_screen, 0, (float)w, 240, 0, 0.0f, 1.0f);
     pica_set_wide(wide);
+}
+void video_set_3d(bool on)
+{
+    on = on && g_3d_supported && !game_bottom;
+    if (on == g_3d)
+        return;
+    if (on && g_wide)
+        video_set_wide(false);
+    g_3d = on;
+    if (on) {
+        if (V.screen.height != 400) {
+            pica_wait_idle();
+            pica_target_destroy(&V.screen);
+            if (!pica_target_create_linear(&V.screen, 240, 400, GPU_RB_RGBA8))
+                pica_target_create(&V.screen, 240, 400, GPU_RB_RGBA8, false, VRAM_ALLOC_B);
+        }
+        pica_mtx_ortho_tilt(V.proj_screen, 0, 400.0f, 240, 0, 0.0f, 1.0f);
+        if (!V.screen_r.color) {
+            if (!pica_target_create_linear(&V.screen_r, 240, 400, GPU_RB_RGBA8))
+                pica_target_create(&V.screen_r, 240, 400, GPU_RB_RGBA8, false, VRAM_ALLOC_B);
+        }
+    } else if (V.screen_r.color) {
+        pica_wait_idle();
+        pica_target_destroy(&V.screen_r);
+    }
+    pica_set_3d(on);
 }
 gfxScreen_t video_lcd(void) { return game_bottom ? GFX_BOTTOM : GFX_TOP; }
 int ctr64_bottom_game_applied(void) { return game_bottom; }
@@ -109,10 +167,12 @@ void video_exit(void)
             g_scan_tex[i] = NULL;
         }
     }
+    pica_set_3d(false);
     pica_set_wide(false);
     pica_exit();
     shaderProgramFree(&V.prog);
     DVLB_Free(V.dvlb);
+    pica_target_destroy(&V.screen_r);
     pica_target_destroy(&V.screen);
 }
 
@@ -120,6 +180,7 @@ shaderProgram_s *video_program(void) { return &V.prog; }
 DVLB_s *video_shader_library(void) { return V.dvlb; }
 int video_projection_uniform(void) { return V.u_proj; }
 const PicaTarget *video_screen(void) { return &V.screen; }
+const PicaTarget *video_screen_r(void) { return V.screen_r.color ? &V.screen_r : NULL; }
 
 void video_use_program(const float proj[4][4])
 {
@@ -176,15 +237,15 @@ void video_batch_draw(VideoBatch *b)
     pica_draw_arrays(GPU_TRIANGLES, 0, b->n);
 }
 
-static void draw_screen_quad(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
-                             bool top_is_t0, bool linear, float x0, float x1)
+static void draw_screen_quad_target(const PicaTarget *dst, const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
+                                    bool top_is_t0, bool linear, float x0, float x1)
 {
     PicaTev tev;
     VideoBatch b;
 
-    pica_clear(&V.screen, pica_rgba8(0, 0, 0, 0xFF), false, 0);
-    pica_bind_target(&V.screen);
-    pica_viewport(0, 0, V.screen.width, V.screen.height);
+    pica_clear(dst, pica_rgba8(0, 0, 0, 0xFF), false, 0);
+    pica_bind_target(dst);
+    pica_viewport(0, 0, dst->width, dst->height);
     /* GLideN64 may have left any fragment state behind */
     pica_scissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     pica_depth_test(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -217,6 +278,12 @@ static void draw_screen_quad(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, 
         video_batch_quad4(&b, x0, 0, x1, 240, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0, vt, u1, vb);
         video_batch_draw(&b);
     }
+}
+
+static void draw_screen_quad(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
+                             bool top_is_t0, bool linear, float x0, float x1)
+{
+    draw_screen_quad_target(&V.screen, tex, tw, th, fmt, w, h, top_is_t0, linear, x0, x1);
 }
 
 /* A color target in FCRAM cleared by drawing: the fill engine does not reach FCRAM on hardware
@@ -356,6 +423,12 @@ void video_draw_fullscreen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u1
                            bool top_is_t0, bool linear)
 {
     draw_screen_quad(tex, tw, th, fmt, w, h, top_is_t0, linear, 0, video_width());
+}
+
+void video_draw_fullscreen_target(const PicaTarget *dst, const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt,
+                                  u16 w, u16 h, bool top_is_t0, bool linear)
+{
+    draw_screen_quad_target(dst, tex, tw, th, fmt, w, h, top_is_t0, linear, 0, (float)dst->height);
 }
 
 extern int ctr64_aspect_applied(void);
@@ -510,6 +583,11 @@ void video_preview_rotated(const void *tex, u16 tw, u16 th, unsigned sx, unsigne
 void video_present(void)
 {
     pica_frame_end(&V.screen, video_lcd());
+}
+
+void video_present_stereo(const PicaTarget *left, const PicaTarget *right)
+{
+    pica_frame_end_stereo(left, right, video_lcd());
 }
 
 void video_present_target(const PicaTarget *t)

@@ -38,6 +38,7 @@ void settings_defaults(Settings *s)
     s->fb_emulation = true;
     s->anti_aliasing = false;
     s->wide_mode = true;
+    s->stereo_3d = false;
     s->aspect = ASPECT_43;
     s->border = BORDER_ART;
     s->stick_range = 100;
@@ -291,6 +292,8 @@ void settings_load(const char *path)
             s->anti_aliasing = atoi(v) != 0;
         else if (!strcmp(k, "wide_mode"))
             s->wide_mode = atoi(v) != 0;
+        else if (!strcmp(k, "stereo_3d"))
+            s->stereo_3d = atoi(v) != 0;
         else if (!strcmp(k, "screen_filter"))
             s->screen_filter = clampi(atoi(v), 0, FILTER_COUNT - 1);
         else if (!strcmp(k, "scanlines"))
@@ -320,6 +323,10 @@ void settings_load(const char *path)
     if (pixel_aspect)
         g_settings.screen_filter = FILTER_SHARP;
     if (g_settings.bottom_game) g_settings.aspect = ASPECT_43;
+    if (g_settings.stereo_3d) {
+        g_settings.wide_mode = false;
+        g_settings.anti_aliasing = false;
+    }
 }
 
 bool settings_save(const char *path)
@@ -336,10 +343,10 @@ bool settings_save(const char *path)
     const Settings *s = &shared;
     fprintf(f, "volume=%d\naudio=%d\nvru_mode=%d\nframeskip=%d\nspeed_limit=%d\nthreaded_video=%d\nthreaded_audio=%d\n"
             "debug_info=%d\nfb_copy=%d\nfb_emulation=%d\nremember_blocks=%d\nfast_compile=%d\n"
-            "anti_aliasing=%d\nwide_mode=%d\nscreen_filter=%d\nscanlines=%d\nscanline_dir=%d\naspect=%d\nborders=%d\n"
+            "anti_aliasing=%d\nwide_mode=%d\nstereo_3d=%d\nscreen_filter=%d\nscanlines=%d\nscanline_dir=%d\naspect=%d\nborders=%d\n"
             "profiler=%d\ndark_mode=%d\nbottom_screen=%d\nbottom_game=%d\nvertical_carousel=%d\n", s->volume,
             s->audio, s->vru_mode, s->frameskip, s->speed_limit, s->threaded_video, s->threaded_audio, s->debug_info, s->fb_copy,
-            s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->wide_mode, s->screen_filter,
+            s->fb_emulation, s->remember_blocks, s->fast_compile, s->anti_aliasing, s->wide_mode, s->stereo_3d, s->screen_filter,
             s->scanlines, s->scanline_dir, s->aspect, s->border, s->profiler, s->dark_mode, s->bottom_screen, s->bottom_game,
             s->vertical_carousel);
     Controls c;

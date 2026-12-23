@@ -1518,7 +1518,401 @@ private:
     shaderProgram_s m_shader{};
     shaderProgram_s m_rectGshShader{};
     u32 *m_half = nullptr; /* 8x8 texture of 0.5 for the combiner (texture unit 2) */
+
+    /* ---- Stereoscopic 3D: the right eye ----
+     * The game's frame is drawn once, for the left eye, and every clear and draw into its frame
+     * buffers is recorded with the GPU state it had. replayStereo() then draws the same list, in
+     * order, into right-eye twins of those buffers with the opposite shear. A twin is carried on
+     * from where it stands, as the N64 buffer is: a frame may come in several display lists with
+     * a present in between (Paper Mario: scene, then HUD), and the second part must land on the
+     * right eye's own picture. The recorded vertices and textures live as long as the frame's
+     * memory: whatever is about to take that away replays first (stereoFlush). */
+    enum class StereoOp : u8 { Clear, DrawArrays, DrawElements };
+    struct StereoCmd {
+        StereoOp op;
+        bool is3D, clearC, clearD;
+        GPU_Primitive_t prim;
+        u32 color, depth; /* textures of the frame buffer */
+        u32 clearColor;
+        const void *vbo;
+        const u16 *idx;
+        u32 count;
+        PicaDrawState state; /* draws only */
+    };
+    float m_stereoSlider = 0.0f;
+    float m_stereoWConv = 300.0f;
+    u32 m_stereoWBin[32] = {};
+    u32 m_stereoWTotal = 0;
+    struct StereoEye {
+        void *color = nullptr;
+        u32 srcTex = 0;
+        u16 w = 0, h = 0;
+        u16 tw = 0, th = 0;
+        GPU_COLORBUF fmt = GPU_RB_RGBA8;
+        bool vram = false;
+        u32 bytes = 0;
+        u32 lastUse = 0, last3dFrame = 0;
+        bool valid = false; /* holds the right eye of srcTex as it is now */
+    };
+    StereoEye m_stereoEyes[2]{};
+    void *m_stereoDepth = nullptr;
+    u32 m_stereoDepthTex = 0;      /* the game's depth buffer it stands for */
+    bool m_stereoDepthClean = false; /* cleared, nothing drawn since */
+    u16 m_stereoDW = 0, m_stereoDH = 0;
+    GPU_DEPTHBUF m_stereoDFmt = GPU_RB_DEPTH24_STENCIL8;
+    bool m_stereoDVram = false;
+    u32 m_stereoDBytes = 0;
+    std::vector<StereoCmd> m_stereoCmds; /* grows, never shrinks: m_stereoN are in use */
+    u32 m_stereoN = 0;
+    u32 m_stereoPoolGen = 0;
+    u32 m_stereoMain = 0;       /* the last frame buffer shown: twins only for buffers of its size */
+    u16 m_stereoMainW = 0, m_stereoMainH = 0;
+    bool m_stereoReplaying = false;
+    bool m_stereoLogged = false;
+    u32 m_stereoOff = 0;        /* presents with the slider down */
+    u32 m_stereoMiss = 0;       /* presents without a right eye (logged once) */
+    u32 m_stereoLastCmds = 0, m_stereoLast3d = 0;
+    float m_stereoLastMs = 0.0f;
+    bool m_winBlitValid = false;
+    GPU_Primitive_t m_winBlitPrim = GPU_TRIANGLE_STRIP;
+    u32 m_winBlitCount = 0;
+    GVtx m_winBlitVerts[8]{};
+    PicaDrawState m_winBlitState{};
+    bool m_winBlitCrt = false;
+    bool stereoActive() const { return video_is_3d() && video_lcd() == GFX_TOP && m_stereoSlider >= 0.01f; }
+    void stereoVecs(float left[4], float right[4], bool remapVp) const
+    {
+        const float sep_ndc = 0.022f * m_stereoSlider;
+        const float vpScale = remapVp ? 1.0f : 0.5f;
+        const float sep = sep_ndc * vpScale;
+        const float zoom = 1.0f + 1.2f * sep_ndc;
+        const float centerComp = remapVp ? 0.0f : 0.5f * (zoom - 1.0f);
+        left[0] = -sep;
+        left[1] = m_stereoWConv;
+        left[2] = zoom;
+        left[3] = centerComp;
+        right[0] = sep;
+        right[1] = m_stereoWConv;
+        right[2] = zoom;
+        right[3] = centerComp;
+    }
+    StereoCmd *stereoRecord(u32 fbo)
+    {
+        if (!stereoActive() || !fbo || m_stereoReplaying)
+            return nullptr;
+        auto it = m_fbo.find(fbo);
+        if (it == m_fbo.end() || !it->second.color)
+            return nullptr;
+        const u32 pgen = pica_frame_pool_gen();
+        if (m_stereoN && m_stereoPoolGen != pgen) /* cannot happen (stereoFlush): never replay dead memory */
+            stereoForget();
+        m_stereoPoolGen = pgen;
+        if (m_stereoN == m_stereoCmds.size())
+            m_stereoCmds.resize(m_stereoN ? m_stereoN * 2 : 256);
+        StereoCmd &c = m_stereoCmds[m_stereoN++];
+        c.color = it->second.color;
+        c.depth = it->second.depth;
+        c.is3D = c.clearC = c.clearD = false;
+        return &c;
+    }
+    void recordStereoClear(u32 fbo, bool clearC, u32 rgba, bool clearD)
+    {
+        if (StereoCmd *c = stereoRecord(fbo)) {
+            c->op = StereoOp::Clear;
+            c->clearC = clearC;
+            c->clearD = clearD;
+            c->clearColor = rgba;
+        }
+    }
+    void recordStereoDraw(u32 fbo, bool is3D, GPU_Primitive_t prim, const void *vbo, const u16 *idx, u32 count)
+    {
+        if (!count || !vbo)
+            return;
+        if (StereoCmd *c = stereoRecord(fbo)) {
+            c->op = idx ? StereoOp::DrawElements : StereoOp::DrawArrays;
+            c->is3D = is3D;
+            c->prim = prim;
+            c->vbo = vbo;
+            c->idx = idx;
+            c->count = count;
+            pica_state_capture(&c->state);
+        }
+    }
+    /* The right-eye pictures no longer match: both eyes show the left one until redrawn. */
+    void stereoForget()
+    {
+        m_stereoN = 0;
+        for (StereoEye &e : m_stereoEyes)
+            e.valid = false;
+        m_stereoDepthTex = 0;
+    }
+    /* Released like any texture storage: once the GPU is done with it, without waiting. */
+    void stereoRelease(void *&p, bool vram, u32 bytes)
+    {
+        if (!p)
+            return;
+        m_pending.push_back({p, vram, pica_frame_number(), bytes});
+        ctr64_gfx_mem[3] += bytes;
+        p = nullptr;
+    }
+    void releaseStereoTargets()
+    {
+        stereoForget();
+        for (StereoEye &e : m_stereoEyes) {
+            stereoRelease(e.color, e.vram, e.bytes);
+            e = {};
+        }
+        stereoRelease(m_stereoDepth, m_stereoDVram, m_stereoDBytes);
+        m_stereoDW = m_stereoDH = 0;
+    }
+    StereoEye *stereoEyeOf(u32 colorTex)
+    {
+        for (StereoEye &e : m_stereoEyes)
+            if (e.color && e.valid && e.srcTex == colorTex)
+                return &e;
+        return nullptr;
+    }
+    /* The twin for a color buffer (kept: a slot not to take), its storage made to fit. */
+    StereoEye *ensureStereoEye(u32 srcTex, const Tex &c, const StereoEye *keep)
+    {
+        StereoEye *e = stereoEyeOf(srcTex);
+        if (!e)
+            for (StereoEye &x : m_stereoEyes)
+                if (&x != keep && (!e || !x.color || (e->color && x.lastUse < e->lastUse)))
+                    e = &x;
+        const GPU_COLORBUF fmt = c.fmt == GPU_RGBA5551 ? GPU_RB_RGBA5551 : GPU_RB_RGBA8;
+        if (!e->color || e->tw != c.tw || e->th != c.th || e->fmt != fmt) {
+            stereoRelease(e->color, e->vram, e->bytes);
+            *e = {};
+            const u32 bytes = (u32)c.tw * c.th * (fmt == GPU_RB_RGBA8 ? 4 : 2);
+            e->color = gpuAlloc(bytes, true, e->vram, false);
+            if (!e->color)
+                return nullptr;
+            e->tw = c.tw;
+            e->th = c.th;
+            e->fmt = fmt;
+            e->bytes = bytes;
+            m_stereoLogged = false;
+        }
+        if (e->srcTex != srcTex) {
+            e->srcTex = srcTex;
+            e->valid = false;
+        }
+        e->w = c.w;
+        e->h = c.h;
+        return e;
+    }
+    bool ensureStereoDepth(const Tex &c, const Tex &d)
+    {
+        const GPU_DEPTHBUF fmt = d.bpp == 2 ? GPU_RB_DEPTH16 : GPU_RB_DEPTH24_STENCIL8;
+        if (m_stereoDepth && m_stereoDW == c.tw && m_stereoDH == c.th && m_stereoDFmt == fmt)
+            return true;
+        stereoRelease(m_stereoDepth, m_stereoDVram, m_stereoDBytes);
+        m_stereoDepthTex = 0;
+        const u32 bytes = (u32)c.tw * c.th * (fmt == GPU_RB_DEPTH16 ? 2 : 4);
+        m_stereoDepth = gpuAlloc(bytes, true, m_stereoDVram, true);
+        if (!m_stereoDepth)
+            return false;
+        m_stereoDW = c.tw;
+        m_stereoDH = c.th;
+        m_stereoDFmt = fmt;
+        m_stereoDBytes = bytes;
+        return true;
+    }
+    /* Draws everything recorded into the right-eye twins; keepSrc: a buffer about to be shown,
+     * its twin stays. Leaves the GPU state changed (stereoFlush does not). */
+    void replayStereo(u32 keepSrc)
+    {
+        if (m_stereoReplaying || !m_stereoN)
+            return;
+        if (m_stereoPoolGen != pica_frame_pool_gen()) {
+            stereoForget();
+            return;
+        }
+        m_stereoReplaying = true;
+        const u64 t0 = svcGetSystemTick();
+        const u32 now = pica_frame_number();
+        /* the buffers of this list that get a right eye: drawn in 3D now, or a moment ago */
+        struct Target {
+            u32 color;
+            u32 n3d;
+            const StereoCmd *first;
+            StereoEye *eye;
+        } t[8];
+        u32 nt = 0, last = ~0u;
+        for (u32 i = 0; i < m_stereoN; i++) {
+            const StereoCmd &c = m_stereoCmds[i];
+            if (last == ~0u || t[last].color != c.color) {
+                for (last = 0; last < nt && t[last].color != c.color; last++)
+                    ;
+                if (last == nt) {
+                    if (nt == 8) {
+                        last = ~0u;
+                        continue;
+                    }
+                    t[nt++] = {c.color, 0, &c, nullptr};
+                }
+            }
+            t[last].n3d += c.is3D;
+        }
+        const StereoEye *keep = keepSrc ? stereoEyeOf(keepSrc) : nullptr;
+        u32 used = 0;
+        for (u32 i = 0; i < nt; i++) {
+            const Tex *c = tex(t[i].color);
+            StereoEye *e = stereoEyeOf(t[i].color);
+            if (e && !t[i].n3d && now - e->last3dFrame > 60)
+                e->valid = false, e = nullptr; /* a 2D screen by now: the left picture for both */
+            if (!c || !c->data || (!e && !t[i].n3d))
+                continue;
+            if (m_stereoMainW && t[i].color != m_stereoMain && (c->w != m_stereoMainW || c->h != m_stereoMainH))
+                continue; /* an off-screen image */
+            if (used == 2 || !(e = ensureStereoEye(t[i].color, *c, keep))) {
+                if (StereoEye *old = stereoEyeOf(t[i].color))
+                    old->valid = false;
+                continue;
+            }
+            used++;
+            keep = keep ? keep : e;
+            if (!e->valid && !(t[i].first->op == StereoOp::Clear && t[i].first->clearC)) {
+                /* no picture to carry on from: the left one */
+                if (c->vram)
+                    pica_copy_from_vram(e->color, c->data, e->bytes);
+                else
+                    pica_copy(e->color, c->data, e->bytes);
+            }
+            e->valid = true;
+            e->lastUse = now;
+            if (t[i].n3d)
+                e->last3dFrame = now;
+            t[i].eye = e;
+        }
+        if (used) {
+            /* gpuAlloc above may have dropped textures: ids in cmds are looked up again, their
+             * memory stays until the replay is through (collectPending) */
+            float leftS[4], rightS[4];
+            PicaTarget rt{};
+            u32 done = 0, done3d = 0;
+            last = ~0u;
+            pica_texture_flush_cache();
+            for (u32 i = 0; i < m_stereoN; i++) {
+                const StereoCmd &c = m_stereoCmds[i];
+                if (last == ~0u || t[last].color != c.color) {
+                    for (last = 0; last < nt && t[last].color != c.color; last++)
+                        ;
+                    if (last == nt)
+                        last = ~0u;
+                }
+                StereoEye *e = last == ~0u ? nullptr : t[last].eye;
+                if (c.op == StereoOp::Clear && c.clearD && m_stereoDepth && c.depth && c.depth == m_stereoDepthTex &&
+                    !m_stereoDepthClean) {
+                    /* whichever buffer it came through: games clear Z with the color image at its address */
+                    pica_reserve_cmd(4096);
+                    rt.depth = m_stereoDepth;
+                    rt.width = m_stereoDW;
+                    rt.height = m_stereoDH;
+                    rt.depth_fmt = m_stereoDFmt;
+                    pica_clear_depth(&rt, 0xFFFFFF);
+                    m_stereoDepthClean = true;
+                }
+                if (!e)
+                    continue;
+                const Tex *cc = tex(c.color), *cd = c.depth ? tex(c.depth) : nullptr;
+                const bool depth = cc && cd && cd->depth && cd->data && ensureStereoDepth(*cc, *cd);
+                pica_reserve_cmd(4096);
+                rt.color = e->color;
+                rt.depth = depth ? m_stereoDepth : nullptr;
+                rt.width = e->tw;
+                rt.height = e->th;
+                rt.color_fmt = e->fmt;
+                rt.depth_fmt = m_stereoDFmt;
+                if (depth && m_stereoDepthTex != c.depth) { /* its contents are unknown: far */
+                    m_stereoDepthTex = c.depth;
+                    pica_clear_depth(&rt, 0xFFFFFF);
+                    m_stereoDepthClean = true;
+                }
+                done++;
+                if (c.op == StereoOp::Clear) {
+                    if (c.clearC)
+                        pica_clear(&rt, c.clearColor, false, 0);
+                    continue;
+                }
+                done3d += c.is3D;
+                pica_bind_target(&rt);
+                pica_state_apply(&c.state);
+                pica_vertex_layout(k_layout, 4, sizeof(GVtx)); /* a clear may have been a draw */
+                if (c.is3D) {
+                    stereoVecs(leftS, rightS, c.state.vpr_req);
+                    pica_stereo(true, rightS);
+                } else {
+                    pica_stereo(false, nullptr);
+                }
+                pica_vertex_buffer(c.vbo);
+                if (c.op == StereoOp::DrawElements)
+                    pica_draw_elements(c.prim, c.idx, c.count);
+                else
+                    pica_draw_arrays(c.prim, 0, c.count);
+                if (depth)
+                    m_stereoDepthClean = false;
+            }
+            if (done3d) {
+                m_stereoLastCmds = done;
+                m_stereoLast3d = done3d;
+                m_stereoLastMs = (float)(svcGetSystemTick() - t0) * 1000.0f / (float)SYSCLOCK_ARM11;
+            }
+        }
+        m_stereoN = 0;
+        m_stereoReplaying = false;
+    }
+    /* The frame's memory (vertices, or a texture drawn with) is about to go: replay up to here.
+     * May come between a draw's state setup and the draw. */
+    void stereoFlush()
+    {
+        if (!m_stereoN || m_stereoReplaying)
+            return;
+        if (!pica_in_frame()) {
+            stereoForget();
+            return;
+        }
+        const bool noclr = pica_noclrdraw;
+        pica_noclrdraw = true; /* clears by the copy engine: a drawn one needs frame memory */
+        pica_state_save();
+        replayStereo(m_stereoMain);
+        pica_state_restore();
+        pica_noclrdraw = noclr;
+    }
+    static void stereoPoolHook();
+    /* The right eye's window: the left one's copy of the frame buffer, sampling the twin. */
+    bool blitStereoWindow(const StereoEye &eye, const PicaTarget *sr)
+    {
+        if (!m_winBlitValid)
+            return false;
+        pica_reserve_cmd(8192);
+        GVtx *rv = static_cast<GVtx *>(pica_frame_alloc(m_winBlitCount * sizeof(GVtx), 16));
+        if (!rv)
+            return false;
+        memcpy(rv, m_winBlitVerts, m_winBlitCount * sizeof(GVtx));
+        pica_clear(sr, pica_rgba8(0, 0, 0, 0xFF), false, 0);
+        pica_bind_target(sr);
+        pica_state_apply(&m_winBlitState);
+        const GPU_TEXCOLOR tfmt = eye.fmt == GPU_RB_RGBA5551 ? GPU_RGBA5551 : GPU_RGBA8;
+        const u32 tparam = m_winBlitState.tex[0][2];
+        pica_texture(0, eye.color, eye.tw, eye.th, tfmt, tparam);
+        if (m_winBlitCrt)
+            pica_texture(1, eye.color, eye.tw, eye.th, tfmt, tparam);
+        pica_texture_flush_cache(); /* the twin was drawn into */
+        pica_vertex_layout(k_layout, 4, sizeof(GVtx));
+        pica_stereo(false, nullptr);
+        pica_vertex_buffer(rv);
+        pica_draw_arrays(m_winBlitPrim, 0, m_winBlitCount);
+        return true;
+    }
 };
+
+void ContextImplPica::stereoPoolHook()
+{
+    if (g_ctx)
+        g_ctx->stereoFlush();
+}
 
 void set_current_program(const CombinerProgram *p, Kind k)
 {
@@ -1553,6 +1947,8 @@ void ContextImplPica::init()
     pica_vps_bool_bit = -1;
     pica_vpscale_reg = -1;
     pica_vpoff_reg = -1;
+    pica_stereo_bool_bit = -1;
+    pica_stereo_reg = -1;
     if (m_shader.vertexShader) {
         int loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "proj");
         if (loc >= 0x68 && loc < 0x78)
@@ -1574,7 +1970,13 @@ void ContextImplPica::init()
             pica_vps_bool_bit = loc - 0x68;
         pica_vpscale_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpscale");
         pica_vpoff_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_vpoff");
+        loc = shaderInstanceGetUniformLocation(m_shader.vertexShader, "stereo_on");
+        if (loc >= 0x68 && loc < 0x78)
+            pica_stereo_bool_bit = loc - 0x68;
+        pica_stereo_reg = shaderInstanceGetUniformLocation(m_shader.vertexShader, "u_stereo");
     }
+    m_stereoSlider = video_3d_slider();
+    pica_pool_restart_hook = &ContextImplPica::stereoPoolHook;
     shaderProgramInit(&m_rectGshShader);
     if (DVLE_s *rv = ctru_dvle(lib, 2)) {
         if (DVLE_s *rg = ctru_dvle(lib, 3)) {
@@ -1850,6 +2252,8 @@ void ContextImplPica::destroy()
     CRUMB("gfx: destroy");
     pica_flush();
     pica_wait_idle();
+    pica_pool_restart_hook = nullptr;
+    releaseStereoTargets();
     collectPending(true);
     for (auto &kv : m_tex) {
         Tex &t = kv.second;
@@ -1919,8 +2323,10 @@ void ContextImplPica::clearColorBuffer(f32 r, f32 g, f32 b, f32 a)
         m_winClearColor = rgba;
         return;
     }
-    if (!skipDraw(true))
+    if (!skipDraw(true)) {
         clearTarget(drawFbo(), rgba);
+        recordStereoClear(m_drawFbo, true, rgba, false);
+    }
 }
 
 /* The whole buffer (the fill engine ignores the scissor). The GL backend re-enables scissor after
@@ -1968,6 +2374,7 @@ void ContextImplPica::clearDepthBuffer()
     const u32 area = (u32)f.rt.width * f.rt.height;
     if (!d || d->data != f.rt.depth || d->zclean < area) {
         pica_clear_depth(&f.rt, 0xFFFFFF); /* stencil 0 */
+        recordStereoClear(m_drawFbo, false, 0, true);
         m_depthClears++;
         if (d && d->data == f.rt.depth)
             d->zclean = area;
@@ -2016,6 +2423,10 @@ void ContextImplPica::deleteTexture(ObjectHandle name)
     for (auto &u : m_unit)
         if (u == id)
             u = 0;
+    if (StereoEye *e = stereoEyeOf(id))
+        e->valid = false;
+    if (m_stereoDepthTex == id)
+        m_stereoDepthTex = 0;
     storageChanged(id); /* a frame buffer it was attached to drops the freed storage */
 }
 
@@ -2103,10 +2514,20 @@ void ContextImplPica::releaseStorage(Tex &t)
 void ContextImplPica::collectPending(bool all)
 {
     const u32 now = pica_frame_number();
+    if (all && m_stereoN && !m_stereoReplaying) {
+        /* textures of this frame's recorded draws go: the right eye needs them first */
+        for (const Pending &p : m_pending)
+            if (p.frame >= now) {
+                stereoFlush();
+                pica_flush();
+                pica_wait_idle();
+                break;
+            }
+    }
     size_t keep = 0;
     for (size_t i = 0; i < m_pending.size(); i++) {
         Pending &p = m_pending[i];
-        if (all || p.frame + 2 <= now) {
+        if ((all && !(m_stereoReplaying && p.frame >= now)) || p.frame + 2 <= now) {
             freeNow(p.ptr, p.vram, p.bytes);
             ctr64_gfx_mem[3] -= p.bytes;
         } else
@@ -2224,6 +2645,16 @@ void ContextImplPica::allocStorage(Tex &t, bool vram, bool reuse, bool zero)
                                                  m_pending[i].frame < m_pending[best].frame)))
                 best = (int)i;
         if (best >= 0 && (m_pending[best].vram || !vram || vramSpaceFree() < bytes)) {
+            void *const ptr = m_pending[best].ptr;
+            if (m_stereoN && m_pending[best].frame >= pica_frame_number()) {
+                stereoFlush(); /* it may be sampled by recorded draws; the list of storage can change */
+                for (best = 0; best < (int)m_pending.size() && m_pending[best].ptr != ptr; best++)
+                    ;
+                if (best == (int)m_pending.size()) {
+                    allocStorage(t, vram, reuse, zero);
+                    return;
+                }
+            }
             t.data = m_pending[best].ptr;
             t.vram = m_pending[best].vram;
             ctr64_gfx_mem[3] -= bytes;
@@ -5435,7 +5866,9 @@ void ContextImplPica::flushRectBatch()
             draw_ring_record("rb_gsh", m_program, (int)m_kind, v, nv, m_vp);
         turnVertices(v, nv);
         pica_bind_program(&m_rectGshShader);
+        pica_stereo(false, nullptr);
         pica_vertex_buffer(v);
+        recordStereoDraw(m_rbKey.drawFbo, false, GPU_GEOMETRY_PRIM, v, nullptr, nv);
         pica_draw_arrays(GPU_GEOMETRY_PRIM, 0, nv);
         pica_bind_program(&m_shader);
         return;
@@ -5461,7 +5894,9 @@ void ContextImplPica::flushRectBatch()
     } else {
         turnVertices(v, nv);
     }
+    pica_stereo(false, nullptr);
     pica_vertex_buffer(v);
+    recordStereoDraw(m_rbKey.drawFbo, false, GPU_TRIANGLES, v, m_quadIdx, count * 6);
     pica_draw_elements(GPU_TRIANGLES, m_quadIdx, count * 6);
 }
 
@@ -5983,11 +6418,38 @@ void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
         const float tc1[4] = {usesTex1 ? as1 : 1.0f, usesTex1 ? at1 : 1.0f, usesTex1 ? bs1 : 0.0f, usesTex1 ? bt1 : 0.0f};
         pica_tc_xform(true, tc0, tc1);
     }
+    bool is3D = false;
+    if (stereoActive()) {
+        if (m_drawFbo != 0 && m_kind == Kind::Combiner) {
+            /* perspective: w varies or is not 1 (an orthographic HUD stays at the screen) */
+            const u32 chk = count < 8 ? count : 8;
+            for (u32 i = 0; i < chk && !is3D; i++)
+                is3D = v[i].w > 1.05f || v[i].w < 0.95f;
+        }
+        if (is3D) {
+            for (u32 i = 0; i < count; i += 4) {
+                const float w = v[i].w;
+                if (w > 1.0f) {
+                    u32 bits;
+                    memcpy(&bits, &w, 4);
+                    const int b = (int)((bits >> 23) & 0xFF) - 127;
+                    m_stereoWBin[b > 31 ? 31 : b]++;
+                    m_stereoWTotal++;
+                }
+            }
+            float leftS[4], rightS[4];
+            stereoVecs(leftS, rightS, m_remapViewport);
+            pica_stereo(true, leftS);
+        }
+    }
     CRUMB("gfx: tri draw");
-    if (idx)
+    if (idx) {
+        recordStereoDraw(m_drawFbo, is3D, prim_type, v, idx, elementsCount);
         pica_draw_elements(prim_type, idx, elementsCount);
-    else
+    } else {
+        recordStereoDraw(m_drawFbo, is3D, prim_type, v, nullptr, count);
         pica_draw_arrays(prim_type, 0, count);
+    }
     gtDraw(m_enPolyOffset ? 3 : !RSP.LLE && gDP.otherMode.depthSource == G_ZS_PRIM ? 4 : m_enBlend ? 5 : 0);
 }
 
@@ -6127,10 +6589,10 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
     /* the triangles: v[0..n) in threes, or v[in[0..nin)] */
     const u32 nv3 = in ? nin : n;
     auto at = [&](u32 k) -> const GVtx & { return in ? v[in[k]] : v[k]; };
-    bool any = false;
-    for (u32 i = 0; i + 2 < nv3 && !any; i += 3)
-        any = shade_needs_split(at(i), at(i + 1), at(i + 2), fog_alpha, sv);
-    if (!any)
+    u32 first = 0; /* the first triangle to split: those before it are kept without a second test */
+    while (first + 2 < nv3 && !shade_needs_split(at(first), at(first + 1), at(first + 2), fog_alpha, sv))
+        first += 3;
+    if (first + 2 >= nv3)
         return v;
     std::vector<GVtx> &ov = m_shadeScratch;
     std::vector<u16> &oi = m_shadeIdx;
@@ -6142,13 +6604,17 @@ GVtx *ContextImplPica::linearizeShade(GVtx *v, u32 &n, const u16 *in, u32 nin, b
         oi.reserve(nv3 * 4);
     if (in) {
         ov.assign(v, v + n);
-        for (u32 i = 0; i + 2 < nv3; i += 3) {
+        oi.assign(in, in + first);
+        for (u32 i = first; i + 2 < nv3; i += 3) {
             subdivide_for_shade_idx(in[i], in[i + 1], in[i + 2], k_shade_max_depth, fog_alpha, sv, ov, oi);
             if (ov.size() > 0xFFFF)
                 break;
         }
     } else {
-        for (u32 i = 0; i + 2 < nv3; i += 3) {
+        ov.assign(v, v + first);
+        for (u32 i = 0; i < first && i <= 0xFFFF; i++)
+            oi.push_back(u16(i));
+        for (u32 i = first; i + 2 < nv3; i += 3) {
             const u32 base = (u32)ov.size();
             ov.push_back(v[i]);
             ov.push_back(v[i + 1]);
@@ -6620,7 +7086,17 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             v = clamped; prim = GPU_TRIANGLES;
         }
     turnVertices(v, count);
+    if (stereoActive() && m_drawFbo == 0 && m_kind == Kind::Copy && count > 0 && count <= 8) {
+        m_winBlitValid = true;
+        m_winBlitPrim = prim;
+        m_winBlitCount = count;
+        memcpy(m_winBlitVerts, v, count * sizeof(GVtx));
+        pica_state_capture(&m_winBlitState);
+        m_winBlitCrt = crtBlur;
+    }
+    pica_stereo(false, nullptr);
     pica_vertex_buffer(v);
+    recordStereoDraw(m_drawFbo, false, prim, v, nullptr, count);
     pica_draw_arrays(prim, 0, count);
     gtDraw(special ? 2 : 1);
 }
@@ -7107,17 +7583,89 @@ void ContextImplPica::present()
     ctr64_gfx_stats[ST_SWAP]++;
     ensureFrame();
     Tex *c = tex(TEX_WINDOW_COLOR);
+    const PicaTarget *rightTarget = nullptr;
+    if (stereoActive()) {
+        m_stereoOff = 0;
+        if (const Tex *t = tex(src)) {
+            m_stereoMain = src;
+            m_stereoMainW = t->w;
+            m_stereoMainH = t->h;
+        }
+        /* The buffer shown is usually one drawn earlier (double or triple buffering): its right
+         * eye goes to the screen before the replay, which may take its twin for the new frame. */
+        bool drawnNow = false;
+        for (u32 i = 0; i < m_stereoN && !drawnNow; i++)
+            drawnNow = m_stereoCmds[i].color == src;
+        if (drawnNow)
+            replayStereo(src);
+        const StereoEye *eye = src && copies == 1 ? stereoEyeOf(src) : nullptr;
+        const PicaTarget *sr = eye ? video_screen_r() : nullptr;
+        if (!sr && ++m_stereoMiss == 30) { /* once: why a game has no right eye */
+            char msg[160];
+            u32 n3 = 0;
+            for (u32 i = 0; i < m_stereoN; i++)
+                n3 += m_stereoCmds[i].is3D;
+            snprintf(msg, sizeof(msg), "stereo: no right eye: shown %lu copies %lu now %d, list %lu (%lu 3D), twins %lu/%d %lu/%d",
+                     (unsigned long)src, (unsigned long)copies, (int)drawnNow, (unsigned long)m_stereoN, (unsigned long)n3,
+                     (unsigned long)m_stereoEyes[0].srcTex, (int)m_stereoEyes[0].valid,
+                     (unsigned long)m_stereoEyes[1].srcTex, (int)m_stereoEyes[1].valid);
+            ctr64_log_line(msg);
+        }
+        if (sr && blitStereoWindow(*eye, sr)) {
+            video_draw_scanlines(sr, g_settings.scanlines);
+            video_draw_borders(sr);
+            rightTarget = sr;
+            if (!m_stereoLogged && m_stereoLast3d) {
+                m_stereoLogged = true;
+                char msg[192];
+                snprintf(msg, sizeof(msg), "stereo: active %ux%u (%s color %u KB x2, %s depth %u KB), %u cmds (%u 3D), wconv %.1f, replay %.2f ms",
+                         (unsigned)eye->tw, (unsigned)eye->th, eye->vram ? "VRAM" : "FCRAM", (unsigned)(eye->bytes >> 10),
+                         m_stereoDepth ? (m_stereoDVram ? "VRAM" : "FCRAM") : "none", (unsigned)(m_stereoDBytes >> 10),
+                         (unsigned)m_stereoLastCmds, (unsigned)m_stereoLast3d, (double)m_stereoWConv, (double)m_stereoLastMs);
+                ctr64_log_line(msg);
+            }
+        }
+        replayStereo(0);
+        /* The screen plane follows the scene: the depth 30% of the vertices are nearer than,
+         * smoothed. After the replay: both eyes of a frame use the same. */
+        if (m_stereoWTotal >= 16) {
+            const u32 targetRank = m_stereoWTotal * 30 / 100;
+            u32 acc = 0;
+            int bin = 0;
+            while (bin < 31 && (acc += m_stereoWBin[bin]) < targetRank)
+                bin++;
+            const float wTarget = std::min(std::max(ldexpf(1.5f, bin), 8.0f), 8192.0f);
+            m_stereoWConv = m_stereoWConv * 0.85f + wTarget * 0.15f;
+        }
+        memset(m_stereoWBin, 0, sizeof(m_stereoWBin));
+        m_stereoWTotal = 0;
+    } else if ((m_stereoEyes[0].color || m_stereoEyes[1].color) && ++m_stereoOff == 120) {
+        releaseStereoTargets(); /* the slider stayed down: the memory back to the game */
+    }
+    if (video_is_3d()) { /* for the next frame as a whole */
+        const bool was = stereoActive();
+        m_stereoSlider = video_3d_slider();
+        if (was && !stereoActive())
+            stereoForget();
+    }
+
     if (m_winRot) {
         video_draw_scanlines(&m_window.rt, g_settings.scanlines);
         video_draw_borders(&m_window.rt); /* over the black bars of a 4:3 picture */
-        video_present_target(&m_window.rt);
+        if (rightTarget)
+            video_present_stereo(&m_window.rt, rightTarget);
+        else
+            video_present_target(&m_window.rt);
         return;
     }
     pica_texture_flush_cache();
     video_draw_fullscreen(c->data, c->tw, c->th, GPU_RGBA8, c->w, c->h, false, g_settings.screen_filter != FILTER_SHARP);
     video_draw_scanlines(video_screen(), g_settings.scanlines);
     video_draw_borders(video_screen());
-    video_present();
+    if (rightTarget)
+        video_present_stereo(video_screen(), rightTarget);
+    else
+        video_present();
 }
 
 /* End of an N64 VI (after GLideN64's VI_UpdateScreen, which presents only when there is a new
@@ -7155,6 +7703,21 @@ void ContextImplPica::endVI()
                         free(b);
                     if (!g_dump_rawonly)
                         prof_files_flush(3000);
+                }
+            }
+            if (video_is_3d()) {
+                unsigned bytes_r = 0;
+                if (const void *top_r = pica_top_latest_r(&bytes_r)) {
+                    if (u8 *br = static_cast<u8 *>(malloc(bytes_r))) {
+                        memcpy(br, top_r, bytes_r);
+                        if (pica_lcd_gamma_on())
+                            apply_dump_gamma(br, bytes_r / 3, 3);
+                        snprintf(path, sizeof(path), "sdmc:/3ds/ctr64/frame_%u_top_r.raw", (unsigned)vi);
+                        if (!prof_write_file(path, br, bytes_r))
+                            free(br);
+                        if (!g_dump_rawonly)
+                            prof_files_flush(3000);
+                    }
                 }
             }
         }

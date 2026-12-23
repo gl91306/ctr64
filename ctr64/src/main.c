@@ -1701,7 +1701,10 @@ int main(void)
         settings_load(DATA_DIR "/settings.txt");
         settings_publish();
         menu_screen_suspend(true);
-        video_set_wide(g_settings.wide_mode && !g_settings.bottom_game && video_wide_supported());
+        const bool want_3d = g_settings.stereo_3d && !g_settings.bottom_game && video_3d_supported() && !ctr64_legacy_layout();
+        const bool want_wide = g_settings.wide_mode && !want_3d && !g_settings.bottom_game && video_wide_supported();
+        video_set_3d(want_3d);
+        video_set_wide(want_wide);
         video_set_game_screen(g_settings.bottom_game);
         ui_set_screen(g_settings.bottom_game ? GFX_TOP : GFX_BOTTOM);
         if (core_host_load(rom)) {
@@ -1754,6 +1757,7 @@ int main(void)
             core_host_unload();
             border_free();
             pica_lcd_gamma(false);
+            video_set_3d(false);
             video_set_wide(false);
             {   /* dev switch blockmap.txt: the rest of the block map (ctr_jit.c) */
                 extern void ctr_jit_blockmap_flush(void);

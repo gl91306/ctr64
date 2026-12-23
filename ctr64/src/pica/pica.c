@@ -43,15 +43,21 @@ static struct {
     bool in_frame;
     gfxScreen_t lcd;
     bool wide; /* 800x240 top LCD wide mode */
+    bool stereo_3d; /* stereoscopic 3D top LCD mode (mutually exclusive with wide) */
 
     gxCmdQueue_s queue;
     u64 base; /* entries dropped by queue clears, so fences stay monotonic */
 
     u32 frame_no; /* frames begun */
+    u32 pool_gen; /* bumped on frame begin and whenever pica_reserve restarts Slot::pool */
     bool swap_pending;
+    bool present_stereo;
     u64 present_fence, present_queued;
-    u8 *top_fb[3];  /* presentation buffers, see top_buffers() */
-    u8 *top_own[3]; /* the ones allocated here */
+    u8 *top_fb[3];    /* presentation buffers, see top_buffers() */
+    u8 *top_own[3];   /* the ones allocated here */
+    u8 *top_fb_r[3];  /* right-eye presentation buffers when stereo_3d is on */
+    u8 *top_own_r[3]; /* the ones allocated here */
+    bool top_has_r[3]; /* the image in top_fb[i] came with a right eye in top_fb_r[i] */
     size_t top_fb_bytes; /* allocated bytes per top_fb[] buffer */
     int top_next;   /* buffer the next transfer goes to */
     unsigned present_set; /* framebuffer register set used by the last present */
@@ -665,9 +671,12 @@ void pica_exit(void)
         gfxScreenSwapBuffers(P.lcd, false);
         gspWaitForVBlank();
     }
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 3; i++) {
         if (P.top_own[i])
             linearFree(P.top_own[i]);
+        if (P.top_own_r[i])
+            linearFree(P.top_own_r[i]);
+    }
     for (int i = 0; i < SLOT_COUNT; i++) {
         linearFree(P.slots[i].cmd);
         linearFree(P.slots[i].pool);
@@ -714,6 +723,7 @@ void pica_frame_begin(void)
         queue_recycle();
 
     s->pool_used = s->pool_flushed = 0;
+    P.pool_gen++;
     GPUCMD_SetBuffer(s->cmd, P.cmd_cap / 4, 0);
     pica_state_reset();
     P.frame_first_entry = queue_enqueued();
@@ -723,9 +733,43 @@ void pica_frame_begin(void)
 
 static u32 present_fmt(gfxScreen_t lcd)
 {
-    /* libctru gfxPresentFramebuffer: BIT(6) (0x40) is set ONLY for 400px 2D top LCD;
-     * 800px wide mode and bottom LCD both omit 0x40. */
-    return GSP_BGR8_OES | (lcd == GFX_TOP && !P.wide ? 0x40 : 0) | 0x100;
+    /* libctru gfxPresentFramebuffer: BIT(5) (0x20) is 3D stereo top LCD,
+     * BIT(6) (0x40) is 400px 2D top LCD; 800px wide mode and bottom LCD omit both. */
+    u32 mode = GSP_BGR8_OES | 0x100;
+    if (lcd == GFX_TOP) {
+        if (P.stereo_3d)
+            mode |= BIT(5);
+        else if (!P.wide)
+            mode |= BIT(6);
+    }
+    return mode;
+}
+
+static void free_top_buffers_r(void)
+{
+    for (int i = 0; i < 3; i++) {
+        if (P.top_own_r[i])
+            linearFree(P.top_own_r[i]);
+        P.top_fb_r[i] = P.top_own_r[i] = NULL;
+    }
+}
+
+static bool top_buffers_r(void)
+{
+    if (!P.stereo_3d)
+        return false;
+    if (P.top_fb_r[2])
+        return true;
+    const size_t need = TOP_FB_BYTES;
+    free_top_buffers_r();
+    for (int i = 0; i < 3; i++) {
+        P.top_fb_r[i] = P.top_own_r[i] = linearAlloc(need);
+        if (!P.top_fb_r[i]) {
+            free_top_buffers_r();
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Three owned BGR8 buffers, 240x400 (or 240x800 in wide mode) in LCD column order. The menu
@@ -776,6 +820,12 @@ void pica_set_wide(bool wide)
     }
     P.top_fb_bytes = 0;
     P.top_next = 0;
+    if (wide) {
+        P.stereo_3d = false;
+        P.present_stereo = false;
+        free_top_buffers_r();
+        gfxSet3D(false);
+    }
     P.wide = wide;
     gfxSetWide(wide && P.lcd == GFX_TOP);
     gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
@@ -786,6 +836,60 @@ void pica_set_wide(bool wide)
         u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fw, &fh);
         if (fb && fw && fh)
             memset(fb, 0, (size_t)fw * fh * 3u);
+    }
+    gfxSwapBuffers();
+    gspWaitForVBlank();
+}
+
+bool pica_is_3d(void)
+{
+    return P.stereo_3d;
+}
+
+void pica_set_3d(bool on)
+{
+    if (on == P.stereo_3d)
+        return;
+    pica_flush();
+    pica_wait_idle();
+    present_drain();
+    if (P.swap_pending) {
+        wait_fence(P.present_fence);
+        P.swap_pending = false;
+    }
+    if (P.top_fb[2]) {
+        gfxScreenSwapBuffers(P.lcd, false);
+        gspWaitForVBlank();
+    } else {
+        gspWaitForVBlank();
+    }
+    if (on && P.wide) {
+        for (int i = 0; i < 3; i++) {
+            if (P.top_own[i]) linearFree(P.top_own[i]);
+            P.top_fb[i] = P.top_own[i] = NULL;
+        }
+        P.top_fb_bytes = 0;
+        P.top_next = 0;
+        P.wide = false;
+        gfxSetWide(false);
+    }
+    P.stereo_3d = on;
+    P.present_stereo = false;
+    if (!on)
+        free_top_buffers_r();
+    gfxSet3D(on && P.lcd == GFX_TOP);
+    gfxSetScreenFormat(GFX_TOP, GSP_BGR8_OES);
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    {
+        u16 fw = 0, fh = 0;
+        u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fw, &fh);
+        if (fb && fw && fh)
+            memset(fb, 0, (size_t)fw * fh * 3u);
+        if (on) {
+            u8 *fbr = gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, &fw, &fh);
+            if (fbr && fw && fh)
+                memset(fbr, 0, (size_t)fw * fh * 3u);
+        }
     }
     gfxSwapBuffers();
     gspWaitForVBlank();
@@ -830,11 +934,14 @@ void pica_set_output(gfxScreen_t lcd)
     }
 }
 
+static int g_latest_idx; /* the buffer pica_top_latest returned last */
+
 const void *pica_top_latest(unsigned *bytes)
 {
     LightLock_Lock(&g_present_lock);
     const bool ok = P.top_fb[2] != NULL;
     const int idx = (P.top_next + 2) % 3;
+    g_latest_idx = idx;
     const bool wide = P.wide;
     const gfxScreen_t lcd = P.lcd;
     void *p = ok ? lcd_frame(idx) : NULL;
@@ -844,6 +951,22 @@ const void *pica_top_latest(unsigned *bytes)
     const unsigned n = 240u * (lcd == GFX_TOP ? (wide ? 800u : 400u) : 320u) * 3u;
     GSPGPU_InvalidateDataCache(p, n);
     *bytes = n;
+    return p;
+}
+
+/* The right eye of the image pica_top_latest returned last (a present in between changes nothing).
+ * NULL when that image had no right eye of its own (both eyes show the left one). */
+const void *pica_top_latest_r(unsigned *bytes)
+{
+    LightLock_Lock(&g_present_lock);
+    const int idx = g_latest_idx;
+    const bool ok = P.stereo_3d && P.lcd == GFX_TOP && P.top_fb_r[2] != NULL && P.top_has_r[idx];
+    void *p = ok ? P.top_fb_r[idx] : NULL;
+    LightLock_Unlock(&g_present_lock);
+    if (!ok || !p)
+        return NULL;
+    GSPGPU_InvalidateDataCache(p, TOP_FB_BYTES);
+    *bytes = TOP_FB_BYTES;
     return p;
 }
 
@@ -931,7 +1054,11 @@ static void present_worker(void *arg)
         if (latency > g_present_max) g_present_max = latency;
         g_present_count++;
         P.present_set ^= 1;
-        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, lcd_frame(P.top_next), lcd_frame(P.top_next),
+        const void *fb_a = lcd_frame(P.top_next);
+        const void *fb_b = (P.lcd == GFX_TOP && P.stereo_3d && P.present_stereo && P.top_fb_r[P.top_next])
+                               ? P.top_fb_r[P.top_next]
+                               : fb_a;
+        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, fb_a, fb_b,
                          240 * 3, present_fmt(P.lcd));
         P.top_next = (P.top_next + 1) % 3;
         P.swap_pending = false;
@@ -951,6 +1078,11 @@ static void present_drain(void)
 }
 
 void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
+{
+    pica_frame_end_stereo(screen, NULL, lcd);
+}
+
+void pica_frame_end_stereo(const PicaTarget *left, const PicaTarget *right, gfxScreen_t lcd)
 {
     Slot *s = &P.slots[P.cur];
 
@@ -985,7 +1117,11 @@ void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
         g_present_count++;
         LightLock_Unlock(&g_present_lock);
         P.present_set ^= 1;
-        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, lcd_frame(P.top_next), lcd_frame(P.top_next),
+        const void *fb_a = lcd_frame(P.top_next);
+        const void *fb_b = (P.lcd == GFX_TOP && P.stereo_3d && P.present_stereo && P.top_fb_r[P.top_next])
+                               ? P.top_fb_r[P.top_next]
+                               : fb_a;
+        gspPresentBuffer(P.lcd == GFX_TOP ? GSP_SCREEN_TOP : GSP_SCREEN_BOTTOM, P.present_set, fb_a, fb_b,
                          240 * 3, present_fmt(P.lcd));
         P.top_next = (P.top_next + 1) % 3;
         P.swap_pending = false;
@@ -993,11 +1129,18 @@ void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd)
 
     if (g_present_thread && P.top_fb[2] && P.lcd == GFX_TOP && !P.wide && pica_flashwatch)
         flash_check(P.top_fb[(P.top_next + 2) % 3]);
-    if (screen && lcd == P.lcd && top_buffers()) {
-        u32 dim = GX_BUFFER_DIM(screen->width, screen->height);
-        queue_reserve(1);
-        QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)screen->color, dim, (u32 *)P.top_fb[P.top_next], dim, PRESENT_FLAGS));
+    if (left && lcd == P.lcd && top_buffers()) {
+        const bool do_stereo = P.stereo_3d && lcd == GFX_TOP && right && right != left && top_buffers_r();
+        u32 dim = GX_BUFFER_DIM(left->width, left->height);
+        queue_reserve(do_stereo ? 2 : 1);
+        QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)left->color, dim, (u32 *)P.top_fb[P.top_next], dim, PRESENT_FLAGS));
+        if (do_stereo) {
+            u32 dim_r = GX_BUFFER_DIM(right->width, right->height);
+            QUEUE_SUBMIT(GX_DOMAIN_PPF, GX_DisplayTransfer((u32 *)right->color, dim_r, (u32 *)P.top_fb_r[P.top_next], dim_r, PRESENT_FLAGS));
+        }
         LightLock_Lock(&g_present_lock);
+        P.present_stereo = do_stereo;
+        P.top_has_r[P.top_next] = do_stereo;
         P.present_fence = queue_enqueued();
         P.present_queued = svcGetSystemTick();
         P.swap_pending = true;
@@ -1095,6 +1238,23 @@ void pica_wait_fence(u64 fence)
     wait_fence(fence);
 }
 
+/* Command list room only: the frame memory (vertices, indices) stays as it is. */
+void pica_reserve_cmd(u32 cmd_bytes)
+{
+    Slot *s = &P.slots[P.cur];
+    u32 cmd_used = (u32)(gpuCmdBuf - s->cmd + gpuCmdBufOffset) * 4;
+
+    if (cmd_used + cmd_bytes + 256 <= P.cmd_cap)
+        return;
+    submit_commands();
+    wait_fence(queue_enqueued());
+    GPUCMD_SetBuffer(s->cmd, P.cmd_cap / 4, 0);
+}
+
+/* Called before the frame memory starts over in the middle of a frame: the last chance to draw
+ * from what was allocated so far (the right eye's replay). Leaves the draw state as it was. */
+void (*pica_pool_restart_hook)(void);
+
 void pica_reserve(u32 cmd_bytes, size_t pool_bytes)
 {
     Slot *s = &P.slots[P.cur];
@@ -1102,12 +1262,20 @@ void pica_reserve(u32 cmd_bytes, size_t pool_bytes)
 
     if (cmd_used + cmd_bytes + 256 <= P.cmd_cap && s->pool_used + pool_bytes + 128 <= P.pool_cap)
         return;
+    if (pica_pool_restart_hook)
+        pica_pool_restart_hook();
     /* Out of room: hand everything to the GPU, wait for it, then reuse the slot from the start.
      * The GPU keeps its register state, so the shadow state stays valid. */
     submit_commands();
     wait_fence(queue_enqueued());
     GPUCMD_SetBuffer(s->cmd, P.cmd_cap / 4, 0);
     s->pool_used = s->pool_flushed = 0;
+    P.pool_gen++;
+}
+
+u32 pica_frame_pool_gen(void)
+{
+    return P.pool_gen;
 }
 
 bool pica_room(u32 cmd_bytes, size_t pool_bytes)

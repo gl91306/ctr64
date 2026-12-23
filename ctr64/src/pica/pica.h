@@ -48,14 +48,19 @@ void pica_wait_idle(void);
 void pica_frame_begin(void);
 void pica_set_output(gfxScreen_t lcd);
 void pica_set_wide(bool wide);
+void pica_set_3d(bool on);
+bool pica_is_3d(void);
 /* Ends the frame, transfers `screen` (a 240x400-style portrait target) to the LCD and swaps. */
 void pica_frame_end(const PicaTarget *screen, gfxScreen_t lcd);
+void pica_frame_end_stereo(const PicaTarget *left, const PicaTarget *right, gfxScreen_t lcd);
 /* the newest top-screen image (BGR8, 240x400 as the LCD scans it), NULL before the first; for the
  * remote screenshot while paused */
 const void *pica_top_latest(unsigned *bytes);
+const void *pica_top_latest_r(unsigned *bytes);
 
 /* Per-frame GPU-visible scratch memory (vertices, indices). Valid until this slot is reused. */
 void *pica_frame_alloc(size_t size, size_t align);
+u32 pica_frame_pool_gen(void);
 
 bool pica_in_frame(void);
 /* Number of frames begun. When frame n begins, frames up to n - 2 have completed on the GPU
@@ -67,6 +72,11 @@ u32 pica_frame_number(void);
 void pica_reserve(u32 cmd_bytes, size_t pool_bytes);
 /* whether cmd_bytes of commands and pool_bytes of pica_frame_alloc fit without a restart */
 bool pica_room(u32 cmd_bytes, size_t pool_bytes);
+/* As pica_reserve for the command list alone: frame memory already allocated stays valid. */
+void pica_reserve_cmd(u32 cmd_bytes);
+/* Called before pica_reserve starts the frame memory over mid-frame (NULL: nothing to do). */
+extern void (*pica_pool_restart_hook)(void);
+extern bool pica_noclrdraw; /* color clears of FCRAM targets by the copy engine, not by a draw */
 /* every register the state layer shadows, saved and put back around a slipped-in draw */
 void pica_state_save(void);
 void pica_state_restore(void);
@@ -93,6 +103,34 @@ typedef struct {
     u8  pad;
 } PicaStateSnapshot;
 void pica_state_snapshot(PicaStateSnapshot *out);
+/* Shadowed draw state captured before a draw and diff-replayed for the stereoscopic right eye. */
+typedef struct {
+    u32 viewport[5];
+    u16 vp_x, vp_y, vp_w, vp_h;
+    u32 scissor[3];
+    bool viewport_valid, scissor_valid;
+    shaderProgram_s *program;
+    u32 tev[6][5];
+    bool tev_valid[6], tev_default[6];
+    u32 tev_buffer[2];
+    bool tev_buffer_valid;
+    u32 tex[3][5];
+    u32 tex_type[3];
+    u32 tex_units;
+    bool tex_valid[3];
+    u32 depth_color, depth_scale, depth_offset;
+    float depth_scale_f, depth_offset_f;
+    bool depth_map_valid;
+    u32 stencil_test, stencil_op, cull, alpha_test, blend_func, blend_color;
+    bool effect_valid;
+    u32 fog_mode, fog_color;
+    bool fog_color_valid, fog_lut_valid;
+    float fog_mul, fog_off;
+    bool proj_req, tcx_req, vpr_req, vpt_req, vps_req;
+    float tc0_u[4], tc1_u[4], vpmap_u[4], vpscale_u[4], vpoff_u[4];
+} PicaDrawState;
+void pica_state_capture(PicaDrawState *out);
+void pica_state_apply(const PicaDrawState *in);
 extern bool pica_nocache; /* dev switch nocache.txt: emit all shadowed registers unconditionally */
 /* Submits everything recorded so far without ending the frame (e.g. before a readback). */
 void pica_flush(void);
@@ -228,6 +266,11 @@ extern int pica_vpt_bool_bit;
 /* The next draw only: viewport snap + depth remap in gfx.v.pica. */
 void pica_vp_snap(bool on, const float vpscale[4], const float vpoff[4]);
 extern int pica_vps_bool_bit, pica_vpscale_reg, pica_vpoff_reg;
+
+/* The next draw only: clip-space stereoscopic shear in gfx.v.pica (x = signed eye separation, y = w of
+ * the screen plane, z = overscan zoom, w = recentring for the 640x640 viewport). */
+void pica_stereo(bool on, const float stereo[4]);
+extern int pica_stereo_bool_bit, pica_stereo_reg;
 
 /* Hardware fog unit (GPUREG_FOG_MODE): lut computed from N64 (mul, off) over depth [0,1]. */
 void pica_fog(bool on, u32 rgba, float mul, float off);

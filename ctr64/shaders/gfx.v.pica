@@ -21,12 +21,14 @@
 .fvec u_vpmap
 .fvec u_vpscale
 .fvec u_vpoff
+.fvec u_stereo
 
 .bool proj
 .bool tc_xform
 .bool vp_remap
 .bool vp_turn
 .bool vp_snap
+.bool stereo_on
 
 .out outpos position
 .out outclr color
@@ -70,6 +72,16 @@
 		mov r4.zw, r5.zw
 	.else
 		mov r4, r5
+	.end
+	ifu stereo_on
+		mul r0.z, twos, r4.w
+		min r0.z, u_stereo.y, r0.z
+		add r0.z, r4.w, -r0.z
+		mul r0.x, u_stereo.x, r0.z
+		mul r0.y, u_stereo.w, r4.w
+		add r0.x, r0.x, r0.y
+		mul r4.xy, u_stereo.zz, r4.xy
+		add r4.xy, r4.xy, r0.xy
 	.end
 	ifu vp_turn
 		mov r0.x, r4.y

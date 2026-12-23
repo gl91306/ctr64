@@ -29,6 +29,10 @@ void video_set_game_screen(bool bottom);
 bool video_wide_supported(void);
 void video_set_wide(bool wide);
 bool video_is_wide(void);
+bool video_3d_supported(void);
+void video_set_3d(bool on);
+bool video_is_3d(void);
+float video_3d_slider(void);
 unsigned video_width(void);
 gfxScreen_t video_lcd(void);
 int ctr64_bottom_game_applied(void);
@@ -38,6 +42,7 @@ shaderProgram_s *video_program(void);
 DVLB_s *video_shader_library(void);
 int video_projection_uniform(void);
 const PicaTarget *video_screen(void);
+const PicaTarget *video_screen_r(void);
 
 /* Binds the standard program and vertex layout with the given projection. */
 void video_use_program(const float proj[4][4]);
@@ -61,6 +66,8 @@ void video_draw_to_screen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16
 void video_clear_draw(const PicaTarget *t, u32 rgba); /* a color target cleared by a quad (FCRAM) */
 void video_draw_fullscreen(const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt, u16 w, u16 h,
                            bool top_is_t0, bool linear);
+void video_draw_fullscreen_target(const PicaTarget *dst, const void *tex, u16 tw, u16 th, GPU_TEXCOLOR fmt,
+                                  u16 w, u16 h, bool top_is_t0, bool linear);
 
 /* the side borders (border.h) over the bars of a 400x240 or 800x240 picture in t, when there are any */
 void video_draw_borders(const PicaTarget *t);
@@ -68,6 +75,7 @@ void video_draw_borders(const PicaTarget *t);
 void video_draw_scanlines(const PicaTarget *t, int level);
 
 void video_present(void);
+void video_present_stereo(const PicaTarget *left, const PicaTarget *right);
 void video_preview_rotated(const void *tex, u16 tw, u16 th, unsigned source_x, unsigned source_width, unsigned destination_width);
 /* the frame ends with this 240x400 target (already the way round the LCD is) instead of the screen */
 void video_present_target(const PicaTarget *t);

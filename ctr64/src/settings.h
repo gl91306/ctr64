@@ -48,6 +48,7 @@ typedef struct {
     bool fb_emulation; /* GLideN64 frame buffer emulation (applies when a game starts) */
     bool anti_aliasing; /* render at 2x and scale down (New 3DS; applies when a game starts) */
     bool wide_mode;    /* 800x240 top LCD mode (all models except Old 2DS; applies when a game starts) */
+    bool stereo_3d;    /* stereoscopic 3D top LCD mode (3DS/XL/N3DS/XL; mutually exclusive with wide/AA) */
     int screen_filter; /* FILTER_*: final presentation filter (Smooth / Sharp / CRT Blur, live) */
     int scanlines;     /* SCANLINES_*: GPU scanline overlay (Off / Light / Strong, live) */
     int scanline_dir;  /* SCANDIR_*: Horizontal / Vertical / Grid (live) */
