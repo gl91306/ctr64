@@ -17,10 +17,12 @@
 #include "settings.h"
 
 volatile bool ctr64_speed_behind; /* set by the speed limiter (main.c) */
+bool ctr64_always_behind; /* dev switch behind.txt: auto skips as on a slow console (Azahar never is one) */
 unsigned ctr64_frames_skipped;   /* presents dropped per second, for the stats */
 unsigned ctr64_frames_drawskip;  /* frames whose draws were dropped, per second */
 unsigned ctr64_frames_healed;    /* skipped buffers given the last picture shown (backend), per second */
 bool ctr64_render_skip;          /* the current frame is being skipped */
+bool ctr64_picture_skip;         /* the picture being drawn is: decided when it begins (backend) */
 
 static unsigned g_frame;
 
@@ -72,7 +74,7 @@ bool ctr64_frameskip_present(bool stale)
     if (!redraws_all(skipped) || fx || stale_run >= 2) /* never three stale presents in a row */
         ctr64_render_skip = false;
     else if (n == FRAMESKIP_AUTO)
-        ctr64_render_skip = ctr64_speed_behind && !skipped; /* at most every other frame */
+        ctr64_render_skip = (ctr64_speed_behind || ctr64_always_behind) && !skipped; /* at most every other frame */
     else if (n > 0)
         ctr64_render_skip = g_frame % (unsigned)(n + 1) != 0;
     else

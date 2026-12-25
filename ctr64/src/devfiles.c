@@ -5,7 +5,7 @@
  * costs ~65 ms (HW 2026-11-21: the ~30 checks in the graphics init took 2 s; picking a game to its
  * first frame took 15-20 s). fopen is wrapped at link time (-Wl,--wrap=fopen): the data folder is
  * listed once, and a read of a file directly in it that the listing does not have fails at once.
- * Files ctr64 creates there itself (fopen for writing) are added to the list. */
+ * Files ctr64 creates there itself (fopen for writing, ctr64_file_made) are added to the list. */
 #include <3ds.h>
 #include <dirent.h>
 #include <errno.h>
@@ -57,6 +57,18 @@ static const char *top_name(const char *path)
         return NULL;
     const char *name = path + n;
     return name[0] && !strchr(name, '/') ? name : NULL;
+}
+
+/* a file that came there by rename() */
+void ctr64_file_made(const char *path)
+{
+    const char *name = top_name(path);
+    if (!name)
+        return;
+    LightLock_Lock(&g_lock);
+    if (g_listed)
+        add_name(name);
+    LightLock_Unlock(&g_lock);
 }
 
 FILE *__wrap_fopen(const char *path, const char *mode)

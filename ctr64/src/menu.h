@@ -20,6 +20,8 @@ void menu_init(const char *settings_path);
 void menu_set_stats(const MenuStats *s);
 /* while the game runs: draws the status block when it changed */
 void menu_draw_running(void);
+/* draws it anew the next time (another screen was over it) */
+void menu_running_redraw(void);
 /* the menu, with the game paused; returns when the player resumes or exits */
 MenuResult menu_run(void);
 /* from the game list: the settings pages without a game (saved to settings_path) */

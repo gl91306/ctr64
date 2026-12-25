@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* strcasestr */
 #include "rom_browser.h"
 
 #include <3ds.h>
@@ -9,7 +10,12 @@
 #include <strings.h>
 
 #include "boxart.h"
+#include "core_host.h"
+#include "dd_disk.h"
+#include "home_icon.h"
 #include "menu.h"
+#include "netplay.h"
+#include "remote.h"
 #include "rom_title.h"
 #include "settings.h"
 #include "ui/icons_img.h"
@@ -40,7 +46,7 @@ static int g_count;
  * (HW 2026-12-07). The folder is listed in one pass with the sizes (FSDIR_Read) and only a new or
  * changed ROM is opened. The first line holds the version: a new version reads every header again
  * (its game catalog may name them differently). */
-#define LIST_CACHE_HEAD "ctr64 game list 1 " CTR64_VERSION
+#define LIST_CACHE_HEAD "ctr64 game list 4 " CTR64_VERSION
 static Rom *g_cache;
 static int g_cache_n;
 
@@ -171,6 +177,10 @@ static bool is_rom(const char *name)
     if (name[0] == '.')
         return false;
     const char *dot = strrchr(name, '.');
+    if (dd_is_disk_name(name))
+        return true;
+    if (strcasestr(name, "64DD") && strcasestr(name, "IPL"))
+        return false; /* the 64DD's startup ROM is no game */
     return dot && (!strcasecmp(dot, ".z64") || !strcasecmp(dot, ".n64") || !strcasecmp(dot, ".v64"));
 }
 
@@ -244,7 +254,7 @@ static void draw_list(int sel, int scroll)
         ui_noclip();
         ui_rrect(20, 70, UI_W - 40, 80, 10, UI_CARD, UI_CARD_BOT);
         ui_text(UI_W / 2, 86, UI_BODY, UI_TEXT, UI_CENTER, "No games found.");
-        ui_text(UI_W / 2, 108, UI_SMALL, UI_TEXT_DIM, UI_CENTER, "Copy .z64 / .n64 / .v64 files to");
+        ui_text(UI_W / 2, 108, UI_SMALL, UI_TEXT_DIM, UI_CENTER, "Copy .z64 / .n64 / .v64 / .ndd files to");
         ui_text(UI_W / 2, 124, UI_SMALL, UI_TEXT_DIM, UI_CENTER, "sdmc:/3ds/ctr64/roms");
         return;
     }
@@ -267,8 +277,8 @@ static void draw_list(int sel, int scroll)
     }
 }
 
-/* footer buttons (x ranges, for touch): Start, Settings, Light/Dark; Quit at the right */
-static int g_foot_x[4];
+/* footer buttons (x ranges, for touch): Start, Settings, Light/Dark, Together; Quit at the right */
+static int g_foot_x[5];
 
 static void draw_frame(void)
 {
@@ -278,9 +288,10 @@ static void draw_frame(void)
     ui_footer_begin();
     g_foot_x[0] = 0;
     g_foot_x[1] = ui_footer_button(8, UI_GLYPH_A, "Start", false);
-    g_foot_x[2] = ui_footer_button(g_foot_x[1], UI_GLYPH_X, "Settings", false);
-    g_foot_x[3] = ui_footer_button(g_foot_x[2], UI_GLYPH_Y, ui_is_dark() ? "Light" : "Dark", false);
-    ui_footer_button(UI_W - 8, NULL, "START  Quit", true);
+    g_foot_x[2] = ui_footer_button(g_foot_x[1] - 5, UI_GLYPH_X, "Settings", false);
+    g_foot_x[3] = ui_footer_button(g_foot_x[2] - 5, UI_GLYPH_Y, ui_is_dark() ? "Light" : "Dark", false);
+    g_foot_x[4] = ui_footer_button(g_foot_x[3] - 5, UI_GLYPH_R, "Link", false);
+    ui_footer_button(UI_W - 8, NULL, "START Quit", true);
 }
 
 static RomBrowserResult pick(const char *dir, char *out, size_t outsz);
@@ -308,6 +319,171 @@ RomBrowserResult rom_browser_pick(const char *dir, char *out, size_t outsz)
     free(g_roms);
     g_roms = NULL;
     return r;
+}
+
+/* ---- the selected game on the HOME Menu (SELECT) -------------------------------------------- */
+
+static struct {
+    int n, x[3], y, w, h;     /* buttons */
+    u32 key[3];
+    int cx, cy, cw, ch;       /* the card */
+    UiTouch touch;
+} g_card;
+
+void rom_browser_card(const char *title, const char *line1, const char *line2, const char *a, const char *y, const char *b)
+{
+    const int x = 22, w = UI_W - 44, h = 124, top = (UI_H - h) / 2 - 4;
+    ui_rrect(x, top + 2, w, h, 12, UI_RGB(0, 0, 0), UI_RGB(0, 0, 0));
+    ui_rrect(x, top, w, h, 12, UI_CARD, UI_CARD_BOT);
+    ui_text_fit(UI_W / 2, ui_text_y(UI_TITLE, top + 22), UI_TITLE, UI_TEXT, UI_CENTER, w - 24, title);
+    if (line1)
+        ui_text_fit(UI_W / 2, ui_text_y(UI_SMALL, top + 48), UI_SMALL, UI_TEXT_DIM, UI_CENTER, w - 20, line1);
+    if (line2)
+        ui_text_fit(UI_W / 2, ui_text_y(UI_SMALL, top + 64), UI_SMALL, UI_TEXT_DIM, UI_CENTER, w - 20, line2);
+    const struct { const char *glyph, *label; u32 key; } bt[3] = {
+        {UI_GLYPH_B, b, KEY_B}, {UI_GLYPH_Y, y, KEY_Y}, {UI_GLYPH_A, a, KEY_A}};
+    int n = 0, *bx = g_card.x;
+    for (int i = 0; i < 3; i++)
+        n += bt[i].label != NULL;
+    const int bh = 28, by = top + h - bh - 12, bw = n ? (w - 32 - (n - 1) * 8) / n : 0;
+    n = 0;
+    for (int i = 0; i < 3; i++) {
+        if (!bt[i].label)
+            continue;
+        bx[n] = x + 16 + n * (bw + 8);
+        g_card.key[n] = bt[i].key;
+        const bool main = bt[i].key == KEY_A;
+        ui_rrect(bx[n], by + 1, bw, bh, 14, main ? UI_RGB(0x14, 0x9C, 0xDC) : UI_SHADOW, main ? UI_RGB(0x14, 0x9C, 0xDC) : UI_SHADOW);
+        ui_rrect(bx[n], by, bw, bh, 14, main ? UI_RGB(0x46, 0xC8, 0xF6) : UI_BG_TOP, main ? UI_RGB(0x1E, 0xA6, 0xE4) : UI_BG_BOT);
+        ui_textf(bx[n] + bw / 2, ui_text_y(UI_BODY, by + bh / 2), UI_BODY, main ? UI_WHITE : UI_TEXT, UI_CENTER, "%s %s",
+                 bt[i].glyph, bt[i].label);
+        n++;
+    }
+    ui_present();
+    g_card.n = n;
+    g_card.y = by - 4;
+    g_card.w = bw;
+    g_card.h = bh + 8;
+    g_card.cx = x, g_card.cy = top, g_card.cw = w, g_card.ch = h;
+    g_card.touch = (UiTouch){0};
+}
+
+unsigned long rom_browser_card_key(bool outside_b)
+{
+    UiTouch *t = &g_card.touch;
+    u32 down, held, up;
+    ui_scan(&down, &held, &up);
+    ui_touch_update(t, down, held, up);
+    for (int i = 0; i < g_card.n; i++)
+        if ((down & g_card.key[i]) || (t->tap && ui_hit(t->x, t->y, g_card.x[i], g_card.y, g_card.w, g_card.h)))
+            return g_card.key[i];
+    if (outside_b && ((down & (KEY_B | KEY_SELECT)) || (t->tap && !ui_hit(t->x, t->y, g_card.cx, g_card.cy, g_card.cw, g_card.ch))))
+        return KEY_B;
+    return 0;
+}
+
+void rom_browser_check_saves(void)
+{
+    extern volatile u32 ctr64_heartbeat; /* main.c watchdog */
+    while (!core_host_write_saves() && !remote_active() && aptMainLoop()) {
+        menu_screen_suspend(true); /* the backlight may be off */
+        ui_background(0, UI_H);
+        ui_header(rom_browser_title() ? rom_browser_title() : "ctr64", NULL);
+        rom_browser_card("Your save could not be written", "Is the SD card full? The progress since the", "last save is lost if you leave now.",
+                         "Try again", NULL, "Leave");
+        u32 k = 0;
+        while (!k && aptMainLoop()) {
+            ctr64_heartbeat++;
+            gspWaitForVBlank();
+            k = rom_browser_card_key(false);
+        }
+        if (k != KEY_A)
+            break;
+    }
+}
+
+/* the card over the game list; the key of the button chosen (KEY_B: also a tap outside) */
+static u32 icon_card(const char *title, const char *line1, const char *line2, const char *a, const char *y, const char *b)
+{
+    rom_browser_card(title, line1, line2, a, y, b);
+    while (g_card.n && aptMainLoop()) {
+        gspWaitForVBlank();
+        boxart_frame();
+        const u32 k = rom_browser_card_key(true);
+        if (k)
+            return k;
+    }
+    return KEY_B;
+}
+
+/* the selected game with other consoles: 1 host, 2 join, 0 not (netplay_choose) */
+static int together_dialog(int sel)
+{
+    const char *title = g_roms[sel].title;
+    ui_blend_fill(0, 0, UI_W, UI_H, UI_RGB(0, 0, 0), ui_is_dark() ? 16 : 12);
+    if (dd_is_disk_name(g_roms[sel].file)) {
+        icon_card(title, "64DD games cannot be played together yet.", NULL, "OK", NULL, NULL);
+        return 0;
+    }
+    const u32 k = icon_card(title, "Play together: 2 to 4 consoles on one Wi-Fi,", "each with this game. One hosts, the others join.",
+                            "Host", "Join", "Cancel");
+    return k == KEY_A ? 1 : k == KEY_Y ? 2 : 0;
+}
+
+/* a bar on the "Installing..." card, where the buttons are otherwise */
+static void icon_progress(int pct)
+{
+    const int x = 44, y = UI_H / 2 + 26, w = UI_W - 88, h = 8, k = w * (pct > 100 ? 100 : pct) / 100;
+    ui_rrect(x, y, w, h, 4, UI_TRACK, UI_TRACK);
+    if (k > 0)
+        ui_rrect(x, y, k < h ? h : k, h, 4, UI_SEL, UI_SEL);
+    ui_present();
+    static bool dumped; /* UI tests, as in rom_browser_loading_progress */
+    if (!dumped && pct >= 50) {
+        dumped = true;
+        FILE *t = fopen("sdmc:/3ds/ctr64/uiscript.txt", "r");
+        if (t) {
+            fclose(t);
+            ui_dump("sdmc:/3ds/ctr64/ui_install.tga");
+        }
+    }
+}
+
+static void home_icon_dialog(const char *dir, int sel)
+{
+    const char *title = g_roms[sel].title;
+    char rom[400], err[96] = "";
+    snprintf(rom, sizeof(rom), "%s/%s", dir, g_roms[sel].file);
+    ui_blend_fill(0, 0, UI_W, UI_H, UI_RGB(0, 0, 0), ui_is_dark() ? 16 : 12);
+    if (!home_icon_supported()) {
+        icon_card(title, "Games can be put on the HOME Menu only", "with ctr64 installed as a CIA.", "OK", NULL, NULL);
+        return;
+    }
+    const bool there = home_icon_installed(rom);
+    const u32 k = there ? icon_card(title, "This game is on the HOME Menu.", "Update: its name and box art again.", "Update",
+                                    "Remove", "Cancel")
+                        : icon_card(title, "Put this game on the HOME Menu?", "Its icon starts the game directly.", "Add",
+                                    NULL, "Cancel");
+    if (k == KEY_B)
+        return;
+    if (k == KEY_Y) {
+        icon_card(title, "Removing...", NULL, NULL, NULL, NULL);
+        if (home_icon_remove(rom, err, sizeof(err)))
+            icon_card(title, "Removed from the HOME Menu.", NULL, "OK", NULL, NULL);
+        else
+            icon_card(title, err, NULL, "OK", NULL, NULL);
+        return;
+    }
+    icon_card(title, "Installing...", NULL, NULL, NULL, NULL);
+    icon_progress(0);
+    u16 *tex = malloc(256 * 256 * 2);
+    int w = 0, h = 0;
+    const bool art = tex && boxart_picture(sel, tex, &w, &h);
+    if (home_icon_install(rom, title, art ? tex : NULL, w, h, icon_progress, err, sizeof(err)))
+        icon_card(title, "It is on the HOME Menu now.", "Keep the game's file where it is.", "OK", NULL, NULL);
+    else
+        icon_card(title, err, NULL, "OK", NULL, NULL);
+    free(tex);
 }
 
 static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
@@ -374,6 +550,9 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
     ctr64_time_flush();
     const int max_scroll = g_count * ROW_H > LIST_H ? g_count * ROW_H - LIST_H : 0;
 
+    netplay_choose(0);
+    bool r_alone = false; /* R pressed without L / SELECT (those are remote mode) */
+    bool l_alone = false;
     for (bool redraw = true; aptMainLoop(); gspWaitForVBlank()) {
         u32 down, held, up;
         ui_scan(&down, &held, &up);
@@ -385,16 +564,21 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             return ROM_BROWSER_QUIT;
         }
 #ifdef CTR64_REMOTE
+        if (remote_list_poll("sdmc:/3ds/ctr64", (down | held | up) != 0)) {
+            boxart_end();
+            return ROM_BROWSER_REMOTE;
+        }
         if ((held & (KEY_L | KEY_R)) == (KEY_L | KEY_R) && (down & KEY_SELECT)) {
             boxart_end();
             return ROM_BROWSER_REMOTE;
         }
 #endif
-        bool tap_settings = false, tap_theme = false;
+        bool tap_settings = false, tap_theme = false, tap_link = false;
         if (touch.tap && ui_hit(touch.x, touch.y, 0, UI_H - UI_FOOTER_H, UI_W, UI_FOOTER_H)) {
             tap_settings = touch.x >= g_foot_x[1] && touch.x < g_foot_x[2];
             tap_theme = touch.x >= g_foot_x[2] && touch.x < g_foot_x[3];
-            if (tap_settings || tap_theme)
+            tap_link = touch.x >= g_foot_x[3] && touch.x < g_foot_x[4];
+            if (tap_settings || tap_theme || tap_link)
                 touch.tap = false;
         }
         if ((down & KEY_X) || tap_settings) { /* the settings, without starting a game */
@@ -415,6 +599,43 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             draw_frame();
             boxart_redraw();
             redraw = true;
+        }
+        if (g_count && (down & KEY_SELECT) && !(held & (KEY_L | KEY_R))) { /* its icon on the HOME Menu */
+            home_icon_dialog(dir, sel);
+            ui_background(0, UI_H);
+            draw_frame();
+            touch = (UiTouch){0};
+            redraw = true;
+            down = 0;
+        }
+        if (down & KEY_R)
+            r_alone = true;
+        if (held & (KEY_L | KEY_SELECT))
+            r_alone = false;
+        if (down & KEY_L)
+            l_alone = true;
+        if (held & (KEY_R | KEY_SELECT))
+            l_alone = false;
+        if (g_count > 1 && (up & KEY_L) && l_alone) { /* a random game, never the selected one: A starts it */
+            sel = (sel + 1 + (int)(svcGetSystemTick() % (u64)(g_count - 1))) % g_count;
+            scroll = sel * ROW_H - (LIST_H - CARD_H) / 2;
+            scroll = scroll < 0 ? 0 : scroll > max_scroll ? max_scroll : scroll;
+            boxart_select(sel, 0);
+            redraw = true;
+        }
+        if (g_count && (tap_link || ((up & KEY_R) && r_alone))) {
+            const int role = together_dialog(sel);
+            if (role) {
+                netplay_choose(role);
+                snprintf(out, outsz, "%s/%s", dir, g_roms[sel].file);
+                boxart_end();
+                return ROM_BROWSER_PICKED;
+            }
+            ui_background(0, UI_H);
+            draw_frame();
+            touch = (UiTouch){0};
+            redraw = true;
+            down = 0;
         }
         if (g_count && (down & KEY_A)) {
             snprintf(out, outsz, "%s/%s", dir, g_roms[sel].file);
@@ -451,7 +672,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
                 boxart_end();
                 return ROM_BROWSER_PICKED;
             }
-            if (ui_hit(touch.x, touch.y, UI_W / 2, UI_H - UI_FOOTER_H, UI_W / 2, UI_FOOTER_H)) {
+            if (ui_hit(touch.x, touch.y, g_foot_x[4], UI_H - UI_FOOTER_H, UI_W - g_foot_x[4], UI_FOOTER_H)) {
                 boxart_end();
                 return ROM_BROWSER_QUIT;
             }
@@ -539,10 +760,14 @@ bool rom_browser_error(const char *path)
     ui_rrect(16, 57, UI_W - 32, 112, 10, UI_CARD, UI_CARD_BOT);
     ui_text(UI_W / 2, ui_text_y(UI_SMALL, 76), UI_SMALL, UI_TEXT_DIM, UI_CENTER, "Could not start");
     ui_text_fit(UI_W / 2, ui_text_y(UI_TITLE, 100), UI_TITLE, UI_TEXT, UI_CENTER, UI_W - 56, g_loaded_title);
-    ui_text(UI_W / 2, ui_text_y(UI_SMALL, 128), UI_SMALL, UI_TEXT_DIM, UI_CENTER,
-            "The file could not be read, is not an N64 ROM,");
-    ui_text(UI_W / 2, ui_text_y(UI_SMALL, 146), UI_SMALL, UI_TEXT_DIM, UI_CENTER,
-            "or does not fit in memory.");
+    const char *why = core_host_load_error(); /* two lines, "|" between them */
+    if (!why)
+        why = "The file could not be read, is not an N64 ROM,|or does not fit in memory.";
+    char line1[80];
+    snprintf(line1, sizeof(line1), "%.*s", (int)strcspn(why, "|"), why);
+    ui_text(UI_W / 2, ui_text_y(UI_SMALL, 128), UI_SMALL, UI_TEXT_DIM, UI_CENTER, line1);
+    if (strchr(why, '|'))
+        ui_text(UI_W / 2, ui_text_y(UI_SMALL, 146), UI_SMALL, UI_TEXT_DIM, UI_CENTER, strchr(why, '|') + 1);
     ui_footer_begin();
     ui_footer_button(8, UI_GLYPH_A, "Game list", false);
     ui_footer_button(UI_W - 8, NULL, "START  Quit", true);

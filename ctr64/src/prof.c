@@ -342,6 +342,15 @@ FILE *prof_stats_stream(void)
     return g_stats_stream;
 }
 
+/* the program ends on an error (crash.c): waits at most 2 s for the writer */
+void prof_abandon(void)
+{
+    if (!g_thread || threadGetCurrent() == g_thread)
+        return;
+    g_quit = true;
+    threadJoin(g_thread, 2000000000LL);
+}
+
 void prof_end(void)
 {
     if (!g_file)

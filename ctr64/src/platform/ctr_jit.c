@@ -3,6 +3,8 @@
  * then invalidate the local I-cache using Luma's kernel-stack callback (0x80).
  * No application VA is submitted to a remote I-cache maintenance worker.
  */
+#include <malloc.h>
+#include <unistd.h>
 #include <3ds.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -787,11 +789,13 @@ void ctr_jit_init(void *base, unsigned int size)
             fclose(js);
         }
     }
-    {   /* 32-bit register mode (new_dynarec.c ctr64_r32_*), on by default again in 0.9.7 after a
-         * clean fuzz run and A/B tests; dev switch nor32.txt: off */
+    {   /* dev switch r32.txt: 32-bit register mode (new_dynarec.c ctr64_r32_*). Off by default: correct
+         * but no faster on a New 3DS (oot, sm64, bt: +-1%), and games that keep mixing 64-bit values in
+         * fail its entry check 40-80 thousand times a second (Conker -14% VI/s, ff6, Indiana Jones and
+         * DK64 -6 to -8%) */
         extern int ctr64_r32_on;
-        FILE *r32 = fopen("sdmc:/3ds/ctr64/nor32.txt", "r");
-        ctr64_r32_on = r32 == NULL;
+        FILE *r32 = fopen("sdmc:/3ds/ctr64/r32.txt", "r");
+        ctr64_r32_on = r32 != NULL;
         if (r32)
             fclose(r32);
     }
@@ -878,4 +882,40 @@ void ctr_jit_init(void *base, unsigned int size)
         g_line_flush = line_flush_selftest(base);
     DebugMessage(M64MSG_INFO, "%s cache maintenance: %s", JIT_BUILD,
                  g_line_flush ? "core-local by line" : "kernel D-cache flush + whole I-cache");
+}
+
+/* The copy of a game's first code goes to the SD card while the game runs (new_dynarec.c ctr64_pc_snapshot): on
+ * the lowest priority, so only while core 0 has nothing else to do. */
+static Thread g_writer;
+static void (*g_writer_fn)(void);
+static void writer_main(void *arg)
+{
+    (void)arg;
+    g_writer_fn();
+}
+void ctr_jit_writer_wait(void)
+{
+    if (!g_writer)
+        return;
+    threadJoin(g_writer, U64_MAX);
+    threadFree(g_writer);
+    g_writer = NULL;
+}
+int ctr_jit_writer_start(void (*fn)(void))
+{
+    ctr_jit_writer_wait();
+    g_writer_fn = fn;
+    g_writer = threadCreate(writer_main, NULL, 16 * 1024, 0x3F, 0, false);
+    return g_writer != NULL;
+}
+void ctr_jit_writer_nap(void)
+{
+    svcSleepThread(1000000LL);
+}
+/* whether the heap has this much and 3 MB more (for a few seconds), without the reserve (main.c) */
+int ctr_jit_heap_room(unsigned bytes)
+{
+    extern char *fake_heap_end;
+    const struct mallinfo mi = mallinfo();
+    return (u64)mi.fordblks + (u32)(fake_heap_end - (char *)sbrk(0)) >= (u64)bytes + 3u * 1024 * 1024;
 }

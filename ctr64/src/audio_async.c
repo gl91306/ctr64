@@ -48,11 +48,16 @@ unsigned ctr64_alist_copy_len;
 
 extern unsigned ctr64_gfx_wait_ticks; /* gfx_async.c: CPU-side waiting, for the stats */
 
+extern bool ctr64_lockstep; /* lockstep.c */
+extern void ctr64_jitter(int who);
+
 static void worker(void *arg)
 {
     (void)arg;
     extern void ctr64_vfp_runfast(int who); /* main.c: VFP RunFast, per thread */
     ctr64_vfp_runfast(2);
+    extern void crash_install_thread(void); /* crash.c */
+    crash_install_thread();
     for (;;) {
         LightLock_Lock(&g_lock);
         while (g_got == g_put && !g_quit)
@@ -64,6 +69,7 @@ static void worker(void *arg)
         memcpy(g_imem, g_next_imem, sizeof(g_imem));
         ctr64_alist_copy_len = g_alist_len;
         ctr64_alist_copy = g_alist_len ? g_alist : NULL;
+        ctr64_jitter(2);
         ctr64_hle_audio_run();
         ctr64_alist_copy = NULL;
         LightLock_Lock(&g_lock);
@@ -165,7 +171,10 @@ void ctr64_audio_debug(FILE *f)
 bool ctr64_audio_thread_off; /* development: <data dir>/noaudiothread.txt (core_host.c) */
 bool ctr64_audio_task_start(const unsigned char *dmem, const unsigned char *imem)
 {
-    if (!g_settings.threaded_video || !g_settings.threaded_audio || ctr64_audio_thread_off || !start())
+    /* Lockstep (multiplayer): inline, so that what the task writes is in RDRAM at the same emulated moment on
+     * every console. A game may look at it before the task is reported done (1080 Snowboarding does, while
+     * it builds the next audio list: two consoles went apart by a few cycles). */
+    if (!g_settings.threaded_video || !g_settings.threaded_audio || ctr64_audio_thread_off || ctr64_lockstep || !start())
         return false;
     wait_done(); /* the RSP runs one task at a time; this one is a precaution */
     if (!g_set_up) {
@@ -210,7 +219,7 @@ void ctr64_audio_finish(void)
 unsigned ctr64_audio_step(void)
 {
     const unsigned vi = g_dev.vi.delay ? g_dev.vi.delay : 780000;
-    return vi / 64;
+    return ctr64_lockstep ? vi / 8 : vi / 64; /* lockstep.c; also the inline task's length then */
 }
 
 /* the program ends on an error (crash.c): waits at most 2 s for the thread */

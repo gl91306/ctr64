@@ -1,4 +1,5 @@
 #include "rom_title.h"
+#include "dd_disk.h"
 
 #include <ctype.h>
 #include <stdint.h>
@@ -283,6 +284,16 @@ static bool internal_name_matches(const unsigned char *h, const char *names)
     return false;
 }
 
+/* Both Ocarina of Time games on the GameCube disc call themselves revision 15; h: a ROM header, big endian */
+static bool is_master_quest(const unsigned char *h)
+{
+    static const unsigned char crc[][4] = {{0xF0, 0x34, 0x00, 0x1A}, {0x1D, 0x41, 0x36, 0xF3}, {0xF4, 0x3B, 0x45, 0xBA}};
+    for (unsigned i = 0; i < sizeof(crc) / sizeof(crc[0]); i++)
+        if (!memcmp(h + 0x10, crc[i], 4))
+            return true;
+    return false;
+}
+
 void rom_title_from_header(const unsigned char hdr[64], const char *file, char *title, size_t tn, char *tags, size_t gn)
 {
     unsigned char h[64];
@@ -318,6 +329,15 @@ void rom_title_from_header(const unsigned char hdr[64], const char *file, char *
             }
             snprintf(title, tn, "%s", k_games[i].title);
             const char *r = region_name((char)h[0x3E]);
+            if (is_master_quest(h)) {
+                snprintf(title, tn, "The Legend of Zelda: Master Quest"); /* the whole name does not fit the list */
+                snprintf(tags, gn, "%s", r ? r : "");
+                return;
+            }
+            if (!strcmp(id, "ZL") && h[0x3F] == 15 && r) {
+                snprintf(tags, gn, "%s, GameCube", r);
+                return;
+            }
             if (h[0x3F] && r)
                 snprintf(tags, gn, "%s, Rev %d", r, h[0x3F]);
             else if (r)
@@ -335,6 +355,96 @@ void rom_title_from_header(const unsigned char hdr[64], const char *file, char *
     }
 }
 
+/* iQue games (China) have an empty header: no name, no ID, no checksums. The first three
+ * instructions of the game (ROM 0x1000: where its memory to clear starts and how much) differ in all
+ * of them. The IDs are the cartridge's with region C, which no cartridge has: for the box art. */
+static const struct {
+    uint32_t code[3];
+    char id[5];
+} k_ique[] = {
+    {{0x3c088004, 0x35086980, 0x34099720}, "NAFC"}, /* Animal Crossing */
+    {{0x3c088007, 0x3508f7e0, 0x3c09000d}, "NRZC"}, /* Custom Robo */
+    {{0x3c088001, 0x350818e0, 0x3c090001}, "NN6C"}, /* Dr. Mario 64 */
+    {{0x3c08800d, 0x3508c090, 0x3c090002}, "NMXC"}, /* Excitebike 64 */
+    {{0x3c08800c, 0x3508b4c0, 0x3c090002}, "NFZC"}, /* F-Zero X */
+    {{0x3c08800f, 0x35083b50, 0x3c09000a}, "NKTC"}, /* Mario Kart 64 */
+    {{0x3c08800a, 0x25089170, 0x3c090004}, "NMQC"}, /* Paper Mario */
+    {{0x3c088007, 0x25089140, 0x3c090004}, "NGUC"}, /* Sin and Punishment */
+    {{0x3c08800d, 0x3508c6f0, 0x3c090009}, "NFXC"}, /* Star Fox 64 */
+    {{0x3c088031, 0x3508f1b0, 0x3c090003}, "NSMC"}, /* Super Mario 64 */
+    {{0x3c088004, 0x35080950, 0x3c090006}, "NALC"}, /* Super Smash Bros. */
+    {{0x3c088000, 0x3508aba0, 0x340984a0}, "NZLC"}, /* Ocarina of Time, China */
+    {{0x3c088000, 0x3508a640, 0x340984b0}, "NZLC"}, /* Ocarina of Time, Taiwan */
+    {{0x3c08800e, 0x3508e3d0, 0x3c09000e}, "NWRC"}, /* Wave Race 64 */
+    {{0x3c08800c, 0x35086160, 0x3c090006}, "NYSC"}, /* Yoshi's Story */
+};
+
+/* a byte of the ROM file at i, whatever its byte order (first: the file's first byte) */
+static int ordered(int first, int i)
+{
+    return first == 0x37 ? i ^ 1 : first == 0x40 ? i ^ 3 : i;
+}
+
+static const char *ique_id(const unsigned char h[64], const unsigned char code[12])
+{
+    for (int i = 0x20; i < 64; i++)
+        if (h[i])
+            return NULL;
+    uint32_t c[3] = {0, 0, 0};
+    for (int i = 0; i < 12; i++)
+        c[i / 4] = c[i / 4] << 8 | code[ordered(h[0], i)];
+    for (unsigned i = 0; i < sizeof(k_ique) / sizeof(k_ique[0]); i++)
+        if (!memcmp(c, k_ique[i].code, sizeof(c)))
+            return k_ique[i].id;
+    return NULL;
+}
+
+/* 64DD disks: the code in their disk ID. Two have none of their own; their game's first instructions
+ * (block 24) tell which they are, the ID here is for the box art. */
+static const struct {
+    char id[5];
+    uint32_t code[2];
+    const char *title;
+} k_disks[] = {
+    {"D64J", {0x3c08804b, 0x3c090003}, "Super Mario 64: Disk Version"},
+    {"DMPT", {0x3c08800e, 0x3c090005}, "Mario Artist: Paint Studio (Beta)"},
+    {"DEZA", {0}, "Dezaemon DD"},
+    {"DKDJ", {0}, "Doshin the Giant"},
+    {"DKIJ", {0}, "Doshin the Giant (Demo)"},
+    {"DKKJ", {0}, "Doshin the Giant: Tinkling Toddler Liberation Front!"},
+    {"DMBJ", {0}, "Mario Artist: Communication Kit"},
+    {"DMGJ", {0}, "Mario Artist: Polygon Studio"},
+    {"DMPJ", {0}, "Mario Artist: Paint Studio"},
+    {"DMTJ", {0}, "Mario Artist: Talent Studio"},
+    {"DPGJ", {0}, "Japan Pro Golf Tour 64"},
+    {"DRDJ", {0}, "Randnet Disk"},
+    {"DSCJ", {0}, "SimCity 64"},
+    {"EFZJ", {0}, "F-Zero X: Expansion Kit"},
+};
+
+/* the disk's title (NULL: not a known one); its ID and version to info */
+static const char *disk_title(const char *path, DdInfo *info)
+{
+    unsigned char b[8] = {0};
+    uint32_t code[2];
+    const bool named = dd_read_info(path, info) && info->id[0] && strcmp(info->id, "TEST");
+    FILE *f = named ? NULL : fopen(path, "rb");
+    if (f) {
+        if (fseek(f, 24 * 0x4D08, SEEK_SET) || fread(b, 1, sizeof(b), f) != sizeof(b))
+            memset(b, 0, sizeof(b));
+        fclose(f);
+    }
+    for (int i = 0; i < 2; i++)
+        code[i] = (uint32_t)b[i * 4] << 24 | b[i * 4 + 1] << 16 | b[i * 4 + 2] << 8 | b[i * 4 + 3];
+    for (unsigned i = 0; i < sizeof(k_disks) / sizeof(k_disks[0]); i++)
+        if (named ? !memcmp(info->id, k_disks[i].id, 3) && !k_disks[i].code[0]
+                  : k_disks[i].code[0] && !memcmp(code, k_disks[i].code, sizeof(code))) {
+            snprintf(info->id, sizeof(info->id), "%s", named ? info->id : k_disks[i].id);
+            return k_disks[i].title;
+        }
+    return NULL;
+}
+
 void rom_title_read(const char *path, char *title, size_t tn, char *tags, size_t gn)
 {
     rom_title_read_id(path, title, tn, tags, gn, NULL);
@@ -342,13 +452,39 @@ void rom_title_read(const char *path, char *title, size_t tn, char *tags, size_t
 
 void rom_title_read_id(const char *path, char *title, size_t tn, char *tags, size_t gn, char id[5])
 {
-    unsigned char h[64] = {0};
+    unsigned char h[64] = {0}, code[12];
+    const char *ique = NULL;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
+    if (dd_is_disk_name(base)) {
+        char t[24] = "";
+        DdInfo info;
+        const char *known = disk_title(path, &info);
+        if (known) {
+            snprintf(title, tn, "%s", known);
+            snprintf(tags, gn, info.id[3] == 'J' && info.version ? "64DD, Rev %d" : "64DD", info.version);
+            if (id)
+                snprintf(id, 5, "%s", info.id);
+            return;
+        }
+        if (!from_file(base, title, tn, t, sizeof(t))) {
+            snprintf(title, tn, "%s", base);
+            char *dot = strrchr(title, '.'); /* a long name was cut before it */
+            if (dot)
+                *dot = 0;
+        }
+        snprintf(tags, gn, "64DD%s%s", t[0] ? ", " : "", t);
+        if (id)
+            snprintf(id, 5, "%s", info.id);
+        return;
+    }
     FILE *f = fopen(path, "rb");
     if (f) {
         if (fread(h, 1, sizeof(h), f) != sizeof(h))
             memset(h, 0, sizeof(h));
+        if (id && !h[0x3B] && !h[0x3C] && !h[0x3D] && !fseek(f, 0x1000, SEEK_SET) &&
+            fread(code, 1, sizeof(code), f) == sizeof(code))
+            ique = ique_id(h, code);
         fclose(f);
     }
     rom_title_from_header(h, base, title, tn, tags, gn);
@@ -367,5 +503,9 @@ void rom_title_read_id(const char *path, char *title, size_t tn, char *tags, siz
         id[4] = 0;
         if (!id[0] || !id[1] || !id[2] || !id[3])
             id[0] = 0;
+        if (ique)
+            snprintf(id, 5, "%s", ique);
+        else if (is_master_quest(k) && id[3] != 'J')
+            id[2] = 'M'; /* CZME, NZMP: a cover of its own (boxart.c) */
     }
 }

@@ -338,6 +338,21 @@ void decode(u64 mux, u32 cycle_type, u32 cc[2][4], u32 ac[2][4], int &ncycles)
         ac[1][i] = fix1(a1[i]);
     }
     ncycles = equal ? 1 : 2;
+    if (equal) {
+        /* the same formula in both cycles: what the RDP shows is the second one, where the two texels have
+         * changed places. Top Gear Hyper Bike blends its ground tiles so ((T0 - T1) * shade + T1, twice):
+         * with the first cycle's reading grass and gravel were the wrong way round. */
+        bool t0 = false, t1 = false, comb = false;
+        for (int i = 0; i < 4; i++) {
+            t0 |= c0[i] == G_GCI_TEXEL0 || c0[i] == G_GCI_TEXEL0_ALPHA || a0[i] == G_GCI_TEXEL0_ALPHA;
+            t1 |= c0[i] == G_GCI_TEXEL1 || c0[i] == G_GCI_TEXEL1_ALPHA || a0[i] == G_GCI_TEXEL1_ALPHA;
+            comb |= c0[i] == G_GCI_COMBINED || c0[i] == G_GCI_COMBINED_ALPHA || a0[i] == G_GCI_COMBINED;
+        }
+        if (t0 && t1 && !comb) {
+            memcpy(cc[0], cc[1], sizeof(cc[0]));
+            memcpy(ac[0], ac[1], sizeof(ac[0]));
+        }
+    }
 }
 
 void encode_arg(const Arg &x, bool alpha_channel, int stage, int cycle2_first, u8 &src, u8 &op, bool &comb_buf)

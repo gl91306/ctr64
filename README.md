@@ -9,8 +9,8 @@ Basically this project is mupen64plus-next + gliden64 ported to the 3ds with a c
 <p align="center"><img src="docs/screenshots/hero.png" alt="Super Mario 64 on the top screen, the pause menu on the bottom screen" width="400"></p>
 
 - **New 3DS / New 2DS XL**: what ive tested on. The CPU emulation, video and audio run on the separate
-  cores. Of 304 games tested with 0.9.5, 283 run at full speed in both a menu and a gameplay
-  scene, and none crashed; anti-aliasing (2×) is optional. Every game's status and speed are in the
+  cores. Of 362 games tested with 0.9.7, 350 run at full speed in both a menu and a gameplay
+  scene; anti-aliasing (2×) is optional. Every game's status and speed are in the
   [compatibility list](ctr64/COMPATIBILITY.md). Games
   over about 48 MB (Conker's Bad Fur Day, Resident Evil 2, some ROM hacks) are read from the SD card
   while they run, as on the Old 3DS below.
@@ -29,7 +29,7 @@ Basically this project is mupen64plus-next + gliden64 ported to the 3ds with a c
 - For sound: `sdmc:/3ds/dspfirm.cdc`, dumped from your own console with
   [DSP1](https://github.com/zoogie/DSP1) (most CFW setups already have it). Without it the games run
   silently. You should have this tho if you installed luma3ds correctly.
-- ROMs in `.z64`, `.n64` or `.v64` format.
+- ROMs in `.z64`, `.n64` or `.v64` format. Chinese iQue Player games work too. 64DD disks (`.ndd`) also work, see [64DD disks](#64dd-disks).
 
 ## Install
 
@@ -65,7 +65,7 @@ making that folder, it creates it (and the other folders) for you.
 
 ```
 sdmc:/3ds/dspfirm.cdc              DSP firmware (sound)
-sdmc:/3ds/ctr64/roms/              your games (.z64 / .n64 / .v64)
+sdmc:/3ds/ctr64/roms/              your games (.z64 / .n64 / .v64 / .ndd)
 sdmc:/3ds/ctr64/saves/<ROM>.srm    in-game saves (EEPROM, SRAM, FlashRAM, Controller Pak)
 sdmc:/3ds/ctr64/states/<ROM>.stateN  save states, slots 0-9
 sdmc:/3ds/ctr64/settings.txt       settings and button mapping (written by the menu)
@@ -87,7 +87,12 @@ both ways (the name must match the ROM's file name).
 
 The **game list** shows the game titles. Tap a game to select it and tap it again (or press **A**) to start it.
 Up/down moves one game, **D-pad left/right** jumps to the first game of the previous/next letter
-(handy with a lot of games; the Circle Pad just moves one game whichever way you push it); **X** opens the settings, **Y** switches dark mode on or off; **START** quits.
+(handy with a lot of games; the Circle Pad just moves one game whichever way you push it); **L** picks a random game; **X** opens the settings, **Y** switches dark mode on or off; **START** quits.
+
+**Games on the HOME Menu** (ctr64 installed as a CIA): select a game and press **SELECT**, then **Add**. The game
+gets its own icon with its box art and name, and opening it starts the game directly. **SELECT** on the same game
+lets you update the icon (after changing the box art, for example) or remove it. The icon only points to the game:
+keep the ROM where it is, and keep ctr64 installed.
 
 The top screen shows the box art of the selected game. **Video > Box art carousel** chooses
 Horizontal (default) or Vertical scrolling. Both loop smoothly between the last and first game.
@@ -162,6 +167,36 @@ Widescreen geometry updates when gameplay resumes. Anti-aliasing and frame buffe
 take effect when a game starts. A changed
 value turns orange, and a banner offers **Restart** (X), which starts the same game again with
 the new settings (CIA; with the .3dsx, start ctr64 again).
+
+### 64DD disks
+
+Put the disk (`.ndd`) in `sdmc:/3ds/ctr64/roms/` like any other game, and the 64DD IPL ROM (4 MB,
+the Japanese v1.2 works best) in `sdmc:/3ds/ctr64/system/`. Any file name with "64DD" or "IPL" in it is found.
+
+- Disks that extend a cartridge (F-Zero X Expansion Kit, Dezaemon DD) also need that game's
+  Japanese ROM in the `roms` folder, with its normal name. ctr64 plugs it in by itself,
+  and the cartridge's own save is used, like on the real console.
+- What a game writes to its disk goes to `sdmc:/3ds/ctr64/saves/<disk>.ddsave`. The `.ndd` file
+  itself never changes.
+- Prototype disks made for development drives need the 64DD Tool IPL ROM instead.
+- To swap disks while playing (the Kyojin no Doshin expansion asks for the first disk), open the pause
+  menu and pick **Change disk**.
+
+### Playing together (multiplayer)
+
+Two to four 3DS consoles can play a game's multiplayer mode together, each on its own screen.
+
+- Every console needs the same version of ctr64 and the same ROM, and all have to be on the same Wi-Fi network.
+- In the game list, select the game and press **R** (or touch **Link**). One player picks **Host**, the others
+  pick **Join**. When everybody is there, the host presses **Start**.
+- The host is controller 1, the others are 2 to 4 in the order they joined. Then play as if you were all
+  sitting at one N64: pick the multiplayer mode in the game's own menu.
+- The host's save is used. The other players' saves are not touched.
+- Opening the pause menu pauses the game for everybody. Save states, reset and changing disks are off while
+  playing together. If a player leaves, the game ends for all.
+- The game runs as fast as the slowest console and the Wi-Fi allow: sit close to the router, and with an Old
+  3DS in the group expect its speed.
+- 64DD games don't work in multiplayer.
 
 ## Your own box art and borders (ROM hacks)
 

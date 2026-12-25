@@ -1,18 +1,23 @@
 #include "menu.h"
 
 #include <3ds.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "audio_ndsp.h"
 #include "border.h"
 #include "boxart.h"
 #include "core_host.h"
+#include "dd_disk.h"
+#include "netplay.h"
 #include "remote.h"
 #include "rom_browser.h"
+#include "rom_title.h"
 #include "settings.h"
 #include "control_map.h"
 #include "video.h"
@@ -198,6 +203,12 @@ void menu_set_stats(const MenuStats *s)
     g_stats_dirty = true;
 }
 
+void menu_running_redraw(void)
+{
+    g_running_drawn = false;
+    g_stats_dirty = true;
+}
+
 void menu_draw_running(void)
 {
     if (!g_running_drawn)
@@ -220,9 +231,9 @@ bool menu_running_touched(u32 down)
 
 /* ---- the menu: pages of widgets ------------------------------------------------------------------ */
 
-typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS } Page;
+typedef enum { PAGE_MAIN, PAGE_AUDIO, PAGE_VIDEO, PAGE_CONTROLS, PAGE_DISK } Page;
 
-enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_COUNT };
+enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_AUDIO, M_VIDEO, M_CONTROLS, M_RESET, M_GAME_LIST, M_EXIT, M_DISK, M_COUNT };
 enum { A_VOLUME, A_SOUND, A_VRU, A_COUNT };
 enum { V_FRAMESKIP, V_LIMIT, V_AA, V_WIDE, V_3D, V_FILTER, V_SCANLINES, V_SCANLINE_DIR, V_GAME_SCREEN, V_ASPECT, V_BORDER, V_CAROUSEL, V_DARK, V_BOTTOM, V_FB_EMU, V_FB_COPY, V_THREADED, V_THREADED_AUDIO, V_PRECOMPILE,
        V_FAST_COMPILE, V_PROFILER, V_DEBUG, V_COUNT };
@@ -300,7 +311,53 @@ static int pad_input(int h)
     return PAD_DPAD;
 }
 
-static int list_count(Page p) { return p == PAGE_AUDIO ? A_COUNT : V_COUNT; }
+/* 64DD: the disk images in the folder of the one in the drive */
+#define MAX_DISKS 32 /* g_w */
+static struct {
+    char path[400], title[80];
+} g_disks[MAX_DISKS];
+static int g_ndisks;
+
+static bool disk_in(void) { return !g_no_game && core_host_disk_path(); }
+
+static int disk_cmp(const void *a, const void *b)
+{
+    return strcasecmp((const char *)a + sizeof(g_disks[0].path), (const char *)b + sizeof(g_disks[0].path));
+}
+
+/* returns the row of the disk in the drive */
+static int disks_scan(void)
+{
+    g_ndisks = 0;
+    const char *now = core_host_disk_path(), *slash = now ? strrchr(now, '/') : NULL;
+    if (!slash)
+        return 0;
+    char dir[400];
+    snprintf(dir, sizeof(dir), "%.*s", (int)(slash - now), now);
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    struct dirent *e;
+    while (g_ndisks < MAX_DISKS && (e = readdir(d))) {
+        if (e->d_name[0] == '.' || !dd_is_disk_name(e->d_name))
+            continue;
+        char tags[40];
+        ctr64_heartbeat++;
+        snprintf(g_disks[g_ndisks].path, sizeof(g_disks[0].path), "%s/%s", dir, e->d_name);
+        rom_title_read(g_disks[g_ndisks].path, g_disks[g_ndisks].title, sizeof(g_disks[0].title), tags, sizeof(tags));
+        g_ndisks++;
+    }
+    closedir(d);
+    qsort(g_disks, (size_t)g_ndisks, sizeof(g_disks[0]), disk_cmp);
+    for (int i = 0; i < g_ndisks; i++)
+        if (!strcasecmp(g_disks[i].path, now))
+            return i;
+    return 0;
+}
+
+static bool list_page(Page p) { return p == PAGE_AUDIO || p == PAGE_VIDEO || p == PAGE_DISK; }
+
+static int list_count(Page p) { return p == PAGE_AUDIO ? A_COUNT : p == PAGE_DISK ? g_ndisks : V_COUNT; }
 
 static void layout(void)
 {
@@ -315,6 +372,11 @@ static void layout(void)
             for (int c = 0; c < 3; c++)
                 g_w[rows[r][c]] = (Rect){(s16)(x + c * (w3 + gap)), (s16)y, (s16)w3, (s16)th};
         g_nw = M_COUNT;
+        g_w[M_DISK] = (Rect){0, 0, 0, 0};
+        if (disk_in()) { /* shares the Resume row */
+            g_w[M_RESUME].w = (s16)(2 * w3 + gap);
+            g_w[M_DISK] = (Rect){(s16)(x + 2 * (w3 + gap)), g_w[M_RESUME].y, (s16)w3, g_w[M_RESUME].h};
+        }
         if (g_no_game) {
             for (int i = 0; i < M_COUNT; i++)
                 g_w[i] = (Rect){0, 0, 0, 0};
@@ -535,6 +597,18 @@ static void draw_list_row(int i, bool sel)
 {
     const Rect r = g_w[i];
     card(r.x, r.y, r.w, r.h, 7, sel);
+    if (g_page == PAGE_DISK) {
+        const char *now = core_host_disk_path(), *slash = strrchr(g_disks[i].path, '/');
+        const bool in = now && !strcasecmp(now, g_disks[i].path);
+        /* two copies or versions under one title: the file name tells them apart */
+        const bool twin = (i > 0 && !strcmp(g_disks[i - 1].title, g_disks[i].title)) ||
+                          (i + 1 < g_ndisks && !strcmp(g_disks[i + 1].title, g_disks[i].title));
+        const char *v = in ? "Inserted" : twin && slash ? slash + 1 : "";
+        const int vw = v[0] ? ui_text_width(UI_SMALL, v) + 8 : 0;
+        ui_text_fit(r.x + 12, ui_text_y(UI_BODY, r.y + r.h / 2), UI_BODY, UI_TEXT, UI_LEFT, r.w - 24 - vw, g_disks[i].title);
+        ui_text(r.x + r.w - 12, ui_text_y(UI_SMALL, r.y + r.h / 2), UI_SMALL, in ? UI_VALUE : UI_TEXT_DIM, UI_RIGHT, v);
+        return;
+    }
     const char *label;
     char v[40];
     bool dim;
@@ -584,7 +658,7 @@ static void slot_arrow(int cx, int cy, int dir, bool sel)
 static void draw_main_tile(int i, bool sel)
 {
     static const char *const names[M_COUNT] = {"Resume",   "Save",  "Load",      "",     "Audio",
-                                               "Video",    "Controls", "Reset", "Game list", "Exit"};
+                                               "Video",    "Controls", "Reset", "Game list", "Exit", "Disk"};
     const Rect r = g_w[i];
     if (!r.w)
         return; /* not on this page (no game loaded) */
@@ -602,6 +676,13 @@ static void draw_main_tile(int i, bool sel)
         const UiMask *m = tile_icon(i, &top, &bot);
         ui_mask(m, r.x + r.w / 2 - m->w / 2, cy - 6 - m->h, UI_SEL);
         ui_text_fit(r.x + r.w / 2, ui_text_y(UI_BODY, cy + 12), UI_BODY, UI_TEXT, UI_CENTER, r.w - 8, names[i]);
+        return;
+    }
+    if (i == M_DISK) { /* a disk with its hub */
+        const int tw = ui_text_width(UI_BODY, "Change disk"), x0 = r.x + (r.w - 14 - 5 - tw) / 2;
+        ui_disk((float)x0 + 7, (float)cy, 7, UI_SEL);
+        ui_disk((float)x0 + 7, (float)cy, 2.5f, UI_WHITE);
+        ui_text_fit(x0 + 19, ui_text_y(UI_BODY, cy), UI_BODY, UI_TEXT, UI_LEFT, r.x + r.w - x0 - 21, "Change disk");
         return;
     }
     if (i == M_RESUME) {
@@ -839,6 +920,9 @@ static void draw_footer(void)
             if (!g_no_game)
                 FOOT(NULL, settings_game_controls_active() ? "START All" : "START Game", KEY_START);
         }
+    } else if (g_page == PAGE_DISK) {
+        FOOT(UI_GLYPH_A, "Insert", KEY_A);
+        FOOT(UI_GLYPH_B, "Back", KEY_B);
     } else {
         FOOT(UI_GLYPH_B, "Back", KEY_B);
         if (!g_status[0])
@@ -856,7 +940,7 @@ static void draw_footer(void)
 #define BANNER_H 30
 #define BANNER_Y (UI_H - UI_FOOTER_H - BANNER_H - 3)
 #define BANNER_BTN_W 74
-static bool can_relaunch(void) { return !envIsHomebrew(); }
+static bool can_relaunch(void) { return !envIsHomebrew() && !ctr64_net_players; }
 static bool banner_shown(void) { return g_page == PAGE_VIDEO && (fb_emulation_pending() || aa_excluded_here()); }
 static int banner_room(void) { return banner_shown() ? BANNER_H + 6 : 0; }
 
@@ -920,7 +1004,7 @@ static int list_max_scroll(void)
 
 static void draw_page(void)
 {
-    static const char *const titles[] = {NULL, "Audio", "Video", "Controls"};
+    static const char *const titles[] = {NULL, "Audio", "Video", "Controls", "Change disk"};
     layout();
     if (g_page == PAGE_MAIN) {
         ui_background(UI_HEADER_H, UI_H - UI_HEADER_H - UI_FOOTER_H);
@@ -965,6 +1049,15 @@ static void set_status(const char *fmt, ...)
     ui_present();
 }
 
+/* what would make this console's game another one than the other players' */
+static bool net_blocked(void)
+{
+    if (!ctr64_net_players)
+        return false;
+    set_status("Not while playing together");
+    return true;
+}
+
 static void cycle_map(int input, int dir)
 {
     int idx = 0;
@@ -981,6 +1074,8 @@ static bool change(int i, int dir)
 {
     Settings *s = &g_settings;
     switch (g_page) {
+    case PAGE_DISK:
+        return false;
     case PAGE_MAIN:
         if (i == M_SAVE || i == M_LOAD || i == M_SLOT) {
             g_slot = (g_slot + dir + 10) % 10;
@@ -993,6 +1088,8 @@ static bool change(int i, int dir)
             s->volume = s->volume < 0 ? 0 : s->volume > 100 ? 100 : s->volume;
         } else if (i == A_SOUND) {
             s->audio = !s->audio;
+        } else if (net_blocked()) {
+            return false;
         } else {
             s->vru_mode = (s->vru_mode + (dir ? dir : 1) + VRU_COUNT) % VRU_COUNT;
         }
@@ -1079,12 +1176,12 @@ static bool change(int i, int dir)
         } else if (i == V_BOTTOM) {
             s->bottom_screen = (s->bottom_screen + (dir ? dir : 1) + BOTTOM_COUNT) % BOTTOM_COUNT;
         } else if (i == V_FB_EMU) {
-            if (ctr64_legacy_layout())
+            if (ctr64_legacy_layout() || net_blocked())
                 return false;
             s->fb_emulation = !s->fb_emulation;
             settings_publish();
         } else if (i == V_FB_COPY) {
-            if (ctr64_legacy_layout())
+            if (ctr64_legacy_layout() || net_blocked())
                 return false;
             s->fb_copy += dir;
             if (s->fb_copy > FB_COPY_ASYNC)
@@ -1092,8 +1189,11 @@ static bool change(int i, int dir)
             if (s->fb_copy < FB_COPY_GAME)
                 s->fb_copy = FB_COPY_ASYNC;
             settings_publish();
-        } else if (i == V_THREADED)
+        } else if (i == V_THREADED) {
+            if (net_blocked()) /* it changes when display lists end */
+                return false;
             s->threaded_video = !s->threaded_video;
+        }
         else if (i == V_THREADED_AUDIO)
             s->threaded_audio = !s->threaded_audio;
         else if (i == V_PRECOMPILE)
@@ -1200,6 +1300,7 @@ static bool ask(const char *title, const char *line1, const char *line2, const c
     while (aptMainLoop()) {
         ctr64_heartbeat++;
         gspWaitForVBlank();
+        netplay_idle();
         u32 down, held, up;
         ui_scan(&down, &held, &up);
         ui_touch_update(&t, down, held, up);
@@ -1258,7 +1359,7 @@ static void go_page(Page p, int sel)
 
 static int widget_at(int x, int y)
 {
-    if ((g_page == PAGE_AUDIO || g_page == PAGE_VIDEO) && (y < LIST_Y || (banner_shown() && y >= BANNER_Y)))
+    if (list_page(g_page) && (y < LIST_Y || (banner_shown() && y >= BANNER_Y)))
         return -1;
     for (int i = 0; i < g_nw; i++) {
         const Rect r = g_w[i];
@@ -1320,6 +1421,7 @@ MenuResult menu_run(void)
     while ((alive = aptMainLoop())) {
         ctr64_heartbeat++;
         gspWaitForVBlank();
+        netplay_idle(); /* the other players hear from us */
         if (g_no_game) boxart_frame(); /* live carousel preview above the settings */
         if (!g_no_game && remote_pause_poll()) {
             result = MENU_GAME_LIST; /* the PC asked (ctr64remote.py endgame) */
@@ -1408,7 +1510,7 @@ MenuResult menu_run(void)
         }
 
         /* list pages: drag to scroll */
-        if ((g_page == PAGE_AUDIO || g_page == PAGE_VIDEO) && touch.dragging && touch.dy) {
+        if (list_page(g_page) && touch.dragging && touch.dy) {
             const int m = list_max_scroll();
             g_scroll -= touch.dy;
             g_scroll = g_scroll < 0 ? 0 : g_scroll > m ? m : g_scroll;
@@ -1432,6 +1534,8 @@ MenuResult menu_run(void)
                     } else {
                         down |= KEY_A;
                     }
+                } else if (g_page == PAGE_DISK) {
+                    down |= KEY_A;
                 } else if (g_page == PAGE_CONTROLS) {
                     if (was_sel)
                         down |= KEY_A;
@@ -1465,7 +1569,7 @@ MenuResult menu_run(void)
             after_change();
         }
         if (dy || dx) {
-            if (g_page == PAGE_AUDIO || g_page == PAGE_VIDEO) {
+            if (list_page(g_page)) {
                 if (dy)
                     select_widget((g_sel + dy + g_nw) % g_nw);
                 else if (change(g_sel, dx))
@@ -1474,7 +1578,9 @@ MenuResult menu_run(void)
                 change(M_SLOT, dx);
                 after_change();
             } else {
-                select_widget(spatial(g_sel, dx, dy));
+                /* the narrow disk button: nearer tiles below would win */
+                select_widget(g_page == PAGE_MAIN && g_sel == M_RESUME && dx > 0 && g_w[M_DISK].w ? M_DISK
+                                                                                             : spatial(g_sel, dx, dy));
             }
             continue;
         }
@@ -1519,7 +1625,10 @@ MenuResult menu_run(void)
         if (down & KEY_B) {
             if (g_page == PAGE_MAIN)
                 break;
-            go_page(PAGE_MAIN, g_page == PAGE_AUDIO ? M_AUDIO : g_page == PAGE_VIDEO ? M_VIDEO : M_CONTROLS);
+            go_page(PAGE_MAIN, g_page == PAGE_AUDIO   ? M_AUDIO
+                               : g_page == PAGE_VIDEO ? M_VIDEO
+                               : g_page == PAGE_DISK  ? M_DISK
+                                                      : M_CONTROLS);
             continue;
         }
         if (!(down & KEY_A))
@@ -1552,6 +1661,18 @@ MenuResult menu_run(void)
             }
             continue;
         }
+        if (g_page == PAGE_DISK) {
+            const char *now = core_host_disk_path();
+            if (now && !strcasecmp(now, g_disks[g_sel].path)) {
+                set_status("Already in the drive");
+                continue;
+            }
+            set_status("Changing the disk...");
+            if (core_host_change_disk(g_disks[g_sel].path))
+                goto done; /* the game has to run to see it */
+            set_status("Could not open this disk");
+            continue;
+        }
         if (g_page != PAGE_MAIN) {
             if (change(g_sel, 1))
                 after_change();
@@ -1560,6 +1681,14 @@ MenuResult menu_run(void)
         switch (g_sel) {
         case M_RESUME:
             goto done;
+        case M_DISK: {
+            if (net_blocked())
+                break;
+            const int row = disks_scan();
+            go_page(PAGE_DISK, 0);
+            select_widget(row); /* scrolls to it */
+            break;
+        }
         case M_AUDIO:
             go_page(PAGE_AUDIO, 0);
             break;
@@ -1574,6 +1703,8 @@ MenuResult menu_run(void)
             after_change();
             break;
         case M_SAVE: {
+            if (net_blocked())
+                break;
             char t[32];
             snprintf(t, sizeof(t), "Overwrite slot %d?", g_slot);
             if (core_host_state_exists(g_slot) && !ask(t, "The state saved in this slot is replaced", NULL, "Save"))
@@ -1584,6 +1715,8 @@ MenuResult menu_run(void)
             break;
         }
         case M_LOAD:
+            if (net_blocked())
+                break;
             if (!core_host_state_exists(g_slot)) {
                 set_status("Slot %d is empty", g_slot);
                 break;
@@ -1599,20 +1732,27 @@ MenuResult menu_run(void)
                 snprintf(g_status, sizeof(g_status), "Loaded slot %d", g_slot);
                 goto done;
             }
-            set_status("Loading slot %d FAILED", g_slot);
+            if (core_host_state_error())
+                set_status("%s", core_host_state_error());
+            else
+                set_status("Loading slot %d FAILED", g_slot);
             break;
         case M_RESET:
+            if (net_blocked())
+                break;
             if (!ask("Reset the game?", "Progress since your last save is lost", NULL, "Reset"))
                 break;
             core_host_reset();
             goto done;
         case M_GAME_LIST:
-            if (!ask("Back to the game list?", "Progress since your last save is lost", NULL, "Quit game"))
+            if (!ask("Back to the game list?", "Progress since your last save is lost",
+                     ctr64_net_players ? "The game ends for the others, too" : NULL, "Quit game"))
                 break;
             result = MENU_GAME_LIST;
             goto done;
         case M_EXIT:
-            if (!ask("Exit ctr64?", "Progress since your last save is lost", NULL, "Exit"))
+            if (!ask("Exit ctr64?", "Progress since your last save is lost",
+                     ctr64_net_players ? "The game ends for the others, too" : NULL, "Exit"))
                 break;
             result = MENU_EXIT;
             goto done;

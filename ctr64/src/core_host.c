@@ -17,6 +17,7 @@ extern char ctr64_rs_md5[33]; /* rom_stream.c */
 #include "prof.h"
 #include "rom_browser.h"
 #include "rom_stream.h"
+#include "dd_disk.h"
 #include "input_script.h"
 #include "libretro.h"
 #include "settings.h"
@@ -86,6 +87,9 @@ static struct {
     unsigned char *srm_shadow; /* save RAM as last written to the SD card */
     char rom_base[128];        /* ROM file name without extension, names saves and states */
     char rom_id[24];           /* header CRC1, CRC2 and country: names remembered-block lists */
+    char disk_path[400];       /* 64DD: the disk in the drive */
+    bool disk_game;            /* started from a disk: its states and save RAM keep the ".ndd" in their names */
+    int disk_wait;             /* ... VIs until it goes in */
     u32 menu_input; /* SELECT/touch edges seen by late controller sampling */
     bool input_blocked;        /* menu open: the game sees no buttons */
     bool input_release;        /* ... nor afterwards until all buttons are released */
@@ -422,7 +426,7 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
             held = input_state(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT,
                                RETRO_DEVICE_ID_ANALOG_Y) > 0x4000;
         } else if (g_input_script.loaded) {
-            held = input_script_state(ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0,
+            held = input_script_state(0, ctr64_vi_count + 1, RETRO_DEVICE_JOYPAD, 0,
                                       RETRO_DEVICE_ID_JOYPAD_L2) != 0;
         } else {
             held = !H.input_blocked && control_map_z(k, map_held(g_settings.map, IN_Z, k));
@@ -434,10 +438,11 @@ static int16_t input_state_normal(unsigned port, unsigned device, unsigned index
             return z ? (1 << RETRO_DEVICE_ID_JOYPAD_L2) : 0;
         return id == RETRO_DEVICE_ID_JOYPAD_L2 && z;
     }
-    if (port != 0)
-        return 0;
+    if (port != 0) /* players 2-4: scripts only (netplay hands its players over in input_plugin_compat.c) */
+        return port < 4 && g_input_scripts[port].loaded
+                   ? input_script_state((int)port, ctr64_vi_count + 1, device, index, id) : 0;
     if (g_input_script.loaded) /* <data dir>/inputs.txt replaces the pad (development aid) */
-        return input_script_state(ctr64_vi_count + 1, device, index, id);
+        return input_script_state(0, ctr64_vi_count + 1, device, index, id);
     if (H.input_blocked)
         return 0;
     if (H.input_release) { /* menu just closed: wait until the button that closed it is up */
@@ -540,6 +545,26 @@ const char *core_host_rom_id(void)
     return H.rom_id;
 }
 
+/* Development aid: <data dir>/ddswap.txt changes the 64DD disk at given VIs, one "<VI> <file.ndd>"
+ * per line (a file in the folder of the disk in the drive) */
+static struct { u32 vi; char file[96]; } g_swaps[8];
+static int g_swap_n, g_swap_next;
+
+static void swaps_load(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[160];
+    g_swap_n = g_swap_next = 0;
+    if (!f)
+        return;
+    while (g_swap_n < 8 && fgets(line, sizeof(line), f)) {
+        unsigned vi;
+        if (sscanf(line, "%u %95[^\r\n]", &vi, g_swaps[g_swap_n].file) == 2)
+            g_swaps[g_swap_n++].vi = vi;
+    }
+    fclose(f);
+}
+
 bool core_host_init(const char *data_dir)
 {
     char path[300];
@@ -595,9 +620,19 @@ bool core_host_init(const char *data_dir)
     snprintf(path, sizeof(path), "%s/options.txt", data_dir);
     load_user_options(path);
     snprintf(path, sizeof(path), "%s/inputs.txt", data_dir);
-    input_script_load(path);
+    input_script_load(0, path);
+    for (int p = 1; p < 4; p++) { /* inputs2.txt .. inputs4.txt: the other controllers */
+        snprintf(path, sizeof(path), "%s/inputs%d.txt", data_dir, p + 1);
+        input_script_load(p, path);
+    }
+    {
+        extern void ctr64_lockstep_init(const char *data_dir); /* lockstep.c: netdeterm.txt, jitter.txt */
+        ctr64_lockstep_init(data_dir);
+    }
     snprintf(path, sizeof(path), "%s/pokes.txt", data_dir);
     pokes_load(path);
+    snprintf(path, sizeof(path), "%s/ddswap.txt", data_dir);
+    swaps_load(path);
 
     retro_set_environment(environment);
     retro_set_video_refresh(video_refresh);
@@ -629,6 +664,36 @@ static void srm_path_for(const char *rom_path)
     strncat(H.srm_path, ".srm", sizeof(H.srm_path) - strlen(H.srm_path) - 1);
 }
 
+/* a scripted test run (exitafter.txt, inputs.txt, loadstate.st): the switch's name, else NULL */
+static const char *test_run(void)
+{
+    static const char *const test_files[] = {"exitafter.txt", "inputs.txt", "loadstate.st"};
+    for (unsigned i = 0; i < sizeof(test_files) / sizeof(test_files[0]); i++) {
+        char path[310];
+        snprintf(path, sizeof(path), "%s/%s", H.data_dir, test_files[i]);
+        FILE *t = fopen(path, "rb");
+        if (t) {
+            fclose(t);
+            return test_files[i];
+        }
+    }
+    return NULL;
+}
+
+unsigned char *core_host_save_ram(size_t *size)
+{
+    *size = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+    return retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+}
+
+void core_host_save_ram_borrowed(void)
+{
+    free(H.srm_shadow); /* without it srm_flush writes nothing */
+    H.srm_shadow = NULL;
+    if (H.log)
+        fprintf(H.log, "save RAM: player 1's, never written here\n");
+}
+
 static void srm_load(void)
 {
     unsigned char *mem = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
@@ -636,17 +701,23 @@ static void srm_load(void)
     if (!mem || !size)
         return;
     char tmp[310];
-    /* a scripted test run (exitafter.txt, inputs.txt, loadstate.st): starts without a save, the
-     * same every time, and never writes the player's (a loaded state brings its own save RAM) */
-    static const char *const test_files[] = {"exitafter.txt", "inputs.txt", "loadstate.st"};
-    for (unsigned i = 0; i < sizeof(test_files) / sizeof(test_files[0]); i++) {
-        snprintf(tmp, sizeof(tmp), "%s/%s", H.data_dir, test_files[i]);
-        FILE *t = fopen(tmp, "rb");
-        if (!t)
-            continue;
-        fclose(t);
-        if (H.log)
-            fprintf(H.log, "save RAM: test run (%s), %s neither read nor written\n", test_files[i], H.srm_path);
+    /* a test run starts without a save, the same every time, and never writes the player's (a
+     * loaded state brings its own save RAM) */
+    const char *const test = test_run();
+    if (test) {
+        /* testsave.txt: the run reads the save, to check a player's file, and still never writes it */
+        snprintf(tmp, sizeof(tmp), "%s/testsave.txt", H.data_dir);
+        FILE *with = fopen(tmp, "rb"), *save = with ? fopen(H.srm_path, "rb") : NULL;
+        const size_t got = save ? fread(mem, 1, size, save) : 0;
+        if (with)
+            fclose(with);
+        if (save)
+            fclose(save);
+        if (H.log && save)
+            fprintf(H.log, "save RAM: test run (%s), read %u bytes from %s, never written\n", test,
+                    (unsigned)got, H.srm_path);
+        else if (H.log)
+            fprintf(H.log, "save RAM: test run (%s), %s neither read nor written\n", test, H.srm_path);
         return;
     }
     snprintf(tmp, sizeof(tmp), "%s.tmp", H.srm_path);
@@ -742,6 +813,13 @@ static void srm_flush(bool sync)
     g_srm_ok = srm_write(true);
 }
 
+bool core_host_write_saves(void)
+{
+    srm_flush(true);
+    const bool disk = dd_flush(false);
+    return disk && (!H.srm_shadow || g_srm_ok);
+}
+
 static void rb_load(void);
 
 /* H.rom_id from the ROM header (any byte order): CRC1, CRC2 and the country code, the same for
@@ -779,7 +857,113 @@ static void rom_id_from_header(const unsigned char *d, long size)
 void ctr64_mem_prepare(long rom_bytes, const char *game_id);
 const char *ctr64_mem_reserve_state(void);
 
+static const char *g_load_error;
+
+const char *core_host_load_error(void)
+{
+    return g_load_error;
+}
+
+static bool load_rom(const char *rom_path, const char *disk_path, const DdInfo *disk);
+
+/* ---- changing the 64DD disk ---------------------------------------------------------------------- */
+
+#define DISK_OUT_VIS 60 /* games poll the drive: a second without a disk */
+
+/* <save dir>/<disk name>.ddsave; NULL in a test run (dev switch ddsave.txt: read and written there too) */
+static const char *ddsave_path(const char *disk_path, char *out, size_t n)
+{
+    if (test_run()) {
+        char sw[310];
+        snprintf(sw, sizeof(sw), "%s/ddsave.txt", H.data_dir);
+        FILE *f = fopen(sw, "r");
+        if (!f)
+            return NULL;
+        fclose(f);
+    }
+    const char *base = strrchr(disk_path, '/');
+    base = base ? base + 1 : disk_path;
+    const char *dot = strrchr(base, '.');
+    snprintf(out, n, "%s/%.*s.ddsave", H.save_dir, (int)(dot ? dot - base : (int)strlen(base)), base);
+    return out;
+}
+
+/* the disk file is exchanged; the drive is the caller's matter */
+static bool disk_exchange(const char *path)
+{
+    char save[310], old[400];
+    snprintf(old, sizeof(old), "%s", H.disk_path);
+    bool ok = dd_swap(path, ddsave_path(path, save, sizeof(save)));
+    if (ok && !ctr64_dd_check()) {
+        ok = false;
+        if (!dd_swap(old, ddsave_path(old, save, sizeof(save))))
+            ctr64_log_line("64DD: the old disk did not open again");
+    }
+    if (ok)
+        snprintf(H.disk_path, sizeof(H.disk_path), "%s", path);
+    if (H.log) {
+        fprintf(H.log, "64DD: change to %s at VI %u: %s\n", path, (unsigned)ctr64_vi_count, ok ? "ok" : "FAILED");
+        fflush(H.log);
+    }
+    return ok;
+}
+
+const char *core_host_disk_path(void)
+{
+    return H.loaded && ctr64_dd_active ? H.disk_path : NULL;
+}
+
+bool core_host_change_disk(const char *path)
+{
+    if (!core_host_disk_path() || !disk_exchange(path))
+        return false;
+    ctr64_dd_media(0);
+    H.disk_wait = DISK_OUT_VIS;
+    return true;
+}
+
+/* a 64DD disk: the drive's startup ROM (IPL) runs in place of a cartridge, or next to the one the
+ * disk extends */
+static bool load_disk(const char *disk_path)
+{
+    DdInfo info;
+    char ipl[400], cart[400], save[310];
+    if (!dd_read_info(disk_path, &info)) {
+        g_load_error = "The file is not a 64DD disk image|(.ndd, 62 MB).";
+        return false;
+    }
+    if (!dd_find_ipl(H.data_dir, disk_path, &info, ipl, sizeof(ipl))) {
+        g_load_error = info.development ? "Development disks need the 64DD Tool IPL ROM.|Copy it to sdmc:/3ds/ctr64/system"
+                                        : "64DD disks need the 64DD IPL ROM. Copy it|to sdmc:/3ds/ctr64/system";
+        return false;
+    }
+    srm_path_for(disk_path);
+    if (!dd_open(disk_path, ddsave_path(disk_path, save, sizeof(save))))
+        return false;
+    snprintf(H.disk_path, sizeof(H.disk_path), "%s", disk_path);
+    const bool with_cart = dd_find_cart(disk_path, &info, cart, sizeof(cart));
+    if (with_cart && !dd_load_ipl(ipl)) {
+        g_load_error = "Not enough memory for this disk|together with its cartridge.";
+        dd_close();
+        return false;
+    }
+    if (H.log)
+        fprintf(H.log, "64DD: disk %s version %d, IPL %s, cartridge %s\n", info.id[0] ? info.id : "without a code",
+                info.version, ipl, with_cart ? cart : "none");
+    if (load_rom(with_cart ? cart : ipl, disk_path, &info))
+        return true;
+    dd_close();
+    return false;
+}
+
 bool core_host_load(const char *rom_path)
+{
+    g_load_error = NULL;
+    H.disk_game = dd_is_disk_name(rom_path);
+    return H.disk_game ? load_disk(rom_path) : load_rom(rom_path, NULL, NULL);
+}
+
+static bool load_rom(const char *rom_path, const char *disk_path, const DdInfo *disk)
 {
     struct retro_game_info info;
     FILE *f = fopen(rom_path, "rb");
@@ -864,7 +1048,22 @@ bool core_host_load(const char *rom_path)
     info.size = size;
     /* Ownership of `data` passes to the core (see the __3DS__ branch in retro_load_game);
      * it frees the buffer once the ROM has been opened. */
+    if (disk && !ctr64_dd_cart && *(u8 *)data != 0x80) { /* the IPL: in the cartridge byte order */
+        u8 *p = data;
+        const int x = p[0] == 0x27 ? 1 : 3;
+        for (long i = 0; i + 3 < size; i += 4) {
+            const u8 w[4] = {p[i], p[i + 1], p[i + 2], p[i + 3]};
+            for (int k = 0; k < 4; k++)
+                p[i + k] = w[k ^ x];
+        }
+    }
     rom_id_from_header(data, size);
+    if (disk) {
+        if (disk->id[0])
+            snprintf(H.rom_id, sizeof(H.rom_id), "64DD-%s", disk->id);
+        else
+            snprintf(H.rom_id, sizeof(H.rom_id), "64DD");
+    }
     {
         extern unsigned int ctr64_game_starts; /* core_compat/gln64_ctr.c: per-game choices (pica_ContextImpl) */
         ctr64_game_starts++;
@@ -904,7 +1103,17 @@ bool core_host_load(const char *rom_path)
     }
 
     ctr64_time_mark("load: core loaded the game");
-    srm_path_for(rom_path);
+    srm_path_for(rom_path); /* with a disk: its cartridge's save, as on the console (F-Zero X's records) */
+    if (disk_path) {
+        char with[300];
+        snprintf(with, sizeof(with), "%s", H.srm_path);
+        srm_path_for(disk_path);
+        const size_t n = strlen(H.srm_path) - 4;
+        if (ctr64_dd_cart)
+            snprintf(H.srm_path, sizeof(H.srm_path), "%s", with);
+        else /* not the save of a cartridge game with the same file name */
+            snprintf(H.srm_path + n, sizeof(H.srm_path) - n, ".ndd.srm");
+    }
     srm_load();
     retro_get_system_av_info(&H.av);
     retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
@@ -1080,9 +1289,74 @@ static void refill_after_load(void)
     ctr64_fb_refill_all_from_rdram();
 }
 
+/* A state belongs to the disk it was made with: <state>.disk holds the file's name. The core would
+ * load it with any disk and leave the drive as it is */
+#define STATE_DISK_ID 16789831 /* of the disk's ID word in the state file (savestates.c) */
+
+static char g_state_error[200];
+
+const char *core_host_state_error(void)
+{
+    return g_state_error[0] ? g_state_error : NULL;
+}
+
+/* the state's own disk goes into the drive, if it is known and there */
+static bool state_disk(const char *path)
+{
+    char side[420], name[200] = "", disk[400];
+    snprintf(side, sizeof(side), "%s.disk", path);
+    FILE *f = fopen(side, "r");
+    if (!f)
+        return true;
+    if (fgets(name, sizeof(name), f))
+        name[strcspn(name, "\r\n")] = 0;
+    fclose(f);
+    const char *slash = strrchr(H.disk_path, '/');
+    if (name[0] && slash && strcasecmp(name, slash + 1)) {
+        snprintf(disk, sizeof(disk), "%.*s%s", (int)(slash + 1 - H.disk_path), H.disk_path, name);
+        if (!disk_exchange(disk)) {
+            snprintf(g_state_error, sizeof(g_state_error), "Needs the disk %s", name);
+            return false;
+        }
+    } else if (!H.disk_wait)
+        return true;
+    ctr64_dd_media(1); /* at once: the state brings the drive's registers */
+    H.disk_wait = 0;
+    return true;
+}
+
+/* the last check, with the state in memory: states without the .disk file (Windows build, older) */
+static bool state_disk_matches(const unsigned char *buf, long size)
+{
+    const long at = STATE_DISK_ID - STATE_RDRAM_SIZE - STATE_LUTS_SIZE; /* in the buffer without them */
+    if (!ctr64_dd_active || at + 4 > size || !memcmp(buf + at, ctr64_dd_head(NULL) + 14 * 232 * 85, 4))
+        return true;
+    snprintf(g_state_error, sizeof(g_state_error), "Made with another disk: change it first");
+    return false;
+}
+
+static bool load_state_data(const char *path);
+
 static bool load_state_file(const char *path)
 {
+    char disk[400];
+    snprintf(disk, sizeof(disk), "%s", H.disk_path);
+    if (load_state_data(path))
+        return true;
+    if (ctr64_dd_active && strcmp(disk, H.disk_path)) /* the state's disk went in, but the state did not load */
+        disk_exchange(disk);
+    return false;
+}
+
+static bool load_state_data(const char *path)
+{
+    g_state_error[0] = 0;
     ctr64_gfx_drain(); /* Core 2 must be idle before retro_unserialize overwrites RDRAM/state */
+    if (ctr64_dd_active && !state_disk(path)) {
+        if (H.log)
+            fprintf(H.log, "%s: not loaded (%s)\n", path, g_state_error);
+        return false;
+    }
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
@@ -1114,8 +1388,12 @@ static bool load_state_file(const char *path)
                 g_state_gz = gz;
                 g_state_fills = 0;
                 g_state_ok = true;
-                bool ok = retro_unserialize(buf, (size_t)(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE));
-                result = (!ok || !g_state_ok) ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
+                if (!state_disk_matches(buf, size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE)) {
+                    result = "not loaded, made with another disk";
+                } else {
+                    bool ok = retro_unserialize(buf, (size_t)(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE));
+                    result = (!ok || !g_state_ok) ? "FAILED" : g_state_fills != 3 ? "FAILED (unexpected layout)" : "loaded";
+                }
                 g_state_gz = NULL;
             }
             gzclose(gz);
@@ -1134,7 +1412,9 @@ static bool load_state_file(const char *path)
     unsigned char *buf = size > tail ? malloc(size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE) : NULL;
     if (buf && read_at(f, 0, buf, STATE_RDRAM) &&
         read_at(f, mid, buf + STATE_RDRAM, STATE_LUTS - mid) &&
-        read_at(f, tail, buf + STATE_RDRAM + (STATE_LUTS - mid), size - tail)) {
+        read_at(f, tail, buf + STATE_RDRAM + (STATE_LUTS - mid), size - tail) &&
+        (result = "not loaded, made with another disk",
+         state_disk_matches(buf, size - STATE_RDRAM_SIZE - STATE_LUTS_SIZE))) {
         g_state_file = f;
         g_state_fills = 0;
         g_state_ok = true;
@@ -1190,7 +1470,7 @@ void ctr64_state_put(const void *src, size_t bytes)
 
 static void state_path(int slot, char *out, size_t n)
 {
-    snprintf(out, n, "%s/states/%s.state%d", H.data_dir, H.rom_base, slot);
+    snprintf(out, n, "%s/states/%s%s.state%d", H.data_dir, H.rom_base, H.disk_game ? ".ndd" : "", slot);
 }
 
 void core_host_state_path(int slot, char *out, size_t n)
@@ -1228,6 +1508,10 @@ bool core_host_save_state(int slot)
         }
         return false;
     }
+    while (H.disk_wait) { /* a state with the disk in the drive */
+        ctr64_heartbeat++;
+        core_host_run_frame();
+    }
     state_path(slot, path, sizeof(path));
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     g_put_file = fopen(tmp, "wb");
@@ -1248,6 +1532,15 @@ bool core_host_save_state(int slot)
         g_put_ok = rename(tmp, path) == 0;
     } else {
         remove(tmp);
+    }
+    if (g_put_ok && ctr64_dd_active) { /* which disk (state_disk) */
+        const char *slash = strrchr(H.disk_path, '/');
+        snprintf(tmp, sizeof(tmp), "%s.disk", path);
+        FILE *f = fopen(tmp, "w");
+        if (f) {
+            fprintf(f, "%s\n", slash ? slash + 1 : H.disk_path);
+            fclose(f);
+        }
     }
     prof_mark("save state %d", slot);
     if (H.log) {
@@ -1286,12 +1579,25 @@ void core_host_run_frame(void)
     if (!H.loaded)
         return;
     retro_run();
+    if (H.disk_wait && !--H.disk_wait) {
+        ctr64_dd_media(1);
+        if (H.log)
+            fprintf(H.log, "64DD: disk in at VI %u\n", (unsigned)ctr64_vi_count);
+    }
+    if (g_swap_next < g_swap_n && ctr64_vi_count >= g_swaps[g_swap_next].vi && core_host_disk_path()) {
+        const char *slash = strrchr(H.disk_path, '/');
+        char disk[500];
+        snprintf(disk, sizeof(disk), "%.*s%s", slash ? (int)(slash + 1 - H.disk_path) : 0, H.disk_path,
+                 g_swaps[g_swap_next++].file);
+        core_host_change_disk(disk);
+    }
     if (++runs == 1)
         load_test_state();
     if (runs % 30 == 0)
         rom_stream_trim();
     if (runs % 60 == 0) {
         srm_flush(false);
+        dd_flush(true);
         if (runs % 1800 == 0 && H.log && rom_stream_report()[0]) {
             fputs(rom_stream_report(), H.log);
             fputc('\n', H.log);
@@ -1377,6 +1683,20 @@ void core_host_unload(void)
         extern void ctr64_statehash_dump(void); /* statehash.c: dev switch statehash.txt */
         ctr64_statehash_dump();
     }
+    {   /* dev switch ramdump.txt: the N64's memory at the end of the run (32-bit words swapped) */
+        char path[310];
+        snprintf(path, sizeof(path), "%s/ramdump.txt", H.data_dir);
+        FILE *want = fopen(path, "rb"), *f = NULL;
+        if (want) {
+            fclose(want);
+            snprintf(path, sizeof(path), "%s/frame_ram.bin", H.data_dir);
+            f = fopen(path, "wb");
+        }
+        if (f) {
+            fwrite(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM), 1, retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM), f);
+            fclose(f);
+        }
+    }
     srm_flush(true);
     core_host_rb_save();
     free(H.srm_shadow);
@@ -1403,6 +1723,14 @@ void core_host_unload(void)
     if (H.log && rom_stream_report()[0])
         fprintf(H.log, "%s\n", rom_stream_report());
     rom_stream_close();
+    if (ctr64_dd_active) {
+        char line[120];
+        dd_flush(false);
+        dd_stats(line, sizeof(line));
+        if (H.log)
+            fprintf(H.log, "%s\n", line);
+        dd_close();
+    }
     H.loaded = false;
 }
 

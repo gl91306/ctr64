@@ -37,8 +37,11 @@
 #include <poll.h>
 #include <zlib.h>
 
+#include "debug_crumb.h"
 #include "remote.h"
 #include "core_host.h"
+#include "home_icon.h"
+#include "rom_title.h"
 #include "pica/pica.h"
 #include "ui/ui.h"
 
@@ -156,8 +159,13 @@ static int put_file(int s, const char *path, u32 size, char *buf)
     int ok = f != NULL;
     while (size) {
         const u32 k = size > CHUNK ? CHUNK : size;
-        if (recv_all(s, buf, k))
+        if (recv_all(s, buf, k)) { /* the PC went away: half a file is worth nothing, and left open it blocks the next try */
+            if (f) {
+                fclose(f);
+                remove(path);
+            }
             return -2;
+        }
         if (ok && fwrite(buf, 1, k, f) != k)
             ok = 0;
         size -= k;
@@ -424,6 +432,104 @@ bool remote_active(void)
     return g_on;
 }
 
+/* ---- unattended runs ---- */
+/* The console started again, straight into this title (ns:s RebootSystem). A hang or the system's error
+ * screen needs a person otherwise: one night of tests was lost to a hang (2026-12-24). Dev CIAs need
+ * ns:s in their service list (tools/remote/devcia.ps1). */
+static volatile bool g_dying;
+static u64 g_reboot_tid; /* both got while all is well (remote_guard_start): afterwards the main thread */
+static Handle g_reboot_ns; /* may sit in an APT call for ever, with the lock this would need */
+static void reboot_note(const char *why, Result rq, Result ra)
+{
+    FILE *f = fopen("sdmc:/3ds/ctr64/hang.txt", "a");
+    if (f) {
+        fprintf(f, "%s | crumb %s | video %s | ns:s %08lx %08lx\n", why, ctr64_crumb ? ctr64_crumb : "?",
+                ctr64_gcrumb ? ctr64_gcrumb : "?", (unsigned long)rq, (unsigned long)ra);
+        fclose(f);
+    }
+}
+void ctr64_remote_note(const char *why)
+{
+    reboot_note(why, 0, 0);
+}
+void ctr64_remote_reboot(const char *why)
+{
+    if (!g_on)
+        return;
+    if (!g_reboot_ns || !g_reboot_tid) {
+        reboot_note(why, -1, -1); /* a CIA without ns:s, or started as a .3dsx */
+        return;
+    }
+    Result rq = 0, ra = 0;
+    for (int i = 0; i < 3; i++) {
+        u32 *cmd = getThreadCommandBuffer();
+        cmd[0] = IPC_MakeHeader(0x10, 6, 0);
+        cmd[1] = 1; /* launch a title after the reboot */
+        cmd[2] = (u32)g_reboot_tid;
+        cmd[3] = (u32)(g_reboot_tid >> 32);
+        cmd[4] = MEDIATYPE_SD;
+        cmd[5] = 0;
+        cmd[6] = 0;
+        rq = svcSendSyncRequest(g_reboot_ns);
+        ra = (Result)cmd[1];
+        if (R_SUCCEEDED(rq) && R_SUCCEEDED(ra))
+            break;
+        svcSleepThread(1000000000LL);
+    }
+    /* the reboot takes the console away; the note last, as a broken program may not get through fopen */
+    reboot_note(why, rq, ra);
+    svcSleepThread(g_dying ? 3000000000LL : 20000000000LL);
+    if (R_SUCCEEDED(rq) && R_SUCCEEDED(ra))
+        svcExitProcess(); /* accepted, but the console waits for this program to end */
+}
+
+void ctr64_remote_dying(void)
+{
+    g_dying = true;
+}
+
+static Thread g_guard;
+static LightEvent g_guard_stop;
+static void guard(void *arg)
+{
+    extern volatile u32 ctr64_heartbeat; /* main.c */
+    (void)arg;
+    u32 last = ctr64_heartbeat, stuck = 0, dying = 0;
+    while (LightEvent_WaitTimeout(&g_guard_stop, 1000000000LL)) {
+        stuck = ctr64_heartbeat == last ? stuck + 1 : 0;
+        last = ctr64_heartbeat;
+        if (g_dying && ++dying == 15)
+            ctr64_remote_reboot("the end after a crash hangs");
+        if (stuck == 90)
+            ctr64_remote_reboot("nothing moved for 90 s");
+    }
+}
+
+void remote_guard_start(void)
+{
+    if (!g_on || g_guard)
+        return;
+    if (!g_reboot_ns) {
+        if (envIsHomebrew() || R_FAILED(APT_GetProgramID(&g_reboot_tid)))
+            g_reboot_tid = 0;
+        if (R_FAILED(srvGetServiceHandle(&g_reboot_ns, "ns:s")))
+            g_reboot_ns = 0;
+        printf("remote: restart after a hang %s\n", g_reboot_ns && g_reboot_tid ? "ready" : "not possible");
+    }
+    LightEvent_Init(&g_guard_stop, RESET_STICKY);
+    g_guard = threadCreate(guard, NULL, 16 * 1024, 0x18, -2, false);
+}
+
+void remote_guard_stop(void)
+{
+    if (!g_guard)
+        return;
+    LightEvent_Signal(&g_guard_stop);
+    threadJoin(g_guard, U64_MAX);
+    threadFree(g_guard);
+    g_guard = NULL;
+}
+
 static void remote_pause_shutdown(void);
 RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
 {
@@ -433,7 +539,10 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
     g_soc_buf = (u32 *)memalign(0x1000, SOC_BUF_SIZE);
     if (!g_soc_buf || R_FAILED(socInit(g_soc_buf, SOC_BUF_SIZE))) {
         printf("remote: no network\n");
+        reboot_note("remote mode: no network", 0, 0);
+        g_on = false;
         free(g_soc_buf);
+        g_soc_buf = NULL;
         return REMOTE_QUIT;
     }
     char *buf = (char *)malloc(CHUNK);
@@ -445,6 +554,8 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (!buf || g_listen < 0 || bind(g_listen, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(g_listen, 1) < 0) {
         printf("remote: cannot listen (%d)\n", errno);
+        reboot_note("remote mode: cannot listen", errno, 0);
+        g_on = false;
         goto done;
     }
     {
@@ -459,10 +570,10 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
         socklen_t cl = sizeof(ca);
         const int wr = wait_readable(g_listen);
         if (wr) {
-            if (wr == -2) {
-                g_on = false;
-                action = REMOTE_QUIT;
-            }
+            if (wr != -2)
+                reboot_note("remote mode: the network went away", errno, 0);
+            g_on = false;
+            action = REMOTE_QUIT;
             break;
         }
         const int s = accept(g_listen, (struct sockaddr *)&ca, &cl);
@@ -516,6 +627,41 @@ RemoteAction remote_serve(const char *data_dir, char *rom, size_t cap)
                 reply(s, "OK");
                 action = REMOTE_RUN;
                 stop = true;
+            } else if (!strncmp(line, "ICON ", 5) && sscanf(line + 5, "%319[^\n]", path) == 1) {
+                /* a game's HOME Menu icon, without box art (home_icon.c) */
+                char title[80], tags[32], why[120] = "";
+                rom_title_read(path, title, sizeof(title), tags, sizeof(tags));
+                reply(s, home_icon_install(path, title, NULL, 0, 0, NULL, why, sizeof(why)) ? "OK" : "ERR %s", why);
+            } else if (!strncmp(line, "UNICON ", 7) && sscanf(line + 7, "%319[^\n]", path) == 1) {
+                char why[120] = "";
+                reply(s, home_icon_remove(path, why, sizeof(why)) ? "OK" : "ERR %s", why);
+            } else if (!strncmp(line, "TITLECODE ", 10)) { /* the .code of a system title, to the SD card */
+                const u64 id = strtoull(line + 10, NULL, 16);
+                const u32 where[4] = {(u32)id, (u32)(id >> 32), MEDIATYPE_NAND, 0};
+                const struct { u32 a[3]; char name[8]; } what = {{0, 0, 2}, ".code"};
+                Handle h = 0;
+                Result r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SAVEDATA_AND_CONTENT, (FS_Path){PATH_BINARY, 16, where},
+                                                   (FS_Path){PATH_BINARY, 20, &what}, FS_OPEN_READ, 0);
+                u64 size = 0, off = 0;
+                u32 got = 0;
+                FILE *o = R_SUCCEEDED(r) ? fopen("sdmc:/3ds/ctr64/title_code.bin", "wb") : NULL;
+                if (o)
+                    r = FSFILE_GetSize(h, &size);
+                u8 *buf = size && size < 0x1000000 ? malloc((size_t)size) : NULL; /* only whole reads: fs checks the hash */
+                if (buf && R_SUCCEEDED(r = FSFILE_Read(h, &got, 0, buf, (u32)size)))
+                    off = fwrite(buf, 1, got, o);
+                free(buf);
+                if (o)
+                    fclose(o);
+                if (h)
+                    FSFILE_Close(h);
+                reply(s, "%s %08lX %llu of %llu", R_SUCCEEDED(r) && size && off >= size ? "OK" : "ERR", r, off, size);
+            } else if (!strncmp(line, "LAUNCH ", 7)) { /* another title, e.g. such an icon's */
+                reply(s, "OK");
+                extern u64 ctr64_launch_title; /* main.c */
+                ctr64_launch_title = strtoull(line + 7, NULL, 16);
+                action = REMOTE_RELAUNCH;
+                stop = true;
             } else if (!strcmp(line, "RELAUNCH")) {
                 reply(s, "OK");
                 action = REMOTE_RELAUNCH;
@@ -545,6 +691,112 @@ done:
     return action;
 }
 
+
+/* ---- listener of the game list ---- */
+static u32 *g_lsoc;
+static int g_ll = -1;
+static volatile bool g_l_yield, g_l_up;
+static u64 g_l_next, g_l_input; /* ms */
+
+void remote_list_close(void)
+{
+    if (g_ll >= 0)
+        close(g_ll);
+    g_ll = -1;
+    if (g_lsoc) {
+        socExit();
+        free(g_lsoc);
+        g_lsoc = NULL;
+    }
+    g_l_up = false;
+}
+
+void remote_list_yield(bool on)
+{
+    g_l_yield = on;
+    __sync_synchronize();
+    for (int i = 0; on && g_l_up && i < 200; i++) /* the list closes it at its next frame */
+        svcSleepThread(10000000LL);
+}
+
+bool remote_list_poll(const char *data_dir, bool input)
+{
+    static int wanted = -1;
+    const u64 now = osGetTime();
+    if (wanted < 0)
+        wanted = remote_wanted(data_dir);
+    if (input || !g_l_input)
+        g_l_input = now;
+    if (!wanted)
+        return false;
+    if (g_l_yield) {
+        remote_list_close();
+        g_l_next = now + 1000;
+        return false;
+    }
+    if (g_ll < 0) { /* the network may need a while after a restart: tried again */
+        if (now < g_l_next)
+            return false;
+        g_l_next = now + 5000;
+        g_l_up = true; /* before the look at g_l_yield, which the other thread sets before it looks here */
+        __sync_synchronize();
+        if (g_l_yield) {
+            g_l_up = false;
+            return false;
+        }
+        g_lsoc = (u32 *)memalign(0x1000, 0x40000);
+        if (!g_lsoc || R_FAILED(socInit(g_lsoc, 0x40000))) {
+            free(g_lsoc);
+            g_lsoc = NULL;
+            g_l_up = false;
+            return false;
+        }
+        g_ll = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_port = htons(REMOTE_PORT);
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (g_ll < 0 || bind(g_ll, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(g_ll, 1) < 0)
+            remote_list_close();
+        return false;
+    }
+    struct pollfd pf = {g_ll, POLLIN, 0};
+    const int r = poll(&pf, 1, 0);
+    if (r < 0 || (r > 0 && !(pf.revents & POLLIN))) {
+        remote_list_close(); /* the network went away */
+        return false;
+    }
+    if (r == 0)
+        return false;
+    struct sockaddr_in ca;
+    socklen_t cl = sizeof(ca);
+    const int s = accept(g_ll, (struct sockaddr *)&ca, &cl);
+    if (s < 0) {
+        remote_list_close();
+        return false;
+    }
+    char line[64] = "";
+    struct pollfd pc = {s, POLLIN, 0};
+    if (poll(&pc, 1, 500) > 0) {
+        const ssize_t k = recv(s, line, sizeof(line) - 1, 0);
+        line[k > 0 ? k : 0] = 0;
+        line[strcspn(line, "\r\n")] = 0;
+    }
+    bool enter = false;
+    if (!strcmp(line, "PING")) {
+        reply(s, "OK ctr64 list");
+    } else if (!strcmp(line, "REMOTE")) {
+        enter = now - g_l_input > 20000;
+        reply(s, enter ? "OK" : "ERR somebody is using the game list");
+    } else if (line[0]) {
+        reply(s, "ERR in the game list (REMOTE enters remote mode)");
+    }
+    close(s);
+    if (enter)
+        remote_list_close();
+    return enter;
+}
 
 /* ---- in-game listener (pause menu of a remote run) ---- */
 

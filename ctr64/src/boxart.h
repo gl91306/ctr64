@@ -25,5 +25,8 @@ void boxart_select(int index, int direction);
 void boxart_redraw(void);
 /* draws the top screen when something changed (call once per frame) */
 void boxart_frame(void);
+/* the picture of a game: tex is 256 x 256 RGBA5551 (GPU layout), the picture *w x *h at its top left.
+ * false: no box art on the SD card */
+bool boxart_picture(int index, unsigned short *tex, int *w, int *h);
 /* stops the threads and frees the textures and the network (before a game starts) */
 void boxart_end(void);

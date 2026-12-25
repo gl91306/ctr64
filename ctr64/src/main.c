@@ -16,6 +16,7 @@
 
 #include "audio_ndsp.h"
 #include "border.h"
+#include "netplay_ui.h"
 #include "core_host.h"
 #include "crash.h"
 #include "debug_crumb.h"
@@ -583,6 +584,15 @@ void ctr64_time_flush(void)
     g_timing_len = 0;
 }
 
+static Thread g_wd;
+/* the program ends on an error (crash.c) */
+void ctr64_watchdog_abandon(void)
+{
+    g_watchdog_quit = true; /* looked at every second */
+    if (g_wd && threadGetCurrent() != g_wd)
+        threadJoin(g_wd, 2000000000LL);
+}
+
 /* Higher-priority thread on the app core: if the main loop stops advancing, report the last
  * breadcrumb (debug_crumb.h) on the bottom screen. */
 static void watchdog(void *arg)
@@ -599,7 +609,8 @@ static void watchdog(void *arg)
                     fprintf(g_stats, "stall %lus at: %s | video: %s | called from %p %p\n", stuck,
                             ctr64_crumb ? ctr64_crumb : "?", ctr64_gcrumb ? ctr64_gcrumb : "?", ctr64_gret[0],
                             ctr64_gret[1]);
-                    if (stuck == 10) { /* DEV hang diagnosis: once per real hang (loads stall ~3 s) */
+                    extern unsigned ctr64_video_frames;
+                    if (stuck == 10 && ctr64_video_frames) { /* DEV hang diagnosis: once per real hang (loads stall ~3 s) */
                         fprintf(g_stats, "memory: reserve %s; segments (phys):", ctr64_mem_reserve_state());
                         for (int k = 0; k < XSEG_MAX; k++)
                             if (g_xseg[k].bytes)
@@ -610,7 +621,7 @@ static void watchdog(void *arg)
                         mkdir(DATA_DIR "/hang", 0777);
                         pica_debug_dump(g_stats, DATA_DIR "/hang", false);
                     }
-                    if (stuck == 12)
+                    if (stuck == 12 && ctr64_video_frames)
                         pica_debug_dump(g_stats, DATA_DIR "/hang", true);
                     extern void ctr64_audio_debug(FILE *f); /* audio_async.c */
                     ctr64_audio_debug(g_stats);
@@ -762,6 +773,11 @@ static void run_game(void)
     g_halfspeed = hs != NULL;
     if (hs)
         fclose(hs);
+    extern bool ctr64_always_behind; /* frameskip.c */
+    FILE *bh = fopen(DATA_DIR "/behind.txt", "r");
+    ctr64_always_behind = bh != NULL;
+    if (bh)
+        fclose(bh);
     FILE *pf = fopen(DATA_DIR "/prof.txt", "r");
     g_prof_file = pf != NULL;
     if (pf)
@@ -845,6 +861,18 @@ static void run_game(void)
             extern int ctr64_fast_compile, ctr64_fast_compile_dev, ctr64_bg_want;
             ctr64_bg_want = g_settings.remember_blocks;
             ctr64_fast_compile = ctr64_fast_compile_dev >= 0 ? ctr64_fast_compile_dev : g_settings.fast_compile ? 15 : 0;
+        }
+        {
+            extern void ctr64_jitter(int who); /* lockstep.c: jitter.txt */
+            ctr64_jitter(0);
+        }
+        if (netplay_vi() == NET_LOST) {
+            extern void ctr64_log_line(const char *line);
+            if (netplay_error())
+                ctr64_log_line(netplay_error()); /* the other player is gone */
+            if (!aptShouldClose())
+                g_quit = MENU_GAME_LIST;
+            break;
         }
         core_host_run_frame();
         {
@@ -1432,7 +1460,8 @@ static void apt_hook(APT_HookType hook, void *param)
 static void crash_extra(FILE *f)
 {
     extern unsigned ctr64_video_frames;
-    fprintf(f, "n64 pc %08lx, VI %u, game loaded %d\n", (u32)*r4300_pc(&g_dev.r4300), ctr64_video_frames,
+    /* before a game's first frame the core has no CPU state to point at (NULL): the report crashed itself */
+    fprintf(f, "n64 pc %08lx, VI %u, game loaded %d\n", ctr64_video_frames ? (u32)*r4300_pc(&g_dev.r4300) : 0, ctr64_video_frames,
             ctr64_heartbeat != 0);
 }
 
@@ -1572,6 +1601,9 @@ bool ctr64_sim_o3ds(void)
     return g_sim_o3ds;
 }
 
+#ifdef CTR64_REMOTE
+u64 ctr64_launch_title; /* remote.c LAUNCH: the title to open when ctr64 closes */
+#endif
 /* DEV ONLY - remove: the app's thread count (resource limit) appended to threads.txt */
 int main(void)
 {
@@ -1677,7 +1709,13 @@ int main(void)
     while (choice != ROM_BROWSER_PICKED && !remote_restart) {
         ctr64_time_mark("game list opens");
         choice = gpu_test ? ROM_BROWSER_GPU_TEST : rom_browser_pick(ROM_DIR, rom, sizeof(rom));
+        remote_list_close();
         if (choice == ROM_BROWSER_REMOTE) {
+            ui_background(0, UI_H); /* the text console does not show over the list */
+            ui_header("Remote mode", NULL);
+            ui_text(UI_W / 2, ui_text_y(UI_TITLE, 100), UI_TITLE, UI_TEXT, UI_CENTER, "Waiting for the PC");
+            ui_text(UI_W / 2, ui_text_y(UI_SMALL, 128), UI_SMALL, UI_TEXT_DIM, UI_CENTER, "START goes back to the game list.");
+            ui_present();
             const RemoteAction ra = remote_serve(DATA_DIR, rom, sizeof(rom));
             if (ra == REMOTE_RUN)
                 choice = ROM_BROWSER_PICKED;
@@ -1693,6 +1731,7 @@ int main(void)
         gpu_test_run();
     } else if (choice == ROM_BROWSER_PICKED) {
         ctr64_time_mark("game picked");
+        remote_guard_start(); /* remote tests only */
         rom_browser_loading(rom);
         core_host_init(DATA_DIR);
         ctr64_time_mark("core ready");
@@ -1707,6 +1746,7 @@ int main(void)
         video_set_wide(want_wide);
         video_set_game_screen(g_settings.bottom_game);
         ui_set_screen(g_settings.bottom_game ? GFX_TOP : GFX_BOTTOM);
+        const bool net = netplay_wanted(DATA_DIR); /* netplay.txt */
         if (core_host_load(rom)) {
             s32 prio = 0x30;
             svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -1722,7 +1762,7 @@ int main(void)
             ctr64_time_mark("menu ready");
             static aptHookCookie apt_cookie;
             aptHook(&apt_cookie, apt_hook, NULL);
-            Thread wd = threadCreate(watchdog, NULL, 4096, prio - 4, -2, false);
+            Thread wd = g_wd = threadCreate(watchdog, NULL, 4096, prio - 4, -2, false);
             {   /* core.log: the app's thread budget (on hardware thread creation has failed after
                  * many launches - C860180C - until a power cycle) */
                 extern void ctr64_log_line(const char *line);
@@ -1744,12 +1784,28 @@ int main(void)
                 core_host_flush_log();
             }
             ctr64_time_mark("game starts");
-            run_game();
+            netplay_wait_ui(netplay_ui_wait);
+            if (!net) {
+                run_game();
+            } else if (netplay_begin(DATA_DIR, netplay_ui_lobby)) {
+                run_game();
+                netplay_end();
+                netplay_ui_error();
+            } else {
+                extern void ctr64_log_line(const char *line);
+                if (netplay_error())
+                    ctr64_log_line(netplay_error());
+                netplay_ui_error();
+                if (!aptShouldClose()) /* else closed from the HOME Menu while it waited */
+                    g_quit = MENU_GAME_LIST;
+            }
+            rom_browser_check_saves();
             aptUnhook(&apt_cookie);
             ctr64_time_mark("game left");
             g_watchdog_quit = true;
             if (wd) {
                 threadJoin(wd, U64_MAX);
+                g_wd = NULL;
                 threadFree(wd);
             }
             prof_end(); /* closes the statistics stream too */
@@ -1800,8 +1856,13 @@ int main(void)
 #endif
     if (to_list && !envIsHomebrew() && !big)
         aptSetChainloaderToSelf();
+#ifdef CTR64_REMOTE
+    if (ctr64_launch_title)
+        aptSetChainloader(ctr64_launch_title, MEDIATYPE_SD);
+#endif
     pica_wait_idle();
     video_exit();
+    remote_guard_stop();
     ctr64_time_mark("exit");
     ctr64_time_flush();
 #ifdef CTR64_O3DS_BIG

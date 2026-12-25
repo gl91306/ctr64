@@ -36,10 +36,16 @@ add_executable(ctr64
   src/vru.c
   src/vru_rec.c
   src/vru_model.S
+  src/home_icon.c
+  src/home_icon_data.S
   src/jpg.c
   src/rom_title.c
   src/rom_stream.c
+  src/dd_disk.c
   src/statehash.c
+  src/lockstep.c
+  src/netplay.c
+  src/netplay_ui.c
   src/ui/ui.c
   src/video.c
   src/pica/pica.c
@@ -110,7 +116,7 @@ endif()
 
 # Release version: here, in the CIA's title version (makerom -ver, scripts/build-3ds.ps1) and
 # shown on the game list and in core.log.
-set(CTR64_VERSION "0.9.6")
+set(CTR64_VERSION "0.9.7")
 target_compile_definitions(ctr64 PRIVATE CTR64_VERSION="${CTR64_VERSION}")
 
 ctr_generate_smdh(ctr64.smdh
@@ -125,3 +131,7 @@ ctr_create_3dsx(ctr64 SMDH ctr64.smdh)
 set_source_files_properties(src/vru_model.S PROPERTIES
   COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/vru_model.bin")
+# the title behind a game's HOME Menu icon (forwarder/build.py), .incbin-ed by src/home_icon_data.S
+set_source_files_properties(src/home_icon_data.S PROPERTIES
+  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/forwarder.bin")

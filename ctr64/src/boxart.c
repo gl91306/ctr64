@@ -36,12 +36,14 @@
 #include "settings.h"
 #include "net_roots.h"
 #include "pica/pica.h"
+#include "remote.h"
 #include "ui/boxart_names.h"
 #include "ui/ui.h"
 #include "video.h"
 
 #define ART_DIR "sdmc:/3ds/ctr64/boxart"
 #define URL_BASE "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_64/master/Named_Boxarts/"
+#define URL_BASE_DD "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_64DD/master/Named_Boxarts/"
 #define TEX 256
 #define TEX_BYTES (TEX * TEX * 2)
 #define MAX_GAMES 1000 /* as the game list (allocated while it is open) */
@@ -131,8 +133,52 @@ static float ring_delta(float index, float position)
 
 /* ---- names ------------------------------------------------------------------------------ */
 
+#define DD "64DD:"
+
+/* iQue games (IDs from rom_title.c). The collection has no picture of the Chinese release of three of
+ * them (its files of those names show the American or Japanese box, or the console): whole addresses. */
+static const struct {
+    char id[5];
+    const char *name;
+} k_own_art[] = {
+    {"CZME", "Legend of Zelda, The - Ocarina of Time - Master Quest (USA) (GameCube)"},
+    {"NZMP", "Legend of Zelda, The - Ocarina of Time - Master Quest (Europe) (GameCube)"},
+    {"NAFC", "https://www.iquebrew.org/images/e/e6/21041_E.jpg"},
+    {"NALC", "Rentiantang Mingxing Daluan Dou (China) (v5)"},
+    {"NFXC", "Xingji Huohu (China) (v4)"},
+    {"NFZC", "F-Zero X Weilai Saiche (China) (v3)"},
+    {"NGUC", "Zui yu Fa - Diqiu de Jicheng Zhe (China) (v3)"},
+    {"NKTC", "Mario Kadingche (China) (v4) (iQue)"},
+    {"NMQC", "Zhi Pian Mario (China) (iQue)"},
+    {"NMXC", "https://www.iquebrew.org/images/c/cf/Poster_51021.jpg"},
+    {"NN6C", "https://www.iquebrew.org/images/a/ae/B_61019.jpg"},
+    {"NRZC", "Zuhe Jiqiren (China) (v3)"},
+    {"NSMC", "Shen You Mario (China) (iQue)"},
+    {"NWRC", "Shuishang Motuo (China) (v4)"},
+    {"NYSC", "Yaoxi Gushi (China)"},
+    {"NZLC", "Saierda Chuanshuo - Shiguang zhi Di (China) (v4)"},
+    /* 64DD disks (IDs from rom_title.c), in a collection of their own */
+    {"D64J", DD "Super Mario 64 - Disk Version (Japan) (Proto)"},
+    {"DEZA", DD "Dezaemon DD (Japan) (Proto) (Expansion)"},
+    {"DKDJ", DD "Kyojin no Doshin 1 (Japan)"},
+    {"DKIJ", DD "Kyojin no Doshin (Japan) (Demo) (Kiosk)"},
+    {"DKKJ", DD "Kyojin no Doshin - Kaihou Sensen Chibikko Chikko Daishuugou (Japan)"},
+    {"DMBJ", DD "Mario Artist - Communication Kit (Japan)"},
+    {"DMGJ", DD "Mario Artist - Polygon Studio (Japan)"},
+    {"DMPJ", DD "Mario Artist - Paint Studio (Japan)"},
+    {"DMPT", DD "Mario Artist - Paint Studio (Japan) (Beta) (1999-02-11)"},
+    {"DMTJ", DD "Mario Artist - Talent Studio (Japan)"},
+    {"DPGJ", DD "Nihon Pro Golf Tour 64 (Japan)"},
+    {"DRDJ", DD "Randnet Disk (Japan)"},
+    {"DSCJ", DD "SimCity 64 (Japan)"},
+    {"EFZJ", DD "F-Zero X - Expansion Kit (Japan)"},
+};
+
 static const char *table_name(const char *id)
 {
+    for (unsigned i = 0; i < sizeof(k_own_art) / sizeof(k_own_art[0]); i++)
+        if (!memcmp(k_own_art[i].id, id, 4))
+            return k_own_art[i].name;
     int lo = 0, hi = (int)(sizeof(k_boxart_ids) / sizeof(k_boxart_ids[0])) - 1;
     while (lo <= hi) {
         const int mid = (lo + hi) / 2;
@@ -384,7 +430,14 @@ static int on_progress(void *user, curl_off_t dt, curl_off_t dn, curl_off_t ut, 
 
 static void url_for(char *out, size_t n, const char *name)
 {
-    size_t k = snprintf(out, n, "%s", URL_BASE);
+    if (!strncmp(name, "https://", 8)) { /* k_own_art */
+        snprintf(out, n, "%s", name);
+        return;
+    }
+    const bool dd = !strncmp(name, DD, sizeof(DD) - 1);
+    if (dd)
+        name += sizeof(DD) - 1;
+    size_t k = snprintf(out, n, "%s", dd ? URL_BASE_DD : URL_BASE);
     static const char hex[] = "0123456789ABCDEF";
     for (const unsigned char *s = (const unsigned char *)name; *s && k + 4 < n; s++) {
         if ((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || strchr("-_.~", *s))
@@ -657,7 +710,7 @@ static bool download_one(CURL *c, Art *a, Buf *b)
     char path[160];
     for (int i = 0; i < a->nnames && !B.quit; i++) {
         long code = fetch(c, a->names[i], b);
-        if (code == 200 && b->n > 8 && b->n < 300 && memcmp(b->p, "\x89PNG", 4)) {
+        if (code == 200 && b->n > 8 && b->n < 300 && memcmp(b->p, "\x89PNG", 4) && memcmp(b->p, "\xff\xd8", 2)) {
             /* a git symlink: GitHub serves the link text (the target's file name) */
             char target[300];
             memcpy(target, b->p, b->n);
@@ -675,7 +728,8 @@ static bool download_one(CURL *c, Art *a, Buf *b)
             return false;
         int w, h;
         const char *err;
-        u8 *rgba = png_decode(b->p, b->n, &w, &h, &B.quit, &err);
+        u8 *rgba = b->n > 2 && !memcmp(b->p, "\xff\xd8", 2) ? jpg_decode(b->p, b->n, &w, &h, &B.quit, &err)
+                                                          : png_decode(b->p, b->n, &w, &h, &B.quit, &err);
         if (!rgba && (!strcmp(err, "not a PNG") || !strcmp(err, "size not supported")))
             continue;
         snprintf(path, sizeof(path), ART_DIR "/%s.bin", a->key);
@@ -747,7 +801,8 @@ static void downloader_main(void *arg)
             }
             if (!soc) {
                 soc_buf = memalign(0x1000, SOC_BYTES);
-                const Result sr = soc_buf ? socInit(soc_buf, SOC_BYTES) : -1;
+                remote_list_yield(true);
+    const Result sr = soc_buf ? socInit(soc_buf, SOC_BYTES) : -1;
                 soc = R_SUCCEEDED(sr);
                 blog("socInit %08lx", (unsigned long)sr);
                 if (!soc) {
@@ -795,6 +850,7 @@ static void downloader_main(void *arg)
     if (soc)
         socExit();
     free(soc_buf);
+    remote_list_yield(false);
     if (ac)
         acExit();
 }
@@ -809,6 +865,36 @@ static int pool_take(void)
             return i;
         }
     return -1;
+}
+
+static bool read_art(const char *path, u16 *tex, u16 *w, u16 *h)
+{
+    FILE *f = fopen(path, "rb");
+    u32 hdr[4] = {0};
+    const bool ok = f && fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == FILE_MAGIC && hdr[2] == FILE_VERSION &&
+                    fread(tex, TEX_BYTES, 1, f) == 1;
+    if (f)
+        fclose(f);
+    *w = hdr[1] & 0xFFFF;
+    *h = hdr[1] >> 16;
+    return ok && *w >= 1 && *w <= TEX && *h >= 1 && *h <= TEX;
+}
+
+bool boxart_picture(int index, unsigned short *tex, int *w, int *h)
+{
+    if (!B.art || index < 0 || index >= B.n)
+        return false;
+    for (int user = 1; user >= 0; user--) { /* the user's own picture first */
+        char path[160];
+        u16 pw, ph;
+        art_path(path, sizeof(path), &B.art[index], user != 0);
+        if (read_art(path, tex, &pw, &ph)) {
+            *w = pw;
+            *h = ph;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void loader_main(void *arg)
@@ -837,14 +923,8 @@ static void loader_main(void *arg)
         Art *a = &B.art[best];
         const bool user = a->user;
         art_path(path, sizeof(path), a, user);
-        FILE *f = fopen(path, "rb");
-        u32 hdr[4] = {0};
-        bool ok = f && fread(hdr, sizeof(hdr), 1, f) == 1 && hdr[0] == FILE_MAGIC && hdr[2] == FILE_VERSION &&
-                  fread(B.pool[slot], TEX_BYTES, 1, f) == 1;
-        if (f)
-            fclose(f);
-        const u16 w = hdr[1] & 0xFFFF, h = hdr[1] >> 16;
-        ok = ok && w >= 1 && w <= TEX && h >= 1 && h <= TEX;
+        u16 w, h;
+        const bool ok = read_art(path, B.pool[slot], &w, &h);
         if (ok)
             GSPGPU_FlushDataCache(B.pool[slot], TEX_BYTES);
         LightLock_Lock(&B.lock);

@@ -57,6 +57,7 @@ typedef struct {
     Regs in, out;
     u64 start; /* system tick when queued */
     u64 done;  /* system tick when the worker finished it */
+    unsigned cmd; /* its place in the queue (g_put) */
 } DlResult;
 
 #define QUEUE 6
@@ -161,11 +162,39 @@ static void list_rewritten(void)
     __atomic_store_n(&ctr64_gfx_infloop_seen, true, __ATOMIC_RELEASE);
     ctr64_log_line("video thread: the game reuses its display list memory early; tasks end when read from now on");
 }
+extern bool ctr64_lockstep; /* lockstep.c */
+extern unsigned ctr64_lockstep_rdp;
+extern void ctr64_jitter(int who);
+
+/* A picture the CPU paints itself, without the RDP (Namco Museum 64's menu, every frame anew, into the
+ * buffer on the screen): the worker reads it from RDRAM at the VI, and by then the CPU emulation was
+ * already painting the next one: the menu showed without its logo or half of its entries. So after such a
+ * picture the CPU waits at the VI until the next one is read (w_update_screen). */
+static unsigned g_screens_put, g_screens_got;              /* updateScreen calls: queued, begun by the worker */
+static volatile unsigned g_screen_read, g_screen_cfb;      /* the last one that needs RDRAM no more; that read a picture */
+static bool g_in_screen;                                   /* worker */
+static void screen_read(void)
+{
+    LightLock_Lock(&g_lock);
+    __atomic_store_n(&g_screen_read, g_screens_got, __ATOMIC_RELEASE);
+    CondVar_Broadcast(&g_changed);
+    LightLock_Unlock(&g_lock);
+}
+void ctr64_gfx_picture_read(void) /* GLideN64 RDRAMtoColorBuffer.cpp: a picture has been taken from RDRAM */
+{
+    if (!g_in_screen || !g_running || threadGetCurrent() != g_thread)
+        return;
+    __atomic_store_n(&g_screen_cfb, g_screens_got, __ATOMIC_RELEASE);
+    screen_read();
+}
+
 static void worker(void *arg)
 {
     (void)arg;
     extern void ctr64_vfp_runfast(int who); /* main.c: VFP RunFast, per thread */
     ctr64_vfp_runfast(1);
+    extern void crash_install_thread(void); /* crash.c */
+    crash_install_thread();
     for (;;) {
         LightLock_Lock(&g_lock);
         const u64 t_idle = svcGetSystemTick();
@@ -200,9 +229,18 @@ static void worker(void *arg)
         ctr64_dl_len = c->kind == C_DLIST ? c->dl_len : 0;
         ctr64_dl_x = c->dl_x;
         ctr64_dl_nx = c->kind == C_DLIST && c->dl_len ? c->dl_nx : 0;
+        ctr64_jitter(1);
+        if (c->kind == C_SCREEN) {
+            g_screens_got++;
+            g_in_screen = true;
+        }
         run(c->kind);
+        if (g_in_screen) {
+            g_in_screen = false;
+            screen_read();
+        }
         ctr64_dl_len = ctr64_dl_nx = 0;
-        if (c->kind == C_DLIST && c->dl_len &&
+        if (c->kind == C_DLIST && c->dl_len && !ctr64_lockstep && /* lockstep: ctr64_gfx_dlist_finish */
             memcmp(c->dl, (const unsigned char *)g_dev.rdram.dram + c->dl_from, c->dl_len))
             list_rewritten();
         ctr64_gfx_worker_ticks[c->kind == C_DLIST ? 1 : 2] += (unsigned)(svcGetSystemTick() - t_run);
@@ -249,6 +287,7 @@ static bool start_worker(void)
     LightLock_Init(&g_lock);
     CondVar_Init(&g_changed);
     g_put = g_got = g_dlists_put = g_dlists_got = g_dlists_taken = 0;
+    g_screens_put = g_screens_got = g_screen_read = g_screen_cfb = 0;
     g_thread = threadCreate(worker, NULL, 256 * 1024, prio - 1, core, false);
     g_running = g_thread != NULL;
     if (!g_running && core == 2 && ctr64_core1_ready() && !ctr64_sim_o3ds()) {
@@ -411,6 +450,10 @@ void ctr64_gfx_before_dma(unsigned start, unsigned len)
         }
         s1 = __atomic_load_n(&g_wrote_seq, __ATOMIC_ACQUIRE);
     } while (s0 != s1);
+    /* lockstep: the range may not be known yet (the worker has not got to its first clear), and
+     * then it is chance which of the two is written last */
+    if (ctr64_lockstep && len > 0x2000)
+        hit = true;
     if (hit) {
         ctr64_gfx_dma_waits++;
         ctr64_gfx_drain();
@@ -483,8 +526,13 @@ static int span_cmp(const void *a, const void *b)
     const Span *x = a, *y = b;
     return x->from < y->from ? -1 : x->from > y->from;
 }
-/* walks the list at [from, from + len) and what it calls; fills s[1..] (s[0] is the list itself) */
-static unsigned walk_sublists(unsigned from, unsigned len, Span *s)
+/* GLideN64 (RSP.cpp), while the worker is idle: where a list waiting in a branch to itself goes on (the
+ * places it returns to, then its own; their number, 0: a new list) and the segment table */
+extern unsigned ctr64_dl_resume(unsigned *pc, unsigned *segments);
+/* walks the list at [from, from + len) and what it calls; fills s[1..] (s[0] is the list itself).
+ * all (a streamed list in lockstep): from where the worker will start, and on through every branch, up to
+ * the end or a branch to itself */
+static unsigned walk_sublists(unsigned from, unsigned len, Span *s, bool all)
 {
     const u32 *ram = (const u32 *)g_dev.rdram.dram;
     unsigned n = 1, budget = SUB_MAX_CMDS, sp = 0, stack[18], half1 = 0;
@@ -504,6 +552,16 @@ static unsigned walk_sublists(unsigned from, unsigned len, Span *s)
     const unsigned op_half1 = ex2 ? 0xE1 : 0xB4, op_bz = ex2 ? 0x04 : 0xB0;
     unsigned pc = from, run = from;
     bool top = true; /* in the task's own list (already copied) */
+    if (all) {
+        unsigned at[18];
+        const unsigned k = ctr64_dl_resume(at, g_walk_seg);
+        for (unsigned i = 0; i < k; i++) {
+            pc = run = at[i] & 0x7FFFF8;
+            top = pc >= s[0].from && pc < s[0].end;
+            if (i + 1 < k)
+                stack[sp++] = pc | (top ? 1u : 0u);
+        }
+    }
     memset(g_seen, 0, sizeof(g_seen));
     while (budget--) {
         if (pc + 8 > 0x800000 || (top && pc >= s[0].end))
@@ -529,12 +587,21 @@ static unsigned walk_sublists(unsigned from, unsigned len, Span *s)
         } else if (op == (ex2 ? 0xDDu : 0xAFu)) { /* a microcode load: stop */
             end = true;
         }
+        if (all && branch && target == pc) /* waits here */
+            break;
+        if (all && branch && target >= s[0].from && target < s[0].end && (!top || target > pc)) {
+            if (!top)
+                span_add(s, &n, run, pc + 8);
+            pc = run = target;
+            top = true;
+            continue;
+        }
         if (target && sp < 18 && !(target >= s[0].from && target < s[0].end) && !seen_add(target)) {
             if (!top)
                 span_add(s, &n, run, pc + 8);
             if (!branch)
                 stack[sp++] = (pc + 8) | (top ? 1u : 0u);
-            else if (top)
+            else if (top && !all)
                 break; /* the task's list goes on elsewhere: the rest as before */
             pc = run = target;
             top = false;
@@ -560,17 +627,36 @@ static unsigned walk_sublists(unsigned from, unsigned len, Span *s)
     return n;
 }
 
+/* The length of a list whose task gives none: up to its end command or a branch away. Resident Evil 2
+ * fills in 0 (the microcode does not use it), so its lists were read in place, where the game may already
+ * be writing new ones. 0: no end found. */
+static unsigned list_length(unsigned from)
+{
+    const u32 *ram = (const u32 *)g_dev.rdram.dram;
+    for (unsigned a = from; a + 8 <= 0x800000 && a < from + DL_MAX; a += 8) {
+        const u32 w0 = ram[a >> 2];
+        const unsigned op = w0 >> 24;
+        if (op == 0xDF || op == 0xB8 || ((op == 0xDE || op == 0x06) && ((w0 >> 16) & 0xFF) == 1))
+            return a + 8 - from;
+    }
+    return 0;
+}
+
 static void copy_list(Cmd *c)
 {
-    const unsigned from = *(unsigned *)(c->dmem + 0xFF0) & 0xFFFFF8, len = (*(unsigned *)(c->dmem + 0xFF4) + 7) & ~7u;
+    const unsigned from = *(unsigned *)(c->dmem + 0xFF0) & 0xFFFFF8;
+    unsigned len = (*(unsigned *)(c->dmem + 0xFF4) + 7) & ~7u;
+    if (!len)
+        len = list_length(from);
     c->dl_len = 0;
     c->dl_nx = 0;
-    const bool deep = g_deep_copy && !ctr64_gfx_self_branch;
+    const bool all = ctr64_lockstep && ctr64_gfx_stream;
+    const bool deep = all || (g_deep_copy && !ctr64_gfx_self_branch);
     if (ctr64_gfx_nodlcopy || (ctr64_gfx_stream && !deep) || !len || len > DL_MAX || from + len > 0x800000)
         return;
     if (deep) {
         static Span s[SPANS + 1];
-        const unsigned n = walk_sublists(from, len, s);
+        const unsigned n = walk_sublists(from, len, s, all);
         qsort(s + 1, n - 1, sizeof(Span), span_cmp); /* RSP.h looks them up by address */
         unsigned total = len;
         for (unsigned i = 1; i < n; i++)
@@ -633,6 +719,7 @@ static void enqueue(Kind kind)
         memcpy(c->imem, g_real_imem, sizeof(c->imem));
         copy_list(c);
         g_results[g_dlists_put % RESULTS].start = svcGetSystemTick();
+        g_results[g_dlists_put % RESULTS].cmd = g_put;
         g_dlists_put++;
     }
     LightLock_Lock(&g_lock);
@@ -664,6 +751,22 @@ static void run_inline(Kind kind, void (*fn)(void))
 
 /* ---- the core's side ---------------------------------------------------------------------------- */
 
+/* How long this console's display lists take from queued to drawn, in 1/16 VI: the longest of late.
+ * The consoles of a multiplayer game tell each other, and the longest is what a list takes in emulated
+ * time on all of them (netplay.c, ctr64_lockstep_rdp). */
+static unsigned g_list_ticks;
+static void list_took(u32 ticks)
+{
+    g_list_ticks -= g_list_ticks / 32;
+    if (ticks > g_list_ticks)
+        g_list_ticks = ticks;
+}
+
+unsigned ctr64_gfx_list_load(void)
+{
+    return g_list_ticks / (SYSCLOCK_ARM11 / 960);
+}
+
 /* the oldest queued display list: waits for it and applies its register changes; returns whether
  * it raised the RDP interrupt */
 bool ctr64_gfx_dlist_finish(void)
@@ -674,6 +777,14 @@ bool ctr64_gfx_dlist_finish(void)
     wait_for(&g_dlists_got, g_dlists_taken + 1, 0);
     const DlResult *res = &g_results[g_dlists_taken % RESULTS];
     g_dlists_taken++;
+    list_took((u32)(res->done - res->start));
+    if (ctr64_lockstep && g_put - res->cmd <= QUEUE) {
+        /* list_rewritten here, at a moment both consoles agree on; its command may be overwritten by
+         * now (many VI calls since), which is the same on both */
+        const Cmd *c = &g_queue[res->cmd % QUEUE];
+        if (c->dl_len && memcmp(c->dl, (const unsigned char *)g_dev.rdram.dram + c->dl_from, c->dl_len))
+            list_rewritten();
+    }
     apply_changes(&res->in, &res->out);
     bool dp = (res->out.r[R_MI] & MI_INTR_DP) != 0;
     if (dp && g_real[R_MI])
@@ -746,18 +857,35 @@ static unsigned vi_count_cycles(void)
     return g_dev.vi.delay ? g_dev.vi.delay : 780000;
 }
 
-/* Scripted tests (determ.txt: a VI number): until then the RDP is done 1/2 VI and an audio task 1/16
+/* Scripted tests (determ.txt: a VI number): until then the RDP is done 1/2 VI and an audio task 1/8
  * VI (audio_async.c) after the start in emulated time, however fast this console is, so the same
  * inputs go the same way through a game's menus every time. Real timing from then on. */
 unsigned ctr64_determ_until;
 bool ctr64_determ(void)
 {
-    return ctr64_vi_count < ctr64_determ_until;
+    return ctr64_lockstep || ctr64_vi_count < ctr64_determ_until;
 }
 
 unsigned ctr64_gfx_dlist_step(void)
 {
     return ctr64_gfx_delay_q4 ? vi_count_cycles() * ctr64_gfx_delay_q4 / 4 : vi_count_cycles() / 16;
+}
+
+/* The game has polled memory in a wait loop since the list started: wait for the worker, below full
+ * speed and in a slow game too? Choro Q 64 2 waits for its count of unfinished display lists to reach
+ * 0, while its VI callback sends the next one; with the RDP done up to 2 VIs late the next was always
+ * sent first and the count never reached 0 (black screen after the pak check, threaded video only).
+ * But most games poll for every frame, and below full speed the late "done" is what lets them drop
+ * frames instead of slowing down (Space Invaders, HW: 60 VI/s; waiting for each list 38). So: only
+ * when it costs next to nothing (the last list took less than 2 ms), and for 3 VIs every 2 seconds,
+ * so that a game stuck like that with longer lists goes on. */
+static bool spin_wait(void)
+{
+    extern volatile unsigned ctr64_cpu_spun; /* new_dynarec.c, cleared at the list's start (rsp_core.c) */
+    if (!ctr64_cpu_spun)
+        return false;
+    const DlResult *last = &g_results[(g_dlists_taken - 1) % RESULTS];
+    return last->done - last->start < SYSCLOCK_ARM11 / 500 || ctr64_vi_count % 120 < 3;
 }
 
 /* `elapsed`: emulated count cycles since the newest pending display list started */
@@ -767,7 +895,7 @@ bool ctr64_gfx_dlist_ready(unsigned elapsed)
         return true;
     const unsigned vi = vi_count_cycles();
     if (ctr64_determ())
-        return elapsed >= vi / 2;
+        return elapsed >= vi / 16 * ctr64_lockstep_rdp;
     if (g_dlists_got != g_dlists_taken) {
         if (ctr64_gfx_rdp_early || elapsed >= ctr64_gfx_cap_vi * vi)
             return true;
@@ -778,14 +906,7 @@ bool ctr64_gfx_dlist_ready(unsigned elapsed)
     }
     if (elapsed >= ctr64_gfx_cap_vi * vi)
         return true;
-    /* The game has polled memory in a wait loop since the list started: it is waiting, here most
-     * likely for this list, and emulating on gains nothing; so wait for the worker, below full speed
-     * and in a slow game too (the rules below). Choro Q 64 2 waits for its count of unfinished
-     * display lists to reach 0, while its VI callback sends the next one; with the RDP done up to
-     * 2 VIs late the next was always sent first and the count never reached 0 (black screen after
-     * the pak check, threaded video only). */
-    extern volatile unsigned ctr64_cpu_spun; /* new_dynarec.c, cleared at the list's start (rsp_core.c) */
-    if (ctr64_cpu_spun)
+    if (spin_wait())
         return true;
     extern volatile bool ctr64_speed_behind;
     if (ctr64_speed_behind)
@@ -824,17 +945,10 @@ static bool stream_wait(unsigned elapsed)
 {
     const unsigned vi = vi_count_cycles();
     if (ctr64_determ())
-        return elapsed >= vi / 2;
+        return elapsed >= vi / 16 * ctr64_lockstep_rdp;
     if (elapsed >= ctr64_gfx_cap_vi * vi)
         return true;
-    /* The game has polled memory in a wait loop since the list started: it is waiting, here most
-     * likely for this list, and emulating on gains nothing; so wait for the worker, below full speed
-     * and in a slow game too (the rules below). Choro Q 64 2 waits for its count of unfinished
-     * display lists to reach 0, while its VI callback sends the next one; with the RDP done up to
-     * 2 VIs late the next was always sent first and the count never reached 0 (black screen after
-     * the pak check, threaded video only). */
-    extern volatile unsigned ctr64_cpu_spun; /* new_dynarec.c, cleared at the list's start (rsp_core.c) */
-    if (ctr64_cpu_spun)
+    if (spin_wait())
         return true;
     extern volatile bool ctr64_speed_behind;
     if (ctr64_speed_behind)
@@ -862,6 +976,7 @@ int ctr64_gfx_stream_poll(unsigned elapsed, bool *dp)
     __sync_synchronize(); /* the result was written before g_dlists_got */
     const DlResult *res = &g_results[g_dlists_taken % RESULTS];
     g_dlists_taken++;
+    list_took((u32)(res->done - res->start));
     Regs out = res->out;
     const unsigned sp = out.r[R_SP];
     out.r[R_SP] = res->in.r[R_SP]; /* the SP status is the core's (task done or not) */
@@ -893,6 +1008,8 @@ static bool new_ucode(void)
 static void w_process_dlist(void)
 {
     g_dl_calls++;
+    if (ctr64_lockstep && g_running) /* the flags below come from the lists before this one */
+        wait_for(&g_dlists_got, g_dlists_put, 0);
     ctr64_gfx_stream = false;
     if (g_running && !ctr64_gfx_infloop_seen && new_ucode()) {
         extern unsigned ctr64_gfx_pending; /* rsp_core.c */
@@ -903,6 +1020,8 @@ static void w_process_dlist(void)
         }
         g_nucodes--; /* lists in flight: the next one */
     }
+    /* in lockstep from a copy of all it reads (copy_list): the CPU rewrites the list meanwhile, so what the
+     * worker found at a branch depended on real time (Gauntlet Legends: two consoles went apart) */
     if (ctr64_gfx_infloop_seen && !ctr64_gfx_nostream && !ctr64_gfx_inline_game && threaded()) {
         extern unsigned ctr64_gfx_pending; /* rsp_core.c */
         if (g_dlists_taken == g_dlists_put && !ctr64_gfx_pending) {
@@ -932,6 +1051,8 @@ static void w_update_screen(void)
 {
     static uint32_t last_origin;
     ctr64_vi_count++;
+    extern void ctr64_pc_snap_tick(void); /* new_dynarec.c: the translated code on its way to the SD card */
+    ctr64_pc_snap_tick();
     {
         extern void ctr64_statehash_vi(void); /* statehash.c: dev switch statehash.txt */
         ctr64_statehash_vi();
@@ -972,9 +1093,13 @@ static void w_update_screen(void)
             ctr64_log_line("video thread: lost full sync, the game waited for it; raised it, display lists inline from now");
         }
     }
-    if (threaded() && !ctr64_gfx_inline_game)
+    if (threaded() && !ctr64_gfx_inline_game) {
         enqueue(C_SCREEN);
-    else
+        g_screens_put++;
+        /* not behind a display list: that would hold up a game that draws with the RDP */
+        if (g_screens_put - __atomic_load_n(&g_screen_cfb, __ATOMIC_ACQUIRE) <= 4 && g_dlists_got == g_dlists_put)
+            wait_for(&g_screen_read, g_screens_put, 1);
+    } else
         run_inline(C_SCREEN, NULL);
 }
 

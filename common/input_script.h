@@ -6,7 +6,8 @@
  *
  * Script lines: "<from> <to> <inputs...>", frames counted in presented video frames (from 1),
  * inclusive. Inputs: A B Z START L R DU DD DL DR CU CD CL CR, and SX=<n> SY=<n> for the
- * analog stick in N64 units (-80..80, up is positive). '#' starts a comment. */
+ * analog stick in N64 units (-80..80, up is positive). '#' starts a comment.
+ * One script per controller port (g_input_script: the first). */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,19 +28,21 @@ static struct {
     InputScriptEntry e[INPUT_SCRIPT_MAX];
     int n;
     int loaded; /* 1 if a script is active */
-} g_input_script;
+} g_input_scripts[4];
+#define g_input_script g_input_scripts[0]
 
-static void input_script_load(const char *path)
+static void input_script_load(int port, const char *path)
 {
+#define S g_input_scripts[port]
     FILE *f = path ? fopen(path, "r") : NULL;
     char line[256];
 
-    g_input_script.n = 0;
-    g_input_script.loaded = 0;
+    S.n = 0;
+    S.loaded = 0;
     if (!f)
         return;
-    while (fgets(line, sizeof(line), f) && g_input_script.n < INPUT_SCRIPT_MAX) {
-        InputScriptEntry *e = &g_input_script.e[g_input_script.n];
+    while (fgets(line, sizeof(line), f) && S.n < INPUT_SCRIPT_MAX) {
+        InputScriptEntry *e = &S.e[S.n];
         char tokens[16][32];
         int ntok = 0;
         char *hash = strchr(line, '#');
@@ -83,19 +86,20 @@ static void input_script_load(const char *path)
             else if (!strcmp(tok, "CL")) e->cx = -80;
             else if (!strcmp(tok, "CR")) e->cx = 80;
         }
-        g_input_script.n++;
+        S.n++;
     }
     fclose(f);
-    g_input_script.loaded = 1;
+    S.loaded = 1;
+#undef S
 }
 
 /* RetroPad state for `frame` (button mask, analog index/id), or 0. */
-static int16_t input_script_state(unsigned frame, unsigned device, unsigned index, unsigned id)
+static int16_t input_script_state(int port, unsigned frame, unsigned device, unsigned index, unsigned id)
 {
     unsigned buttons = 0;
     int ax[2] = {0, 0}, ay[2] = {0, 0};
-    for (int i = 0; i < g_input_script.n; i++) {
-        const InputScriptEntry *e = &g_input_script.e[i];
+    for (int i = 0; i < g_input_scripts[port].n; i++) {
+        const InputScriptEntry *e = &g_input_scripts[port].e[i];
         if (frame < e->from || frame > e->to)
             continue;
         buttons |= e->buttons;

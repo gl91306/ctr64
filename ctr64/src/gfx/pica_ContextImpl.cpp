@@ -105,6 +105,8 @@ extern "C" {
 #undef CRUMB
 #define CRUMB(s) (ctr64_gret[1] = ctr64_gret[0], ctr64_gret[0] = __builtin_return_address(0), ctr64_gcrumb = ctr64_crumb = (s))
 extern "C" bool ctr64_render_skip; /* frameskip.c */
+extern "C" bool ctr64_picture_skip; /* frameskip.c */
+extern bool ctr64_shown_right; /* FrameBuffer.cpp: the window gets the right one of two pictures in one buffer */
 extern "C" unsigned ctr64_frames_healed; /* frameskip.c: skipped buffers given the last picture */
 extern "C" bool ctr64_frameskip_present(bool stale);
 extern "C" int ctr64_aspect_applied(void);
@@ -220,7 +222,8 @@ struct Tex {
     bool dirty = false; /* contents changed since last bound: clear the GPU texture cache */
     bool lazy = false;  /* storage not allocated until first use (render targets) */
     bool rt = false;    /* attached to a frame buffer: prefer VRAM */
-    bool skipped = false; /* draws into it were dropped by frameskip since it was last drawn */
+    u8 skipped = 0;       /* draws into it were dropped by frameskip since it was last drawn; 2: into the
+                           * right one of two pictures side by side (ctr64_shown_right), 1: any other */
     bool drawn = true;    /* drawn or written since the window last presented it */
     bool ever = false;    /* has an image: drawn, cleared or written at least once */
     u64 copy_fence = 0;   /* a queued GPU copy into it (stagedUpdate) is done at this fence */
@@ -238,7 +241,18 @@ struct Tex {
     u16 sh_samples = 0, sh_last = 0;
     u32 trim_gen = ~0u;   /* the draw at this gen took its rows out of the shadows (noteDrawnRows) */
     bool pot_tried = false; /* toPotStorage was tried (its shadow could not be allocated) */
+    u32 retry16 = 0;        /* convert16 failed: not again before this frame */
+    u32 pad_gen = 0;        /* wrap_padding: the contents generation it was done for, */
+    u8 pad_mode = 0;        /* and how (0: the edges repeated, as the uploads leave it) */
 };
+
+/* A draw into it converts it to 16 bits first (convert16). Not wider than shadowDraw takes: those (640
+ * wide) change at their next full clear only. Trying anyway cost an allocation, a cache flush and a free
+ * for every rectangle (Space Invaders 60 -> 53 VI/s). */
+static inline bool wants16(const Tex &t, u32 now)
+{
+    return t.n16 && t.rt && t.fmt == GPU_RGBA8 && !t.th_full && t.tw <= 512 && t.th <= 1024 && now >= t.retry16;
+}
 
 struct Fbo {
     u32 color = 0, depth = 0;
@@ -894,11 +908,61 @@ void pad_edges(Tex &t)
     }
 }
 
+/* A texture that repeats (or mirrors) every `ps` x `pt` texels in a larger storage needs its texels repeated in
+ * the rest of it, not its edge: the PICA wraps at the storage's size. Fighter Destiny 2's health bars (4 rows of
+ * shades; 8 is the least the PICA has) showed the last, darkest row only; All Star Tennis 99's legal text (130
+ * wide, repeating at 128, so 256 stored) had bars in place of its middle strip. */
+template <u32 BPP> void wrap_padding_bpp(Tex &t, u32 ms, u32 mt, u32 ps, u32 pt)
+{
+    struct Unit { u8 b[BPP]; };
+    Unit *p = static_cast<Unit *>(t.data);
+    auto from = [](u32 v, u32 n, u32 mode, u32 period) -> u32 {
+        if (v < n)
+            return v;
+        if (!mode)
+            return n - 1;
+        const u32 k = v & (period - 1);
+        return mode == 2 && (v & period) ? period - 1 - k : k;
+    };
+    for (u32 y = 0; y < t.th; y++) {
+        const u32 sy = from(y, t.h, mt, pt);
+        for (u32 x = 0; x < t.tw; x++) {
+            const u32 sx = from(x, t.w, ms, ps);
+            if (sx != x || sy != y)
+                p[gl_index(x, y, t.tw, t.th)] = p[gl_index(sx, sy, t.tw, t.th)];
+        }
+    }
+}
+
+void wrap_padding(Tex &t, u32 param, u32 ps, u32 pt) /* the periods: powers of two */
+{
+    const bool s = t.w < t.tw && ps <= t.w, v = t.h < t.th && pt <= t.h;
+    if ((!s && !v) || t.rt || t.vram || t.depth)
+        return;
+    auto mode = [](u32 w) -> u32 { return w == GPU_REPEAT ? 1 : w == GPU_MIRRORED_REPEAT ? 2 : 0; };
+    const u32 ms = s ? mode((param >> 12) & 3) : 0, mt = v ? mode((param >> 8) & 3) : 0;
+    const u8 want = (u8)(ms | mt << 2);
+    if (want == (t.pad_gen == t.gen ? t.pad_mode : 0))
+        return;
+    switch (t.bpp) {
+    case 1: wrap_padding_bpp<1>(t, ms, mt, ps, pt); break;
+    case 2: wrap_padding_bpp<2>(t, ms, mt, ps, pt); break;
+    case 3: wrap_padding_bpp<3>(t, ms, mt, ps, pt); break;
+    default: wrap_padding_bpp<4>(t, ms, mt, ps, pt); break;
+    }
+    pica_cache_flush(t.data, (u32)t.tw * t.th * t.bpp);
+    t.dirty = true;
+    t.pad_gen = t.gen;
+    t.pad_mode = want;
+}
+
 /* ---- programs ------------------------------------------------------------------------------- */
 
 enum class Kind { Combiner, Copy, Clear, Text, Noop };
 
 class ContextImplPica;
+FILE *draw_log(); /* drawlog.txt */
+extern u32 g_swap_count;
 ContextImplPica *g_ctx;
 
 void set_current_program(const CombinerProgram *p, Kind k);
@@ -1259,6 +1323,12 @@ public:
     void endVI();
     void drawSnap(); /* dev switch drawsnap.txt */
     bool skipDraw(bool clear = false);
+    const char *scissorString() const /* for the draw log */
+    {
+        static char t[48];
+        snprintf(t, sizeof(t), "%d:%ld,%ld+%ldx%ld", (int)m_enScissor, (long)m_sc[0], (long)m_sc[1], (long)m_sc[2], (long)m_sc[3]);
+        return t;
+    }
     void healSkipped(Tex &c);
     void healForRead(Tex *t) {
         /* the game reads the buffer back (Pokemon Stadium snapshots its screen to draw it again as
@@ -1266,7 +1336,7 @@ public:
          * picture shown first, else the snapshot keeps the stale picture for good */
         if (t && t->skipped) {
             healSkipped(*t);
-            t->skipped = false;
+            t->skipped = 0;
         }
     }
     const u8 *readTexture(CachedTexture *tex, s32 x0, s32 y0, u32 w, u32 h, std::vector<u8> &out);
@@ -1423,6 +1493,8 @@ private:
         u32 cullMode, fogUsage;
         float primDepthZ;
         float ss0, st0, ss1, st1, bs0, bt0, bs1, bt1, offset;
+        float sw[2], sh[2]; /* storage size, for nearest_bias */
+        bool nearest;
         bool vpzSet;
         float vpzA, vpzB;
     };
@@ -1495,6 +1567,8 @@ private:
     bool m_depthWrite = true;
     u32 m_depthFunc = CMP_LESS;
     u32 m_depthClears = 0; /* depth buffer clears: new stencil tags (applyState) */
+    u32 m_shapeClears = 0; /* m_depthClears when the depth-only shape below was drawn */
+    u8 m_shapeTag = 0;     /* stencil tag of the depth-only shape drawn just before, 0 = none (applyState) */
     s32 m_vp[4] = {0, 0, WINDOW_W, WINDOW_H};
     s32 m_sc[4] = {0, 0, WINDOW_W, WINDOW_H};
     u32 m_blend[4] = {BL_ONE, BL_ZERO, BL_ONE, BL_ZERO};
@@ -1507,6 +1581,9 @@ private:
     void noteCoverage(const GVtx *v, u32 n);
     void noteDrawnRows(const GVtx *v, u32 n);
     void trimShadows(u32 id, Tex &c);
+    u32 m_skipRun = 0; /* pictures dropped in a row (skipDraw) */
+    bool m_shownRight = false; /* m_shown's right picture (ctr64_shown_right) */
+    u32 m_picture = 0; /* the buffer whose picture is being drawn or skipped (skipDraw); 0: decide anew */
     bool m_showStale = false; /* the window copied a frame buffer with dropped draws (skipDraw) */
     bool m_showSame = false;  /* the window copied the buffer on screen, unchanged since */
     u32 m_winSrc = 0, m_winCopies = 0; /* this present's window copies */
@@ -1514,6 +1591,7 @@ private:
     bool m_winClear = false;  /* a window clear waiting for the window's first draw kept */
     u32 m_winClearColor = 0;
     void clearTarget(Fbo &f, u32 rgba);
+    void replaced16(u32 id);
 
     shaderProgram_s m_shader{};
     shaderProgram_s m_rectGshShader{};
@@ -2329,20 +2407,27 @@ void ContextImplPica::clearColorBuffer(f32 r, f32 g, f32 b, f32 a)
     }
 }
 
+/* All of a frame buffer's picture is about to be replaced: 16 bits from here on (g_fb16), without a copy */
+void ContextImplPica::replaced16(u32 id)
+{
+    Tex *t = g_fb16 ? tex(id) : nullptr;
+    if (!t || !t->n16 || !t->rt || t->fmt != GPU_RGBA8)
+        return;
+    releaseStorage(*t);
+    t->fmt = GPU_RGBA5551;
+    t->bpp = 2;
+    t->th = t->th_full ? t->th_full : t->th;
+    t->th_full = 0;
+    t->lazy = true;
+    t->pot_tried = false; /* half the memory now: a shadow may fit */
+    storageChanged(id);
+}
+
 /* The whole buffer (the fill engine ignores the scissor). The GL backend re-enables scissor after
  * a clear, which clearColorBuffer does: not here, a deferred window clear runs at a later draw. */
 void ContextImplPica::clearTarget(Fbo &f, u32 rgba)
 {
-    if (Tex *t = g_fb16 ? tex(f.color) : nullptr)
-        if (t->n16 && t->rt && t->fmt == GPU_RGBA8) { /* its contents go now: 16 bits from here on */
-            releaseStorage(*t);
-            t->fmt = GPU_RGBA5551;
-            t->bpp = 2;
-            t->th = t->th_full ? t->th_full : t->th;
-            t->th_full = 0;
-            t->lazy = true;
-            storageChanged(f.color);
-        }
+    replaced16(f.color);
     materialize(f, USE_COLOR_CLEARED);
     if (!f.valid)
         return;
@@ -2361,10 +2446,15 @@ void ContextImplPica::clearDepthBuffer()
 {
     flushRectBatch();
     CRUMB("gfx: clearDepthBuffer");
-    if (skipDraw(true))
-        return;
+    /* never dropped in a skipped frame (skipDraw): a game often clears the depth for its next picture
+     * while the last one is still the target, and the next one, drawn, then failed the old depths
+     * (Hero of Law: the room black, only its guards left) */
     Fbo &f = drawFbo();
     materialize(f, USE_DEPTH_ONLY); /* the color buffer moves at its next use: often a full clear */
+    if (FILE *dl = draw_log())
+        fprintf(dl, "zclear fbo %u valid %d depth %p tex %u zclean %u ci %08x zi %08x swap %d\n", m_drawFbo, f.valid, f.rt.depth,
+                f.depth, tex(f.depth) ? tex(f.depth)->zclean : 0, (unsigned)gDP.colorImage.address,
+                (unsigned)gDP.depthImageAddress, (int)g_swap_count);
     if (!f.valid || !f.rt.depth)
         return;
     ensureFrame();
@@ -2553,6 +2643,33 @@ static void *vram_alloc(u32 bytes, bool depth)
     return p ? p : vramAllocAt(bytes, pref == VRAM_ALLOC_A ? VRAM_ALLOC_B : VRAM_ALLOC_A);
 }
 
+/* Textures are thrown out again and again (Transformers: Beast Wars, ~150 a second, each decoded anew
+ * soon after): true once per 5 seconds of that, to ask for the reserve instead. */
+static u32 g_evictions; /* ctr64_gfx_evicted starts anew with every stats line */
+static bool textureThrash()
+{
+    static u32 start, evicted0, asked;
+    static bool ever;
+    const u32 now = pica_frame_number();
+    if (now - start > 60 || now < start) {
+        start = now;
+        evicted0 = g_evictions;
+    }
+    if (g_evictions - evicted0 < 24 || (ever && now >= asked && now - asked < 300))
+        return false;
+    ever = true;
+    asked = now;
+    return true;
+}
+
+static void logReserve(u32 bytes, const char *where)
+{
+    char line[160];
+    snprintf(line, sizeof(line), "GPU memory: reserve taken for %lu KB at %s: %s", (unsigned long)(bytes >> 10),
+             where ? where : "?", ctr64_mem_reserve_state());
+    ctr64_log_line(line);
+}
+
 void *ContextImplPica::gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool depth)
 {
     const char *where = ctr64_crumb;
@@ -2577,17 +2694,18 @@ void *ContextImplPica::gpuAlloc(u32 bytes, bool vram_first, bool &is_vram, bool 
         }
         /* out of memory: drop least recently used textures from GLideN64's cache (Textures.cpp),
          * then let the GPU finish and release everything pending */
+        if (textureThrash() && ctr64_mem_grant_gpu()) {
+            logReserve(bytes, where);
+            continue;
+        }
         const bool evicted = ctr64_tex_evict(bytes) != 0;
         if (evicted)
-            ctr64_gfx_evicted++;
+            ctr64_gfx_evicted++, g_evictions++;
         if (drained && !evicted) {
             if (freeIdleShadows())
                 continue; /* the GPU is idle now: try again at once */
             if (ctr64_mem_grant_gpu()) { /* main.c: the New 3DS reserve as GPU memory */
-                char line[160];
-                snprintf(line, sizeof(line), "GPU memory: reserve taken for %lu KB at %s: %s", (unsigned long)(bytes >> 10),
-                         where ? where : "?", ctr64_mem_reserve_state());
-                ctr64_log_line(line);
+                logReserve(bytes, where);
                 continue;
             }
             break; /* nothing new to free: one GPU drain per attempt that can help */
@@ -2766,6 +2884,23 @@ bool ContextImplPica::toPotStorage(u32 id)
          * keep exact 32-aligned width and ask for 16-bit storage (half the shadow copy). */
         if (t->n16)
             g_fb16_nofit = true;
+        /* its shadow, now that textures may be evicted for it: the picture may never be drawn again */
+        Shadow x{nullptr, n.tw, shadow_rows(t->th), t->bpp, 0, 0, nullptr, 0, {}, 0};
+        const u32 xbytes = (u32)x.tw * x.th * x.bpp;
+        for (const Shadow &y : m_shadows)
+            if (y.tw == x.tw && y.th == x.th && y.bpp == x.bpp)
+                return false; /* there is one by now */
+        bool xvram = false;
+        x.p = gpuAlloc(xbytes, false, xvram);
+        char xline[96];
+        snprintf(xline, sizeof(xline), "frame buffer %u: %lu KB shadow %s", (unsigned)id, (unsigned long)(xbytes >> 10),
+                 x.p ? "made at the present" : "finds no memory");
+        ctr64_log_line(xline);
+        if (x.p) {
+            memset(x.p, 0, xbytes);
+            pica_cache_flush(x.p, xbytes);
+            m_shadows.push_back(x);
+        }
         return false;
     }
     const u32 bytes = storageBytes(n), bpp = t->bpp;
@@ -3183,6 +3318,30 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
     return true;
 }
 
+/* the first p.height rows from texel column p.x on, a multiple of 8 columns wide: whole tile rows */
+template <GPU_TEXCOLOR F, typename T>
+void write_rows(Tex &t, const T *src, const Context::UpdateTextureDataParams &p)
+{
+    const u32 tr0 = (t.th - p.height) >> 3, ntr = (t.th >> 3) - tr0;
+    const u32 tw_aligned = (p.width + 7u) & ~7u, tile_bytes = 64u * sizeof(T);
+    const u32 row_bytes = (u32)(t.tw >> 3) * tile_bytes;
+    u8 *base = static_cast<u8 *>(t.data) + tr0 * row_bytes + (p.x >> 3) * tile_bytes;
+    for (u32 r = 0; r < ntr; r++) {
+        Tex strip = t;
+        strip.tw = (u16)tw_aligned;
+        strip.th = 8;
+        strip.data = base + r * row_bytes;
+        const u32 gl_y = (ntr - 1 - r) * 8;
+        const u32 strip_h = gl_y + 8 <= p.height ? 8 : (gl_y < p.height ? p.height - gl_y : 1);
+        const u32 src_y = gl_y < p.height ? gl_y : p.height - 1;
+        write_full<F, true, T>(strip, src + (size_t)src_y * p.width, p.width, strip_h, p.width);
+    }
+    t.drawn = t.ever = true;
+    pica_cache_flush(base, (ntr - 1) * row_bytes + (tw_aligned >> 3) * tile_bytes);
+    t.dirty = true;
+    t.gen++;
+}
+
 /* Textures up to this size are orphaned when updated while in flight; larger ones wait. */
 const u32 k_orphan_max_bytes = 1024 * 1024;
 
@@ -3246,6 +3405,24 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                         t->gen++;
                         return;
                     }
+                } else if (p.y == 0 && !((p.x | p.width) & 7) && p.x + p.width <= t->tw && p.height <= t->th &&
+                           p.width * p.height >= 16384) {
+                    /* Lode Runner 3-D's 640x480, PD Ultraman's 320x240 in the 640x512 texture: the
+                     * rest is only read by the GPU, so it can be copied while it does */
+                    Tex n = *t;
+                    n.data = gpuAlloc(storageBytes(n), false, n.vram);
+                    if (n.data) {
+                        const u32 rest = (p.width == t->tw ? ((u32)t->th - p.height + 7u) & ~7u : (u32)t->th) * t->tw * t->bpp;
+                        memcpy(n.data, t->data, rest);
+                        pica_cache_flush(n.data, rest);
+                        releaseStorage(*t);
+                        *t = n;
+                        t->used_frame = 0;
+                        storageChanged(id);
+                        Ctr64ProfScope write_scope(39);
+                        write_rows<GPU_RGBA5551>(*t, src5551, p);
+                        return;
+                    }
                 }
             } else if (full) {
                 Ctr64ProfScope write_scope(39);
@@ -3260,26 +3437,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                        (p.width & 7) == 0 &&
                        ((p.x + p.width + 7u) & ~7u) <= t->tw && p.height <= t->th) {
                 Ctr64ProfScope write_scope(39);
-                const u32 r_lo = t->th - p.height;
-                const u32 tr0 = r_lo >> 3, ntr = (t->th >> 3) - tr0;
-                const u32 tx0 = p.x >> 3;
-                const u32 tw_aligned = (p.width + 7u) & ~7u;
-                const u32 row_bytes = (u32)(t->tw >> 3) * 128u;
-                u8 *base = static_cast<u8 *>(t->data) + tr0 * row_bytes + tx0 * 128u;
-                for (u32 r = 0; r < ntr; r++) {
-                    Tex strip = *t;
-                    strip.tw = (u16)tw_aligned;
-                    strip.th = 8;
-                    strip.data = base + r * row_bytes;
-                    const u32 gl_y = (ntr - 1 - r) * 8;
-                    const u32 strip_h = gl_y + 8 <= p.height ? 8 : (gl_y < p.height ? p.height - gl_y : 1);
-                    const u32 src_y = gl_y < p.height ? gl_y : p.height - 1;
-                    write_full<GPU_RGBA5551, true, u16>(strip, src5551 + (size_t)src_y * p.width, p.width, strip_h, p.width);
-                }
-                t->drawn = t->ever = true;
-                pica_cache_flush(base, (ntr - 1) * row_bytes + (tw_aligned >> 3) * 128u);
-                t->dirty = true;
-                t->gen++;
+                write_rows<GPU_RGBA5551>(*t, src5551, p);
                 return;
             }
         } else if (u32(p.format) == CF_RGBA && u32(p.dataType) == DT_UNSIGNED_BYTE &&
@@ -3300,7 +3458,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                     return;
             }
             /* RDRAMtoColorBuffer (DK64/BT/Conker intro FMVs & CPU framebuffers): p.data is already
-             * aligned GL RGBA8 u32 (bswap32 -> PICA RGBA8) — skip m_scratch, fetch_all_fast, fits_all. */
+             * aligned GL RGBA8 u32 (bswap32 -> PICA RGBA8) â€” skip m_scratch, fetch_all_fast, fits_all. */
             const u32 *src32 = static_cast<const u32 *>(p.data);
             if (inFlight(*t)) {
                 if (storageBytes(*t) >= k_orphan_max_bytes) {
@@ -3324,6 +3482,24 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                         t->gen++;
                         return;
                     }
+                } else if (p.y == 0 && !((p.x | p.width) & 7) && p.x + p.width <= t->tw && p.height <= t->th &&
+                           p.width * p.height >= 16384) {
+                    /* Lode Runner 3-D's 640x480, PD Ultraman's 320x240 in the 640x512 texture: the
+                     * rest is only read by the GPU, so it can be copied while it does */
+                    Tex n = *t;
+                    n.data = gpuAlloc(storageBytes(n), false, n.vram);
+                    if (n.data) {
+                        const u32 rest = (p.width == t->tw ? ((u32)t->th - p.height + 7u) & ~7u : (u32)t->th) * t->tw * t->bpp;
+                        memcpy(n.data, t->data, rest);
+                        pica_cache_flush(n.data, rest);
+                        releaseStorage(*t);
+                        *t = n;
+                        t->used_frame = 0;
+                        storageChanged(id);
+                        Ctr64ProfScope write_scope(39);
+                        write_rows<GPU_RGBA8>(*t, src32, p);
+                        return;
+                    }
                 }
             } else if (full) {
                 Ctr64ProfScope write_scope(39);
@@ -3339,25 +3515,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 /* Tile-aligned sub-rect (e.g. 320x240 or 640x474 RDRAMtoColorBuffer into 640x512 texture when not in flight):
                  * write tile rows directly with write_full, skipping m_scratch/fetch_all_fast/fits_all/writeTexels. */
                 Ctr64ProfScope write_scope(39);
-                const u32 r_lo = t->th - p.height;
-                const u32 tr0 = r_lo >> 3, ntr = (t->th >> 3) - tr0;
-                const u32 tx0 = p.x >> 3;
-                const u32 row_bytes = (u32)(t->tw >> 3) * 256u;
-                u8 *base = static_cast<u8 *>(t->data) + tr0 * row_bytes + tx0 * 256u;
-                for (u32 r = 0; r < ntr; r++) {
-                    Tex strip = *t;
-                    strip.tw = (u16)p.width;
-                    strip.th = 8;
-                    strip.data = base + r * row_bytes;
-                    const u32 gl_y = (ntr - 1 - r) * 8;
-                    const u32 strip_h = gl_y + 8 <= p.height ? 8 : (gl_y < p.height ? p.height - gl_y : 1);
-                    const u32 src_y = gl_y < p.height ? gl_y : p.height - 1;
-                    write_full<GPU_RGBA8, true, u32>(strip, src32 + (size_t)src_y * p.width, p.width, strip_h, p.width);
-                }
-                t->drawn = t->ever = true;
-                pica_cache_flush(base, (ntr - 1) * row_bytes + (p.width >> 3) * 256u);
-                t->dirty = true;
-                t->gen++;
+                write_rows<GPU_RGBA8>(*t, src32, p);
                 return;
             }
         }
@@ -3680,9 +3838,11 @@ void ContextImplPica::growStorage(u32 id)
 void ContextImplPica::convert16(u32 id)
 {
     Tex *t = tex(id);
-    if (!t || !t->n16 || !t->rt || t->fmt != GPU_RGBA8 || t->th_full)
+    const u32 now = pica_frame_number();
+    if (!t || !wants16(*t, now))
         return;
     if (t->data) {
+        t->retry16 = now + 60;
         Tex n = *t;
         n.fmt = GPU_RGBA5551;
         n.bpp = 2;
@@ -3714,7 +3874,7 @@ void ContextImplPica::materialize(Fbo &f, int use)
 {
     if (use == USE_DRAW && !g_shadow_heavy) {
         Tex *c = tex(f.color), *d = tex(f.depth);
-        if (c && c->data && c->vram && !c->th_full && (!g_fb16 || !c->n16 || c->fmt != GPU_RGBA8) && (!d || (d->data && d->vram))) {
+        if (c && c->data && c->vram && !c->th_full && !(g_fb16 && wants16(*c, pica_frame_number())) && (!d || (d->data && d->vram))) {
             const u32 now = pica_frame_number();
             c->draw_frame = now;
             c->ndraw++;
@@ -3889,16 +4049,32 @@ bool ContextImplPica::applyState(bool depth_allowed)
     const bool once = depth && m_depthWrite && func == GPU_LESS && !RSP.LLE && gDP.otherMode.depthSource == G_ZS_PRIM &&
                       gDP.otherMode.depthCompare && gDP.otherMode.depthMode != ZMODE_INTER &&
                       gDP.otherMode.depthMode != ZMODE_DEC && f.rt.depth_fmt == GPU_RB_DEPTH24_STENCIL8 && !g_noshadeonce;
-    if (once) {
-        static u8 tag;
+    /* A shape drawn to the depth buffer only (blender: memory * 1) followed by a decal: the decal is
+     * meant to show just where its depth equals the shape's (Jikkyou World Soccer 3 cuts the player
+     * shadows out of dark quads that way). GLideN64's decal test is "in front or equal", which also
+     * passes over the cleared depth around the shape: dark rectangles. The stencil marks the shape. */
+    static u8 tag;
+    const bool depthOnly = depth && m_depthWrite && m_enBlend && m_blend[0] == BL_ZERO && m_blend[1] == BL_ONE;
+    const bool decal = depth && !m_depthWrite && m_enPolyOffset && gDP.otherMode.depthMode == ZMODE_DEC;
+    if (m_kind != Kind::Combiner || m_shapeClears != m_depthClears || !(depthOnly || decal))
+        m_shapeTag = 0;
+    if (depthOnly && !once && m_kind == Kind::Combiner && m_shapeTag == 0 && f.rt.depth_fmt == GPU_RB_DEPTH24_STENCIL8) {
+        tag = tag == 255 ? 1 : tag + 1;
+        m_shapeTag = tag;
+        m_shapeClears = m_depthClears;
+    }
+    if (m_shapeTag != 0 && !once) {
+        pica_stencil(true, depthOnly ? GPU_ALWAYS : GPU_EQUAL, m_shapeTag);
+    } else if (once) {
         static u32 tag_clears = ~0u;
         static float tag_z = -2.0f;
+        static u8 once_tag; /* its own: a depth-only shape in between takes the next tag */
         if (tag_clears != m_depthClears || tag_z != gDP.primDepth.z) {
-            tag = tag == 255 ? 1 : tag + 1;
+            once_tag = tag = tag == 255 ? 1 : tag + 1;
             tag_clears = m_depthClears;
             tag_z = gDP.primDepth.z;
         }
-        pica_stencil(true, GPU_NOTEQUAL, tag);
+        pica_stencil(true, GPU_NOTEQUAL, once_tag);
     } else {
         pica_stencil(false, GPU_ALWAYS, 0);
     }
@@ -3961,7 +4137,7 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
          * clampWrapMirror). GLideN64 asks for CLAMP_TO_EDGE whenever clamp is on; with a tile
          * larger than the mask period the texture repeats instead (SSB's wallpaper, table). */
         const CachedTexture *ct = textureCache().current[unit];
-        const gDPTile *tile = gSP.textureTile[unit];
+        const gDPTile *tile = gSP.textureTile[unit == 1 && needReplaceTex1ByTex0() ? 0 : unit];
         if (ct && tile && ct->frameBufferTexture == CachedTexture::fbNone && tile->textureMode == TEXTUREMODE_NORMAL &&
             gDP.otherMode.cycleType != G_CYC_COPY) {
             if (ct->clampS && ct->maskS) {
@@ -3987,6 +4163,25 @@ void ContextImplPica::bindUnit(int unit, bool n64_filter)
                 }
             }
         }
+        /* a small picture the game painted off screen (Top Gear Hyper Bike's 32x32 ground tiles): the RDP
+         * holds its last row, the filter here would mix in the row below it, which nobody painted (dark
+         * seams between the tiles). */
+        if (bilerp && ct && tile && ct->frameBufferTexture != CachedTexture::fbNone && ct->width <= 64 && ct->clampT &&
+            tile->lrt >= tile->ult) {
+            const float scale = ct->scaleT * ct->height;
+            const float top = (float(tile->ult) - tile->fult + ct->offsetT) * scale;
+            const float rows = float(tile->lrt - tile->ult + 1) * scale;
+            if (top >= 0.0f && top < 1.0f && rows >= 2.0f && rows < float(t->h)) {
+                m_tileClamp[unit * 2 + 1] = true;
+                m_tileLo[unit * 2 + 1] = 0.5f / sample_h(*t);
+                m_tileHi[unit * 2 + 1] = (rows - 0.5f) / sample_h(*t);
+            }
+        }
+    }
+    if (n64_filter && (t->w < t->tw || t->h < t->th)) {
+        const CachedTexture *ct = textureCache().current[unit];
+        if (ct && ct->frameBufferTexture == CachedTexture::fbNone && t->w == ct->width && t->h == ct->height)
+            wrap_padding(*t, param, ct->maskS ? 1u << ct->maskS : 0xFFFFu, ct->maskT ? 1u << ct->maskT : 0xFFFFu);
     }
     if (n64_filter && t->rt)
         ctr64_frame_fbtex = true; /* a frame buffer read as a texture (frameskip.c) */
@@ -4092,6 +4287,12 @@ void *ContextImplPica::shadowOf(u32 id, Tex &t, bool &copied, TileRect need, con
         void *p = linear_alloc_safe(bytes, 0x80);
         if (!p)
             p = ctr64_xlinear_alloc(bytes, 0x80);
+        /* A 640 wide picture in 32 bits needs 2 MB in one piece and has no other way (toPotStorage: too wide for the
+         * GPU). Vigilante 8 draws its title once; without the shadow it stayed black for as long as it was shown. */
+        if (!p && !lru && sw > 512 && ctr64_mem_grant_gpu()) {
+            logReserve(bytes, "shadowOf");
+            p = ctr64_xlinear_alloc(bytes, 0x80);
+        }
         if (!p) {
             if (!lru)
                 return nullptr;
@@ -4764,6 +4965,19 @@ FILE *draw_log()
     return f;
 }
 
+} // namespace
+/* a line of the draw log from GLideN64 (palette loads) */
+extern "C" void ctr64_drawlog_note(const char *what, float a, float b, float c, float d) /* a line in the draw log */
+{
+    if (FILE *f = draw_log())
+        fprintf(f, "note %s %g %g %g %g mux %016llx om %08x\n", what, a, b, c, d, (unsigned long long)gDP.combine.mux, (unsigned)gDP.otherMode.l);
+}
+extern "C" void ctr64_drawlog_tlut(unsigned addr, unsigned count, unsigned tmem)
+{
+    if (FILE *f = draw_log())
+        fprintf(f, "tlut %08x count %u tmem %03x\n", addr, count, tmem);
+}
+namespace {
 void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVtx *v, u32 n, const s32 vp[4],
               const char *state)
 {
@@ -4791,7 +5005,7 @@ void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVt
     /* addresses: color image, depth image, and texture 0 (fb: a frame buffer texture) */
     const CachedTexture *t0 = textureCache().current[0];
     const CachedTexture *t1 = textureCache().current[1];
-    fprintf(f, "  swap %u t0crc %016llx t1crc %016llx\n", (unsigned)g_swap_count, t0 ? (unsigned long long)t0->crc : 0ull,
+    fprintf(f, "  swap %u sc %s t0crc %016llx t1crc %016llx\n", (unsigned)g_swap_count, g_ctx ? g_ctx->scissorString() : "", t0 ? (unsigned long long)t0->crc : 0ull,
             t1 ? (unsigned long long)t1->crc : 0ull);
     fprintf(f, "  z %g w %g clamp %d non %d zbuf %d\n", (double)v[0].z, (double)v[0].w, g_ctx ? (int)g_ctx->getClampMode() : -1, (int)GBI.isNoN(),
             (int)((gSP.geometryMode & G_ZBUFFER) != 0));
@@ -4842,6 +5056,13 @@ void log_draw(const char *what, const CombinerProgram *prog, int kind, const GVt
                 t0->maskS, t0->maskT, t0->mirrorS, t0->mirrorT, (unsigned)tl->uls, (unsigned)tl->lrs,
                 (unsigned)tl->ult, (unsigned)tl->lrt, (unsigned)tl->masks, (unsigned)tl->maskt, (unsigned)tl->clamps,
                 (unsigned)tl->clampt, (unsigned)tl->mirrors, (unsigned)tl->mirrort, (unsigned)tl->shifts, s0, s1, q0, q1);
+        CTR64_TMEM_PAL_SYNC();
+        fprintf(f, "  tile fmt %u siz %u line %u tmem %03x pal %u lut %u cache fmt %u siz %u pal %u entries", (unsigned)tl->format,
+                (unsigned)tl->size, (unsigned)tl->line, (unsigned)tl->tmem, (unsigned)tl->palette, (unsigned)gDP.otherMode.textureLUT,
+                (unsigned)t0->format, (unsigned)t0->size, (unsigned)t0->palette);
+        for (u32 i = 0; i < 16; i++)
+            fprintf(f, " %04x", (unsigned)*(const u16 *)&TMEM[256 + (tl->palette << 4) + i]);
+        fprintf(f, "\n");
         bool odd = false;
         for (u32 i = 0; i < n; i++)
             if (v[i].w <= 0.0f || v[i].z < -v[i].w || v[i].z > 0.0f || fabsf(v[i].x) > 4.0f * v[i].w)
@@ -5429,14 +5650,17 @@ bool ContextImplPica::skipDraw(bool clear)
     const Tex *src = !clear && m_kind == Kind::Copy ? tex(m_unit[0]) : nullptr;
     if (m_drawFbo == 0) {
         /* the window keeps the image last presented, so a frame dump shows the screen */
-        if ((src && src->skipped) || m_showStale) {
+        if (src && m_unit[0] == (m_picture & 0x7fffffffu))
+            m_picture = 0;
+        if ((src && (src->skipped & (ctr64_shown_right ? 2 : 1))) || m_showStale) {
             m_showStale = true;
             return true;
         }
         if (src) {
             m_winSrc = m_unit[0];
             /* the image on screen again (SM64 presents every VI, draws every other) */
-            if (++m_winCopies == 1 && m_winSrc == m_shown && !src->drawn) {
+            if (++m_winCopies == 1 && m_winSrc == m_shown && !src->drawn &&
+                ctr64_shown_right == m_shownRight) {
                 m_showSame = true;
                 return true;
             }
@@ -5455,17 +5679,34 @@ bool ContextImplPica::skipDraw(bool clear)
      * Stadium's entry selection panels, GitHub #4) stayed broken until the screen was left
      * when its frame was skipped; nor a buffer without an image yet: a new buffer whose first
      * frame was skipped stayed blank where the game only draws over it (the same screen: the
-     * background flickered white/black) */
+     * background flickered white/black).
+     * Decided once per picture, when a buffer becomes the target or has been shown, not at the present:
+     * a present can come in the middle of a picture. Virtual Pro Wrestling 64 clears its next buffer
+     * before it (lines of many frames on top of each other), Deadly Arts draws half of it (black). */
     const FrameBuffer *cur = frameBufferList().getCurrent();
-    if (ctr64_render_skip && cur && cur->m_isMainBuffer && c && c->ever) {
-        if (c)
-            c->skipped = true;
-        return true;
+    const bool right = cur && cur->m_width == 640 && cur->m_originX == 320;
+    const u8 mark = right ? 2 : 1;
+    if (cur && cur->m_isMainBuffer && c) {
+        const u32 id = drawFbo().color | (right ? 0x80000000u : 0u);
+        if (id != m_picture) {
+            m_picture = id;
+            /* never more pictures in a row than the setting says (auto: one). ctr64_render_skip alternates
+             * from present to present, and a picture that spans two of them always began in the same half:
+             * Batman Beyond's intro and title had every picture dropped (black, HW) */
+            const u32 most = g_settings.frameskip > 0 && g_settings.frameskip != FRAMESKIP_AUTO ?
+                (u32)g_settings.frameskip : 1;
+            ctr64_picture_skip = ctr64_render_skip && c->ever && m_skipRun < most;
+            m_skipRun = ctr64_picture_skip ? m_skipRun + 1 : 0;
+        }
+        if (ctr64_picture_skip) {
+            c->skipped |= mark;
+            return true;
+        }
     }
     if (c) {
-        if (c->skipped && !(src && src->skipped))
+        if ((c->skipped & mark) && !(src && src->skipped))
             healSkipped(*c);
-        c->skipped = src && src->skipped; /* a copy of a marked buffer is as stale */
+        c->skipped = (c->skipped & ~mark) | (src && src->skipped ? mark : 0); /* a copy of a marked buffer is as stale */
         c->drawn = c->ever = true;
     }
     return false;
@@ -5503,7 +5744,8 @@ void ContextImplPica::texture_xforms(TexXform tx[2], bool u0, bool u1)
         if (!use[t])
             continue;
         TexXform &x = tx[t];
-        const gDPTile *tile = gSP.textureTile[t];
+        const u32 k = t == 1 && needReplaceTex1ByTex0() ? 0 : t;
+        const gDPTile *tile = gSP.textureTile[k];
         CachedTexture *ct = cache.current[t];
         if (!tile || !ct)
             continue;
@@ -5519,7 +5761,7 @@ void ContextImplPica::texture_xforms(TexXform tx[2], bool u0, bool u1)
             }
         }
         f32 shiftS = 1.0f, shiftT = 1.0f;
-        getTextureShiftScale(t, cache, shiftS, shiftT);
+        getTextureShiftScale(k, cache, shiftS, shiftT);
         x.ss = shiftS;
         x.st = shiftT;
         /* (v*shift - texOffset + cacheOffset) * cacheScale */
@@ -5726,7 +5968,9 @@ bool ContextImplPica::setupCombiner(bool rect)
         bool greater = false;
         bool test_alpha1 = false;
         if (cycle == G_CYC_COPY) {
-            if (gDP.otherMode.alphaCompare == G_AC_THRESHOLD)
+            /* copy mode has no dither: both settings test the texel's alpha bit (F1 Pole Position 64's
+             * HUD, sky and speed gauge had their green key colour drawn) */
+            if (gDP.otherMode.alphaCompare & G_AC_THRESHOLD)
                 ref = 0.5f;
         } else if (cycle != G_CYC_FILL && gDP.otherMode.alphaCompare == G_AC_THRESHOLD) {
             ref = gDP.blendColor.a;
@@ -5757,6 +6001,12 @@ bool ContextImplPica::setupCombiner(bool rect)
             alpha_test = true;
             alpha_greater = greater;
             alpha_ref = to_u8(ref);
+            /* "above 0" or "at least 1..4" with the bilinear filter: the RDP mixes texels in steps of 1/32, so the least alpha beside
+             * an opaque texel is 8 of 255. A picture drawn 1:1 is sampled a trace off the texels' centres here
+             * (GLideN64 adds 0.0001 to its coordinates), and that trace let the texel beyond through: green lines
+             * of the key colour around F1 Pole Position 64's clouds. */
+            if (alpha_ref < 4 + !greater && cycle <= G_CYC_2CYCLE && gDP.otherMode.textureFilter != G_TF_POINT)
+                alpha_ref = (u8)(4 + !greater);
         }
         /* GLideN64 compares cycle 1's alpha against the blend threshold and the final alpha
          * against the coverage threshold. The PICA tests the TEV output. When the blend
@@ -5846,7 +6096,9 @@ void ContextImplPica::flushRectBatch()
     if (!m_rbCount)
         return;
     const u32 count = m_rbCount;
-    const bool useGsh = !g_nogsh && !turned() && m_rbGshOk && m_rectGshShader.geometryShader != nullptr;
+    /* The geometry shader halves the vertices but costs two program uploads: only worth it for many
+     * rectangles (Space Invaders' background is ~110 tiles of a texture each) */
+    const bool useGsh = !g_nogsh && count >= 32 && !turned() && m_rbGshOk && m_rectGshShader.geometryShader != nullptr;
     m_rbCount = 0;
     m_rbGshOk = false;
     if (useGsh) {
@@ -6734,6 +6986,36 @@ GVtx *ContextImplPica::applyPolyOffset(GVtx *v, u32 &count, const u16 *idx, u32 
     return out;
 }
 
+/* The RDP has no near or far plane: a rectangle is drawn whatever its depth. GLideN64 gives those
+ * without prim depth the viewport's near z, -20 in Mahjong Hourouki: the PICA clipped its whole display
+ * (round, timer, gauges, cursor) away. */
+static inline float rect_z(float z, float w) { return z > 0.0f ? 0.0f : z < -w ? -w : z; }
+
+/* How far a point-sampled rectangle's coordinates (unit u, t or s; scale: to storage size 1) are moved
+ * off the texel edges. The N64 samples at a pixel's left and upper edge, the GPU in its middle, half a
+ * pixel's step further: that half step is taken back, and the sample put in the middle of the room the
+ * steps leave in a texel (a whole texel per pixel: its middle; F1 Racing Championship's score digits,
+ * two pixels per texel: a quarter in; a fixed offset ended in the next digit's first column). */
+static float nearest_bias(const graphics::Context::DrawRectParameters &p, u32 u, bool t, float scale, float size)
+{
+    if (p.verticesCount != 4)
+        return 0.25f / size;
+    auto at = [&](int i) { const RectVertex &v = p.vertices[i]; return (t ? (u ? v.t1 : v.t0) : (u ? v.s1 : v.s0)) * scale * size; };
+    const RectVertex *v = p.vertices; /* upper left, upper right, lower left */
+    const float a = at(0), w = v[1].x - v[0].x, h = v[2].y - v[0].y;
+    if (w <= 0.0f || h <= 0.0f)
+        return 0.25f / size;
+    const float step = (at(1) - a) / w + (at(2) - a) / h; /* one of them is 0; texels per N64 pixel */
+    auto multiple = [](float x) { return fabsf(x - floorf(x + 0.5f)) < 0.02f; };
+    float room = 0.25f; /* the distance between the positions in a texel that the samples can take */
+    if (step != 0.0f && multiple(a) && multiple(step))
+        room = 1.0f;
+    else if (step != 0.0f && multiple(a * 2.0f) && multiple(step * 2.0f))
+        room = 0.5f;
+    const float res = (float)std::max(1u, config.frameBufferEmulation.nativeResFactor);
+    return 0.5f * (room - step) / (res * size);
+}
+
 void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
 {
     DrawTimer timer;
@@ -6767,7 +7049,9 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                      m_enScissor == m_rbKey.enScissor && m_enPolyOffset == m_rbKey.enPolyOffset &&
                      m_enCull == m_rbKey.enCull && m_cullMode == m_rbKey.cullMode &&
                      (u32)fog_usage() == m_rbKey.fogUsage &&
-                     gDP.primDepth.z == m_rbKey.primDepthZ &&
+                     /* the vertices carry the depth; only applyState's stencil tag (depth writes) is per depth:
+                      * Indiana Jones draws ~970 specks a frame, each at its own depth, without writing it */
+                     (!m_depthWrite || gDP.primDepth.z == m_rbKey.primDepthZ) &&
                      gDP.otherMode._u64 == m_rbKey.otherMode &&
                      m_blendColor == m_rbKey.blendColor &&
                      memcmp(m_blend, m_rbKey.blend, sizeof(m_blend)) == 0 &&
@@ -6803,6 +7087,14 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             const float invHalfDim = 1.0f / (0.5f * SCREEN_SIZE_DIM);
             const gDPInfo::Color &vc = m_rbKey.primVtx ? gDP.primColor : gDP.rectColor;
             const u8 rc[4] = {to_u8(vc.r), to_u8(vc.g), to_u8(vc.b), to_u8(vc.a)};
+            float bs[2] = {m_rbKey.bs0, m_rbKey.bs1}, bt[2] = {m_rbKey.bt0, m_rbKey.bt1};
+            if (m_rbKey.nearest)
+                for (int u = 0; u < 2; u++)
+                    if (u ? m_rbKey.usesTex1 : m_rbKey.usesTex0) {
+                        const float ss = u ? m_rbKey.ss1 : m_rbKey.ss0, st = u ? m_rbKey.st1 : m_rbKey.st0;
+                        bs[u] = nearest_bias(p, u, false, ss, m_rbKey.sw[u]);
+                        bt[u] = nearest_bias(p, u, true, st, m_rbKey.sh[u]);
+                    }
             GVtx *q = m_rbVerts + m_rbCount * 4;
             for (u32 i = 0; i < 4; i++) {
                 const RectVertex &s = p.vertices[i];
@@ -6810,11 +7102,11 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 const float w = s.w;
                 o.x = (s.x + m_rbKey.offset * w) * invHalfDim - w;
                 o.y = (s.y + m_rbKey.offset * w) * invHalfDim - w;
-                o.z = m_rbKey.vpzSet ? -(s.z * m_rbKey.vpzA + w * m_rbKey.vpzB) : -0.5f * (s.z + w);
+                o.z = rect_z(m_rbKey.vpzSet ? -(s.z * m_rbKey.vpzA + w * m_rbKey.vpzB) : -0.5f * (s.z + w), w);
                 o.w = w;
                 memcpy(o.c, rc, 4);
-                o.s0 = s.s0 * m_rbKey.ss0 + m_rbKey.bs0; o.t0 = s.t0 * m_rbKey.st0 + m_rbKey.bt0;
-                o.s1 = s.s1 * m_rbKey.ss1 + m_rbKey.bs1; o.t1 = s.t1 * m_rbKey.st1 + m_rbKey.bt1;
+                o.s0 = s.s0 * m_rbKey.ss0 + bs[0]; o.t0 = s.t0 * m_rbKey.st0 + bt[0];
+                o.s1 = s.s1 * m_rbKey.ss1 + bs[1]; o.t1 = s.t1 * m_rbKey.st1 + bt[1];
             }
             clipRect(q, 4);
             if (m_rbGshOk)
@@ -6841,6 +7133,21 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             if (m_enScissor)
                 top = std::min(top, (float)(m_sc[1] + m_sc[3]));
             m_drawTop = top < 2048.0f ? (u16)(top + 1.0f) : 0xFFFF;
+        }
+    }
+    /* Games clear their picture with a fill rectangle, which comes here as a draw, never through clearTarget.
+     * A 640 wide buffer is too wide for convert16 and stayed at 32 bits, its 2 MB shadow then found no memory
+     * and the picture was one flat color (Hybrid Heaven's intro, two of its three buffers). */
+    if (g_fb16 && !special && m_drawFbo != 0 && p.verticesCount == 4 && gDP.otherMode.cycleType == G_CYC_FILL &&
+        !m_enBlend && !m_enDepth) {
+        const u32 id = drawFbo().color;
+        const Tex *c = tex(id);
+        if (c && c->n16 && c->fmt == GPU_RGBA8 && c->tw > 512) {
+            const float k = (float)std::max<u32>(config.frameBufferEmulation.nativeResFactor, 1);
+            const RectVertex &a = p.vertices[0], &b = p.vertices[3];
+            if (a.x <= 0.0f && a.y <= 0.0f && b.x * k >= c->w && b.y * k >= c->h &&
+                (!m_enScissor || (m_sc[0] <= 0 && m_sc[1] <= 0 && m_sc[0] + m_sc[2] >= c->w && m_sc[1] + m_sc[3] >= c->h)))
+                replaced16(id);
         }
     }
     const bool ready = applyState(!special);
@@ -6934,10 +7241,10 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             float bs = 0.0001f * ss;
             float bt = 0.0001f * st;
             if (nearestRect) {
-                const float ns = 0.25f / sw;
-                const float nt = 0.25f / sh;
-                if (ns > bs) bs = ns;
-                if (nt > bt) bt = nt;
+                bs = nearest_bias(p, u, false, ss, sw);
+                bt = nearest_bias(p, u, true, st, sh);
+                m_rbKey.sw[u] = sw;
+                m_rbKey.sh[u] = sh;
             }
             (u ? ss1 : ss0) = ss; (u ? st1 : st0) = st;
             (u ? bs1 : bs0) = bs; (u ? bt1 : bt0) = bt;
@@ -7010,6 +7317,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
             m_rbKey.ss1 = ss1; m_rbKey.st1 = st1;
             m_rbKey.bs0 = bs0; m_rbKey.bt0 = bt0;
             m_rbKey.bs1 = bs1; m_rbKey.bt1 = bt1;
+            m_rbKey.nearest = nearestRect;
             m_rbKey.offset = offset;
             m_rbKey.vpzSet = vpz.set;
             m_rbKey.vpzA = vpz.a;
@@ -7021,7 +7329,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
                 const float w = s.w;
                 o.x = (s.x + offset * w) * invHalfDim - w;
                 o.y = (s.y + offset * w) * invHalfDim - w;
-                o.z = vpz.set ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w);
+                o.z = rect_z(vpz.set ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w), w);
                 o.w = w;
                 memcpy(o.c, rc, 4);
                 o.s0 = s.s0 * ss0 + bs0; o.t0 = s.t0 * st0 + bt0;
@@ -7058,7 +7366,7 @@ void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
         }
         o.x = x;
         o.y = y;
-        o.z = vpz.set && !special ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w);
+        o.z = rect_z(vpz.set && !special ? -(s.z * vpz.a + w * vpz.b) : -0.5f * (s.z + w), w);
         o.w = w;
         memcpy(o.c, special ? (const u8[4]){255, 255, 255, 255} : rc, 4);
         /* + 0.0001 (or +0.25 texels for nearest rects): ShaderFragmentCorrectTexCoords */
@@ -7540,6 +7848,7 @@ void ContextImplPica::present()
     if (!ctr64_frameskip_present(stale) || same)
         return; /* the window holds a buffer with dropped draws or the image on screen: it stays */
     m_shown = copies == 1 ? src : 0;
+    m_shownRight = ctr64_shown_right;
     if (Tex *t = tex(src))
         t->drawn = false;
     if (m_rtLog)
@@ -8238,11 +8547,10 @@ extern "C" void ctr64_gfx_end_vi(void)
         g_ctx->endVI();
 }
 
-/* GLideN64 dropped triangles of a skipped frame before reaching the backend (GraphicsDrawer) */
-extern "C" void ctr64_gfx_draw_skipped(void)
+/* GLideN64 asks whether to drop triangles of a skipped frame before they reach the backend (GraphicsDrawer) */
+extern "C" bool ctr64_gfx_draw_skipped(void)
 {
-    if (g_ctx)
-        g_ctx->skipDraw();
+    return g_ctx && g_ctx->skipDraw();
 }
 
 namespace pica {
