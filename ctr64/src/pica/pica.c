@@ -304,6 +304,8 @@ static void queue_reserve_tag(int entries, const char *fn)
 
 void pica_cache_flush(const void *p, u32 size)
 {
+    /* flushed because the CPU wrote it: a data abort on hardware, unseen in the emulator */
+    PICA_CHECK((u32)p - 0x1F000000u < 0x600000u, "CPU wrote VRAM %p bytes %lu (%s)", p, (unsigned long)size, ctr64_crumb ? ctr64_crumb : "?");
     static int mode = 0; /* 0 = clean-only svcStore, 1 = svcFlush, 2 = GSPGPU_Flush */
     if (mode == 0) {
         if (R_SUCCEEDED(svcStoreProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, size)))

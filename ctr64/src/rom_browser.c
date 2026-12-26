@@ -28,6 +28,7 @@ void ctr64_time_flush(void);
 #define ROW_H 34  /* row pitch: a 30-pixel card and a 4-pixel gap */
 #define CARD_H 30
 #define LIST_Y (UI_HEADER_H + 6)
+#define OPEN_H 28 /* the selected game's card is this much taller: its buttons */
 #define LIST_H (UI_H - UI_FOOTER_H - 4 - LIST_Y)
 
 typedef struct {
@@ -227,23 +228,102 @@ static void draw_cart_icon(int x, int y, bool sel)
     ui_mask(&k_icon_cart, x + 2, y + 2, UI_WHITE);
 }
 
-static void draw_row(int i, int y, bool sel)
+static void draw_title(int i, int x, int y, int w)
 {
-    const int x = 8, w = UI_W - 8 - 14;
-    if (sel) {
-        ui_rrect(x, y, w, CARD_H, 7, UI_SEL_FILL, UI_SEL_FILL_BOT);
-        ui_rrect_line(x - 1, y - 1, w + 2, CARD_H + 2, 8, 2.5f, UI_SEL, 32);
-    } else {
-        ui_rrect(x, y + 1, w, CARD_H, 7, UI_SHADOW, UI_SHADOW);
-        ui_rrect(x, y, w, CARD_H, 7, UI_CARD, UI_CARD_BOT);
-    }
-    draw_cart_icon(x + 6, y + (CARD_H - 24) / 2, sel);
-    const char *title = g_roms[i].title, *tags = g_roms[i].tags;
+    const char *tags = g_roms[i].tags;
     const int cy = y + CARD_H / 2;
     int tw = 0;
     if (tags[0])
         tw = ui_text_fit(x + w - 10, ui_text_y(UI_SMALL, cy), UI_SMALL, UI_TEXT_DIM, UI_RIGHT, 90, tags) + 8;
-    ui_text_fit(x + 38, ui_text_y(UI_BODY, cy), UI_BODY, UI_TEXT, UI_LEFT, w - 48 - tw, title);
+    ui_text_fit(x + 38, ui_text_y(UI_BODY, cy), UI_BODY, UI_TEXT, UI_LEFT, w - 48 - tw, g_roms[i].title);
+}
+
+static void draw_row(int i, int y)
+{
+    const int x = 8, w = UI_W - 8 - 14;
+    ui_rrect(x, y + 1, w, CARD_H, 7, UI_SHADOW, UI_SHADOW);
+    ui_rrect(x, y, w, CARD_H, 7, UI_CARD, UI_CARD_BOT);
+    draw_cart_icon(x + 6, y + (CARD_H - 24) / 2, false);
+    draw_title(i, x, y, w);
+}
+
+/* the buttons on the screen's frame, for touch: a tap does what the key does */
+static struct { s16 x, y, w, h; u32 key; } g_btn[8];
+static int g_nbtn;
+static int g_btn_fixed; /* those of the bar; the selected game's come after them, with every draw of the list */
+
+static u32 btn_at(int x, int y)
+{
+    for (int i = 0; i < g_nbtn; i++)
+        if (ui_hit(x, y, g_btn[i].x, g_btn[i].y, g_btn[i].w, g_btn[i].h))
+            return g_btn[i].key;
+    return 0;
+}
+
+static void btn_add(int x, int y, int w, int h, u32 key)
+{
+    if (g_nbtn < 8) {
+        g_btn[g_nbtn].x = x, g_btn[g_nbtn].y = y, g_btn[g_nbtn].w = w, g_btn[g_nbtn].h = h;
+        g_btn[g_nbtn++].key = key;
+    }
+}
+
+/* SELECT / START as a small key; the width */
+static int keycap(int x, int cy, const char *name, UiCol c)
+{
+    const int w = ui_text_width(UI_SMALL, name) + 10;
+    ui_rrect_line(x, cy - 7, w, 14, 7, 1.3f, c, 26);
+    ui_text(x + 5, ui_text_y(UI_SMALL, cy), UI_SMALL, c, UI_LEFT, name);
+    return w;
+}
+
+static int key_width(const char *glyph, const char *cap)
+{
+    return glyph ? ui_text_width(UI_BODY, glyph) : ui_text_width(UI_SMALL, cap) + 10;
+}
+
+/* key and label in one line, centre cy */
+static void item(int x, int cy, const char *glyph, const char *cap, const char *label, UiCol c)
+{
+    if (glyph)
+        x += ui_text(x, ui_text_y(UI_BODY, cy), UI_BODY, c, UI_LEFT, glyph);
+    else
+        x += keycap(x, cy, cap, c);
+    ui_text(x + 4, ui_text_y(UI_SMALL, cy), UI_SMALL, c, UI_LEFT, label);
+}
+
+static int item_width(const char *glyph, const char *cap, const char *label)
+{
+    return key_width(glyph, cap) + 4 + ui_text_width(UI_SMALL, label);
+}
+
+typedef struct { const char *glyph, *cap, *label; u32 key; } Item;
+
+/* the selected game with its own actions under the title */
+static void draw_open_row(int i, int y)
+{
+    const int x = 8, w = UI_W - 8 - 14, h = CARD_H + OPEN_H;
+    ui_rrect(x, y, w, h, 7, UI_SEL_FILL, UI_SEL_FILL_BOT);
+    ui_rrect_line(x - 1, y - 1, w + 2, h + 2, 8, 2.5f, UI_SEL, 32);
+    draw_cart_icon(x + 6, y + 3, true);
+    draw_title(i, x, y, w);
+    const Item a[] = {{UI_GLYPH_A, NULL, "Start", KEY_A}, {UI_GLYPH_R, NULL, "Play together", KEY_R}, {NULL, "SELECT", "Add icon", KEY_SELECT}};
+    const int by = y + CARD_H + 1, bh = OPEN_H - 6;
+    int sum = 0;
+    for (int k = 0; k < 3; k++)
+        sum += item_width(a[k].glyph, a[k].cap, a[k].label);
+    const int pad = (w - 12 - 2 * 5 - sum) / 6;
+    for (int k = 0, bx = x + 6; k < 3; k++) {
+        const int iw = item_width(a[k].glyph, a[k].cap, a[k].label), bw = iw + 2 * pad;
+        const bool main = k == 0;
+        const UiCol quiet = ui_is_dark() ? UI_RGB(0x30, 0x68, 0x86) : UI_CARD;
+        ui_rrect(bx, by, bw, bh, bh / 2, main ? UI_RGB(0x46, 0xC8, 0xF6) : quiet, main ? UI_RGB(0x14, 0x9C, 0xDC) : quiet);
+        item(bx + pad, by + bh / 2, a[k].glyph, a[k].cap, a[k].label, main ? UI_WHITE : UI_TEXT);
+        const int y0 = by - 2 < LIST_Y ? LIST_Y : by - 2, y1 = by + bh + 2 > LIST_Y + LIST_H ? LIST_Y + LIST_H : by + bh + 2;
+        if (y1 > y0) /* the part in view */
+            btn_add(bx - 2, y0, bw + 5, y1 - y0, a[k].key);
+        bx += bw + 5;
+    }
 }
 
 static void draw_list(int sel, int scroll)
@@ -259,16 +339,20 @@ static void draw_list(int sel, int scroll)
         return;
     }
     ui_clip(0, LIST_Y - 3, UI_W, LIST_H + 6);
-    const int first = scroll / ROW_H;
+    g_nbtn = g_btn_fixed;
+    const int first = scroll > OPEN_H ? (scroll - OPEN_H) / ROW_H : 0;
     for (int i = first; i < g_count; i++) {
-        const int y = LIST_Y + i * ROW_H - scroll;
+        const int y = LIST_Y + i * ROW_H + (i > sel ? OPEN_H : 0) - scroll;
         if (y > LIST_Y + LIST_H)
             break;
-        draw_row(i, y, i == sel);
+        if (i == sel)
+            draw_open_row(i, y);
+        else
+            draw_row(i, y);
     }
     ui_noclip();
     /* scroll bar */
-    const int content = g_count * ROW_H;
+    const int content = g_count * ROW_H + OPEN_H;
     if (content > LIST_H) {
         const int bx = UI_W - 9, bh = LIST_H * LIST_H / content;
         const int by = LIST_Y + (LIST_H - bh) * scroll / (content - LIST_H);
@@ -277,21 +361,26 @@ static void draw_list(int sel, int scroll)
     }
 }
 
-/* footer buttons (x ranges, for touch): Start, Settings, Light/Dark, Together; Quit at the right */
-static int g_foot_x[5];
-
+/* the bar holds what concerns the list and ctr64; what concerns the selected game is on its card */
 static void draw_frame(void)
 {
+    const Item a[] = {{UI_GLYPH_X, NULL, "Settings", KEY_X}, {UI_GLYPH_Y, NULL, ui_is_dark() ? "Light" : "Dark", KEY_Y},
+                      {UI_GLYPH_L, NULL, "Random", KEY_L}, {NULL, "START", "Quit", KEY_START}};
+    const int n = 4, top = UI_H - UI_FOOTER_H;
     char right[32];
     snprintf(right, sizeof(right), g_count == 1 ? "1 game" : "%d games", g_count);
     ui_header("ctr64 " CTR64_VERSION, right);
     ui_footer_begin();
-    g_foot_x[0] = 0;
-    g_foot_x[1] = ui_footer_button(8, UI_GLYPH_A, "Start", false);
-    g_foot_x[2] = ui_footer_button(g_foot_x[1] - 5, UI_GLYPH_X, "Settings", false);
-    g_foot_x[3] = ui_footer_button(g_foot_x[2] - 5, UI_GLYPH_Y, ui_is_dark() ? "Light" : "Dark", false);
-    g_foot_x[4] = ui_footer_button(g_foot_x[3] - 5, UI_GLYPH_R, "Link", false);
-    ui_footer_button(UI_W - 8, NULL, "START Quit", true);
+    int w[4], room = UI_W - 20;
+    for (int i = 0; i < n; i++)
+        room -= w[i] = item_width(a[i].glyph, a[i].cap, a[i].label);
+    g_nbtn = 0;
+    for (int i = 0, x = 10; i < n; i++) {
+        item(x, UI_H - UI_FOOTER_H / 2, a[i].glyph, a[i].cap, a[i].label, UI_WHITE);
+        btn_add(x - 8, top, w[i] + 16, UI_FOOTER_H, a[i].key);
+        x += w[i] + room / (n - 1);
+    }
+    g_btn_fixed = g_nbtn;
 }
 
 static RomBrowserResult pick(const char *dir, char *out, size_t outsz);
@@ -548,7 +637,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
     hidSetRepeatParameters(18, 5);
     ctr64_time_mark("game list shown");
     ctr64_time_flush();
-    const int max_scroll = g_count * ROW_H > LIST_H ? g_count * ROW_H - LIST_H : 0;
+    const int max_scroll = g_count * ROW_H + OPEN_H > LIST_H ? g_count * ROW_H + OPEN_H - LIST_H : 0;
 
     netplay_choose(0);
     bool r_alone = false; /* R pressed without L / SELECT (those are remote mode) */
@@ -559,6 +648,10 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
         const u32 rep = hidKeysDownRepeat() | (down & (KEY_DUP | KEY_DDOWN));
         ui_touch_update(&touch, down, held, up);
         boxart_frame();
+        const u32 tapped = touch.tap ? btn_at(touch.x, touch.y) : 0; /* a button on the screen: as its key */
+        if (tapped)
+            touch.tap = false;
+        down |= tapped & (KEY_A | KEY_START | KEY_X | KEY_Y | KEY_SELECT);
         if (down & KEY_START) {
             boxart_end();
             return ROM_BROWSER_QUIT;
@@ -573,15 +666,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             return ROM_BROWSER_REMOTE;
         }
 #endif
-        bool tap_settings = false, tap_theme = false, tap_link = false;
-        if (touch.tap && ui_hit(touch.x, touch.y, 0, UI_H - UI_FOOTER_H, UI_W, UI_FOOTER_H)) {
-            tap_settings = touch.x >= g_foot_x[1] && touch.x < g_foot_x[2];
-            tap_theme = touch.x >= g_foot_x[2] && touch.x < g_foot_x[3];
-            tap_link = touch.x >= g_foot_x[3] && touch.x < g_foot_x[4];
-            if (tap_settings || tap_theme || tap_link)
-                touch.tap = false;
-        }
-        if ((down & KEY_X) || tap_settings) { /* the settings, without starting a game */
+        if (down & KEY_X) { /* the settings, without starting a game */
             menu_settings(SETTINGS_PATH);
             ui_set_dark(g_settings.dark_mode);
             ui_background(0, UI_H);
@@ -591,7 +676,7 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             touch = (UiTouch){0};
             redraw = true;
         }
-        if ((down & KEY_Y) || tap_theme) { /* dark mode on / off (also in Settings: Video) */
+        if (down & KEY_Y) { /* dark mode on / off (also in Settings: Video) */
             g_settings.dark_mode = !g_settings.dark_mode;
             ui_set_dark(g_settings.dark_mode);
             settings_save(SETTINGS_PATH);
@@ -616,14 +701,14 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             l_alone = true;
         if (held & (KEY_R | KEY_SELECT))
             l_alone = false;
-        if (g_count > 1 && (up & KEY_L) && l_alone) { /* a random game, never the selected one: A starts it */
+        if (g_count > 1 && (tapped == KEY_L || ((up & KEY_L) && l_alone))) { /* a random game, never the selected one: A starts it */
             sel = (sel + 1 + (int)(svcGetSystemTick() % (u64)(g_count - 1))) % g_count;
-            scroll = sel * ROW_H - (LIST_H - CARD_H) / 2;
+            scroll = sel * ROW_H - (LIST_H - CARD_H - OPEN_H) / 2;
             scroll = scroll < 0 ? 0 : scroll > max_scroll ? max_scroll : scroll;
             boxart_select(sel, 0);
             redraw = true;
         }
-        if (g_count && (tap_link || ((up & KEY_R) && r_alone))) {
+        if (g_count && (tapped == KEY_R || ((up & KEY_R) && r_alone))) {
             const int role = together_dialog(sel);
             if (role) {
                 netplay_choose(role);
@@ -656,8 +741,8 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             }
             if (sel * ROW_H < scroll)
                 scroll = sel * ROW_H;
-            if (sel * ROW_H + CARD_H > scroll + LIST_H)
-                scroll = sel * ROW_H + CARD_H - LIST_H;
+            if (sel * ROW_H + CARD_H + OPEN_H > scroll + LIST_H)
+                scroll = sel * ROW_H + CARD_H + OPEN_H - LIST_H;
             boxart_select(sel, direction);
             redraw = true;
         }
@@ -667,18 +752,11 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
             redraw = true;
         }
         if (touch.tap && g_count) {
-            if (ui_hit(touch.x, touch.y, 0, UI_H - UI_FOOTER_H, g_foot_x[1], UI_FOOTER_H)) {
-                snprintf(out, outsz, "%s/%s", dir, g_roms[sel].file);
-                boxart_end();
-                return ROM_BROWSER_PICKED;
-            }
-            if (ui_hit(touch.x, touch.y, g_foot_x[4], UI_H - UI_FOOTER_H, UI_W - g_foot_x[4], UI_FOOTER_H)) {
-                boxart_end();
-                return ROM_BROWSER_QUIT;
-            }
             if (ui_hit(touch.x, touch.y, 0, LIST_Y, UI_W, LIST_H)) {
-                const int i = (touch.y - LIST_Y + scroll) / ROW_H;
-                const int in_row = (touch.y - LIST_Y + scroll) % ROW_H;
+                int at = touch.y - LIST_Y + scroll;
+                if (at >= sel * ROW_H + CARD_H) /* beside the open card's buttons: nothing; below it: the games there */
+                    at = at < sel * ROW_H + CARD_H + OPEN_H ? sel * ROW_H + CARD_H : at - OPEN_H;
+                const int i = at / ROW_H, in_row = at % ROW_H;
                 if (i < g_count && in_row < CARD_H) {
                     if (i == sel) { /* a second tap on the selected game starts it */
                         snprintf(out, outsz, "%s/%s", dir, g_roms[sel].file);
@@ -686,6 +764,10 @@ static RomBrowserResult pick(const char *dir, char *out, size_t outsz)
                         return ROM_BROWSER_PICKED;
                     }
                     sel = i;
+                    if (sel * ROW_H < scroll) /* the opened card in full */
+                        scroll = sel * ROW_H;
+                    if (sel * ROW_H + CARD_H + OPEN_H > scroll + LIST_H)
+                        scroll = sel * ROW_H + CARD_H + OPEN_H - LIST_H;
                     boxart_select(sel, 0);
                     redraw = true;
                 }

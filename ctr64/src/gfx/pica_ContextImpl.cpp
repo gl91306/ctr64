@@ -303,7 +303,6 @@ bool g_slowtex; /* dev switch slowtex.txt: texture uploads by the old per-texel 
 bool g_noguard; /* dev switch noguard.txt: no guard band clipping (A/B) */
 bool g_guardflat; /* dev switch guardflat.txt: guard band clipping copies every vertex (guard_clip, A/B) */
 bool g_noshadelin; /* dev switch noshadelin.txt: no screen-linear shade subdivision (A/B) */
-bool g_novramflush; /* dev switch novramflush.txt: no cache flush after CPU texel writes into VRAM */
 bool g_noshadeonce; /* dev switch noshadeonce.txt: prim-depth draws without the stencil "shade once" */
 bool g_novpz;      /* dev switch novpz.txt: the N64 viewport's z scale and translation not applied */
 bool g_noproj;     /* dev switch noproj.txt: screen-linear shade by subdivision, not projective draws */
@@ -2160,11 +2159,6 @@ void ContextImplPica::init()
         fclose(da);
         pica_direct_arrays = true;
     }
-    g_novramflush = false;
-    if (FILE *nf = fopen("sdmc:/3ds/ctr64/novramflush.txt", "r")) {
-        fclose(nf);
-        g_novramflush = true;
-    }
     g_noproj = false;
     if (FILE *np = fopen("sdmc:/3ds/ctr64/noproj.txt", "r")) {
         fclose(np);
@@ -3190,7 +3184,9 @@ void ContextImplPica::ensureStorage(u32 id)
     if (!t || t->data || !t->lazy)
         return;
     SlowStep slow(t->rt ? "frame buffer storage" : "texture storage", storageBytes(*t) >> 10);
-    allocStorage(*t, t->rt, true);
+    /* released storage is taken over for a render target only: it may be VRAM, and the GPU has yet to
+     * clear it. Without t->rt the CPU fills it at once (GLideN64's RDRAM frame buffer copy) */
+    allocStorage(*t, t->rt, t->rt);
     t->lazy = !t->data;
     storageChanged(id);
 }
@@ -3221,9 +3217,8 @@ void ContextImplPica::writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, 
     if (padded)
         pad_edges(t);
     {
-        /* flush the rows of 8x8 tiles written (storage rows run bottom-up). VRAM too: CPU stores
-         * there go through the data cache like any other (a VRAM color buffer updated from RDRAM
-         * without this showed stale garbage tiles on hardware: Star Fox 64's edge strips) */
+        /* flush the rows of 8x8 tiles written (storage rows run bottom-up). Never VRAM: the CPU
+         * cannot write there (update2DTexture) */
         const u32 r_lo = y0 + h >= t.th ? 0 : t.th - (y0 + h), r_hi = y0 >= t.th ? 0 : t.th - 1 - y0;
         const u32 tile_row_bytes = (u32)(t.tw >> 3) * 64 * t.bpp;
         u8 *f0 = static_cast<u8 *>(t.data);
@@ -3232,12 +3227,7 @@ void ContextImplPica::writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, 
             f0 += (r_lo >> 3) * tile_row_bytes;
             fn = ((r_hi >> 3) - (r_lo >> 3) + 1) * tile_row_bytes;
         }
-        if (t.vram && g_novramflush)
-            ;
-        else if (t.vram) /* the kernel call only (a refusal must not switch pica_cache_flush to GSP) */
-            svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)f0, fn);
-        else
-            pica_cache_flush(f0, fn);
+        pica_cache_flush(f0, fn);
     }
     t.dirty = true;
     t.gen++;
@@ -3251,7 +3241,7 @@ void ContextImplPica::writeTexels(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, 
  * it). false: not possible here (padded update, no memory) - the caller waits instead. */
 bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w, u32 h, const u16 *raw5551, bool rawRgba8)
 {
-    if (t.vram || t.depth || !h || !w || y0 >= t.th || x0 >= t.tw)
+    if (t.depth || !h || !w || y0 >= t.th || x0 >= t.tw)
         return false;
     if (x0 == 0 && y0 == 0 && w >= t.w && h >= t.h && (t.w < t.tw || t.h < t.th))
         return false; /* edge padding writes the whole texture */
@@ -3283,14 +3273,24 @@ bool ContextImplPica::stagedUpdate(Tex &t, const u32 *px, u32 x0, u32 y0, u32 w,
         /* the edge tiles are read from the texture: an earlier staged copy must have landed.
          * (Aligned updates never wait: copies run in queue order. On hardware that copy sits
          * behind a frame of drawing, ~18 ms with anti-aliasing.) */
-        pica_wait_fence(t.copy_fence);
-        pica_cache_invalidate(dst, (ntr - 1) * row_bytes + run);
-        for (u32 r = 0; r < ntr; r++)
-            memcpy(stage + r * run, dst + r * row_bytes, run);
+        if (t.vram) { /* the CPU cannot read VRAM: the GPU fetches them, after everything drawn so far */
+            ensureFrame();
+            pica_cache_flush(stage, bytes); /* no dirty lines left to overwrite what the GPU writes */
+            pica_copy_rect(stage, dst, bytes, run / 16, (row_bytes - run) / 16, 0);
+            pica_wait_fence(pica_fence());
+            pica_cache_invalidate(stage, bytes);
+        } else {
+            pica_wait_fence(t.copy_fence);
+            pica_cache_invalidate(dst, (ntr - 1) * row_bytes + run);
+            for (u32 r = 0; r < ntr; r++)
+                memcpy(stage + r * run, dst + r * row_bytes, run);
+        }
     }
     /* the copy below rewrites the texture behind the cache: drop any cached lines there */
-    pica_cache_invalidate(dst, (ntr - 1) * row_bytes + run);
+    if (!t.vram)
+        pica_cache_invalidate(dst, (ntr - 1) * row_bytes + run);
     Tex s = t;
+    s.vram = false;
     s.tw = (u16)(ntx * 8);
     if (!partial && !g_slowtex) {
         s.th = (u16)(ntr * 8);
@@ -3378,7 +3378,9 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->fmt = GPU_RGBA5551;
                 t->bpp = 2;
                 t->used_frame = 0;
-                ensureStorage(id);
+                allocStorage(*t, false); /* not VRAM: the CPU writes it below */
+                t->lazy = !t->data;
+                storageChanged(id);
                 if (!t->data)
                     return;
             }
@@ -3453,7 +3455,9 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 t->fmt = GPU_RGBA8;
                 t->bpp = 4;
                 t->used_frame = 0;
-                ensureStorage(id);
+                allocStorage(*t, false); /* not VRAM: the CPU writes it below */
+                t->lazy = !t->data;
+                storageChanged(id);
                 if (!t->data)
                     return;
             }
@@ -3526,15 +3530,32 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
     fetch_all_fast(static_cast<const u8 *>(p.data), (u32)px.size(), u32(p.format), u32(p.dataType), px.data());
     const bool fits = fits_all(t->fmt, px.data(), (u32)px.size());
     fetch_scope.end();
+    if (t->vram) {
+        /* A frame buffer the GPU keeps in VRAM (MK64 at its start). A CIA has no VRAM mapped: a CPU
+         * store there is a data abort, which the emulator does not show. The GPU copies the pixels in;
+         * where it cannot (edge padding, a wider format), the texture moves to FCRAM first. */
+        static bool logged;
+        if (!logged) {
+            char line[96];
+            snprintf(line, sizeof(line), "picture %ux%u at %u,%u written into a frame buffer in VRAM", (unsigned)p.width,
+                     (unsigned)p.height, (unsigned)p.x, (unsigned)p.y);
+            ctr64_log_line(line);
+            logged = true;
+        }
+        if (fits && stagedUpdate(*t, px.data(), p.x, p.y, p.width, p.height))
+            return;
+        if (!evictToFcram(id))
+            return; /* no memory: the picture is left out */
+    }
     if (inFlight(*t) || !fits) {
-        if (fits && (t->vram || storageBytes(*t) >= k_orphan_max_bytes)) {
+        if (fits && storageBytes(*t) >= k_orphan_max_bytes) {
             /* a render target, whose GPU-written contents must survive, or a texture too big to
              * double up (the RDRAM frame buffer copy, updated every frame in the OoT pause menu:
              * a second 2 MB block rarely exists in linear memory). A big texture is updated by a
              * GPU copy queued after the draws that read it; otherwise wait for the GPU. */
             {
                 CTR64_PROF(37);
-                if (!t->vram && stagedUpdate(*t, px.data(), p.x, p.y, p.width, p.height))
+                if (stagedUpdate(*t, px.data(), p.x, p.y, p.width, p.height))
                     return;
             }
             Ctr64ProfScope wait_scope(38);
@@ -3548,11 +3569,11 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
                 n.fmt = GPU_RGBA8;
                 n.bpp = 4;
             }
-            n.data = gpuAlloc(storageBytes(n), t->vram, n.vram);
+            n.data = gpuAlloc(storageBytes(n), false, n.vram);
             if (!n.data)
                 return;
             if (!full) {
-                if (t->vram || inFlight(*t)) {
+                if (inFlight(*t)) {
                     pica_flush();
                     pica_wait_idle(); /* read back what the GPU may still be writing */
                 }
@@ -3570,7 +3591,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
         }
     }
     Ctr64ProfScope write_scope(39);
-    if (full && !t->vram && !g_slowtex) {
+    if (full && !g_slowtex) {
         /* the whole image (GLideN64's RDRAM frame buffer copies: OoT's pause menu, 320x240 per
          * frame, was 11.9 ms on hardware by writeTexels): the tiled writer of init2DTexture, same
          * bytes (texels past the logical size come from the edge, as pad_edges did) */

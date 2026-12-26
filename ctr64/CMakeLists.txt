@@ -121,7 +121,7 @@ target_compile_definitions(ctr64 PRIVATE CTR64_VERSION="${CTR64_VERSION}")
 
 ctr_generate_smdh(ctr64.smdh
   NAME "ctr64"
-  DESCRIPTION "N64 emulator ${CTR64_VERSION}"
+  DESCRIPTION "N64 emulator"
   AUTHOR "ctr64"
   ICON "${CMAKE_CURRENT_SOURCE_DIR}/cia/icon.png")  # 48x48, from tools/icon/make_final.py
 

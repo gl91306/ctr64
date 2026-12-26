@@ -187,7 +187,7 @@ the Japanese v1.2 works best) in `sdmc:/3ds/ctr64/system/`. Any file name with "
 Two to four 3DS consoles can play a game's multiplayer mode together, each on its own screen.
 
 - Every console needs the same version of ctr64 and the same ROM, and all have to be on the same Wi-Fi network.
-- In the game list, select the game and press **R** (or touch **Link**). One player picks **Host**, the others
+- In the game list, select the game and press **R** (or touch **Play together** on it). One player picks **Host**, the others
   pick **Join**. When everybody is there, the host presses **Start**.
 - The host is controller 1, the others are 2 to 4 in the order they joined. Then play as if you were all
   sitting at one N64: pick the multiplayer mode in the game's own menu.
